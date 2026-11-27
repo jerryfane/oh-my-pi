@@ -1192,6 +1192,16 @@ describe("wait", () => {
 			const { manager } = idleJob();
 			const tool = cached(manager, "Main", 3_600_000, { tuiTranscript: true });
 			expect((await elapse(tool, 1_800_000)).useless).toBe(true);
+
+			// An entry touched 2 minutes earlier has 8m retention left, so top window is 7m (8m - 1m margin), not 9m.
+			const touchedTwoMinutesAgo = Date.now() - 120_000;
+			const agedTenMinutes = new WaitTool(
+				session(manager, "Main", false, {
+					tuiTranscript: true,
+					getPromptCacheEntry: () => ({ touchedAt: touchedTwoMinutesAgo, tier: "long", ttlMs: 600_000 }),
+				}),
+			);
+			expect((await elapse(agedTenMinutes, 420_000)).useless).toBe(true);
 		});
 
 		test("an elapsed wait of the top-level session names the agent blocked on it instead of ending the turn", async () => {
