@@ -112,6 +112,7 @@ describe("InputController orphaned submit", () => {
 		expect(spies.prompt).toHaveBeenCalledWith("do not lose me", {
 			streamingBehavior: "steer",
 			images: undefined,
+			onPromptAdmitted: expect.any(Function),
 		});
 		expect(spies.steer).not.toHaveBeenCalled();
 		// Delivery protection: the prompted message is marked as locally submitted.
@@ -197,6 +198,7 @@ describe("InputController orphaned submit", () => {
 		expect(spies.prompt).toHaveBeenCalledWith("look at this [Image #1]", {
 			streamingBehavior: "steer",
 			images: [image],
+			onPromptAdmitted: expect.any(Function),
 		});
 		expect(ctx.locallySubmittedUserSignatures.has("look at this [Image #1]\u00001")).toBe(true);
 		expect(ctx.composer.pendingImages.length).toBe(0);

@@ -446,7 +446,7 @@ export async function submitInteractiveInput(
 		| "optimisticSkillMessagePending"
 		| "restoreDroppedPrompt"
 	> &
-		Partial<Pick<InteractiveMode, "loopPrompt" | "pauseLoop">>,
+		Partial<Pick<InteractiveMode, "loopPrompt" | "pauseLoop" | "trackSubmission">>,
 	session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage" | "resume" | "isStreaming">,
 	input: SubmittedUserInput,
 ): Promise<void> {
@@ -454,6 +454,9 @@ export async function submitInteractiveInput(
 		return;
 	}
 
+	// Covers the dispatch below until the session admits the prompt; the pending
+	// submission stops counting once `markPendingSubmissionStarted` claims it.
+	const activity = mode.trackSubmission?.();
 	try {
 		// Honor the submission's queue intent, defaulting to followUp. Reading
 		// `session.isStreaming` to decide queue-vs-fresh is NOT atomic with the
@@ -490,7 +493,10 @@ export async function submitInteractiveInput(
 				display: input.display ?? false,
 				attribution: "agent" as const,
 			};
-			input.dispatched = await session.promptCustomMessage(message, { streamingBehavior });
+			input.dispatched = await session.promptCustomMessage(message, {
+				streamingBehavior,
+				onPromptAdmitted: activity?.settle,
+			});
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
 			await session.resume();
@@ -503,6 +509,7 @@ export async function submitInteractiveInput(
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
+				onPromptAdmitted: activity?.settle,
 			});
 		} else {
 			let forwarded = false;
@@ -512,6 +519,7 @@ export async function submitInteractiveInput(
 					images: input.images,
 					streamingBehavior,
 					followUps: input.followUps,
+					onPromptAdmitted: activity?.settle,
 				});
 			} catch (error: unknown) {
 				mode.showError(error instanceof Error ? error.message : "Unknown error occurred");
@@ -527,6 +535,7 @@ export async function submitInteractiveInput(
 		const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 		mode.showError(errorMessage);
 	} finally {
+		activity?.settle();
 		mode.finishPendingSubmission(input);
 		await mode.checkShutdownRequested();
 	}

@@ -57,7 +57,11 @@ describe("empty submit with queued messages", () => {
 		await ctx.composer.onSubmit?.("[Image #1]");
 
 		expect(abort).not.toHaveBeenCalled();
-		expect(prompt).toHaveBeenCalledWith("[Image #1]", { streamingBehavior: "steer", images: [image] });
+		expect(prompt).toHaveBeenCalledWith("[Image #1]", {
+			streamingBehavior: "steer",
+			images: [image],
+			onPromptAdmitted: expect.any(Function),
+		});
 		expect(ctx.composer.pendingImages).toEqual([]);
 		expect(ctx.composer.pendingImageLinks).toEqual([]);
 		expect(updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
@@ -95,7 +99,11 @@ describe("empty submit with queued messages", () => {
 		await ctx.composer.onSubmit?.("[Image #1]");
 
 		expect(abort).not.toHaveBeenCalled();
-		expect(prompt).toHaveBeenCalledWith("[Image #1]", { streamingBehavior: "steer", images: [image] });
+		expect(prompt).toHaveBeenCalledWith("[Image #1]", {
+			streamingBehavior: "steer",
+			images: [image],
+			onPromptAdmitted: expect.any(Function),
+		});
 	});
 
 	it("drops a pending image whose marker was deleted and aborts as an empty submit", async () => {

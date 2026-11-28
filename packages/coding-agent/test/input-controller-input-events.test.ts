@@ -171,7 +171,10 @@ describe("interactive native input ingress", () => {
 			{ type: "input", source: "interactive", text: "changed [Image #1]", images: [transformedImage] },
 		]);
 		expect(h.prompt.mock.calls).toEqual([
-			["changed [Image #1] final", { streamingBehavior: "followUp", images: [transformedImage] }],
+			[
+				"changed [Image #1] final",
+				{ streamingBehavior: "followUp", images: [transformedImage], onPromptAdmitted: expect.any(Function) },
+			],
 		]);
 		expect(h.editor.pendingImages).toEqual([transformedImage]);
 		const link = h.editor.pendingImageLinks[0];
@@ -533,6 +536,7 @@ describe("interactive native input ingress", () => {
 			expect(h.prompt).toHaveBeenCalledWith("newer [Image #1]", {
 				streamingBehavior: "steer",
 				images: [newerImage],
+				onPromptAdmitted: expect.any(Function),
 			});
 		},
 	);
@@ -629,7 +633,11 @@ describe("interactive native input ingress", () => {
 
 		await h.pressSubmit(ENTER);
 
-		expect(h.prompt).toHaveBeenCalledWith("newer [Image #1]", { streamingBehavior: "steer", images: [newerImage] });
+		expect(h.prompt).toHaveBeenCalledWith("newer [Image #1]", {
+			streamingBehavior: "steer",
+			images: [newerImage],
+			onPromptAdmitted: expect.any(Function),
+		});
 	});
 
 	it.each(["/clear", "/export"])(
@@ -718,6 +726,7 @@ describe("interactive native input ingress", () => {
 			expect(focusedPrompt).toHaveBeenCalledWith("focused chat", {
 				streamingBehavior: key === ENTER ? "steer" : "followUp",
 				images: undefined,
+				onPromptAdmitted: expect.any(Function),
 			});
 			for (const text of ["/clear", "!echo blocked", "$ print('blocked')"]) {
 				h.editor.setText(text);
@@ -744,7 +753,10 @@ describe("interactive native input ingress", () => {
 
 		clearImages = true;
 		await h.pressSubmit(FOLLOW_UP);
-		expect(h.prompt.mock.calls[1]).toEqual(["text only", { streamingBehavior: "followUp", images: [] }]);
+		expect(h.prompt.mock.calls[1]).toEqual([
+			"text only",
+			{ streamingBehavior: "followUp", images: [], onPromptAdmitted: expect.any(Function) },
+		]);
 		expect(h.editor.expandedText()).toBe("text only");
 		expect(h.editor.pendingImages).toEqual([]);
 		expect(h.editor.pendingImageLinks).toEqual([]);
@@ -761,7 +773,9 @@ describe("interactive native input ingress", () => {
 		h.editor.setText("original");
 		await h.pressSubmit(ENTER);
 		expect(seen).toEqual([{ type: "input", source: "interactive", text: "original", images: undefined }]);
-		expect(h.prompt.mock.calls).toEqual([["transformed", { streamingBehavior: "steer", images: undefined }]]);
+		expect(h.prompt.mock.calls).toEqual([
+			["transformed", { streamingBehavior: "steer", images: undefined, onPromptAdmitted: expect.any(Function) }],
+		]);
 
 		const callback = vi.fn();
 		h.ctx.onInputCallback = callback;

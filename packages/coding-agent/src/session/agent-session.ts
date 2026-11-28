@@ -806,6 +806,7 @@ const noOpUIContext: ExtensionUIContext = {
 	setEditorText: () => {},
 	pasteToEditor: () => {},
 	getEditorText: () => "",
+	getInputActivity: () => ({ editorFocused: false, dialogOpen: false, hasDraft: false, submitting: false }),
 	editor: async () => undefined,
 	addAutocompleteProvider: () => {},
 	get theme() {
@@ -1850,7 +1851,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A row meant for another transcript is refused here, where it would be appended.
 		const rows: CustomMessage[] = [];
 		for (const row of this.#pendingExcludedRows.splice(0)) {
-			if (this.#recordedRowWaiters.get(row)?.signal?.aborted) this.#settleRecordedRow(row, new StaleTranscriptError());
+			if (this.#recordedRowWaiters.get(row)?.signal?.aborted)
+				this.#settleRecordedRow(row, new StaleTranscriptError());
 			else rows.push(row);
 		}
 		if (connected) {
@@ -10382,7 +10384,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					})
 				: undefined;
 			const toolRosterNotice = isUserQueuedMessage(message)
-				? this.#tools.takePendingToolRosterNotice({ baseDelivered: baseToolCommandCatalogDelivered, batch: notices })
+				? this.#tools.takePendingToolRosterNotice({
+						baseDelivered: baseToolCommandCatalogDelivered,
+						batch: notices,
+					})
 				: undefined;
 			const evalPreludeNotice = isUserQueuedMessage(message) ? this.#tools.takeEvalPreludeNotice() : undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;

@@ -447,7 +447,10 @@ describe("InputController escape behavior", () => {
 			await editor.onSubmit?.("/sitrep");
 
 			expect(spies.handleBtwCommand).not.toHaveBeenCalled();
-			expect(spies.prompt).toHaveBeenCalledWith("/sitrep", { images: undefined });
+			expect(spies.prompt).toHaveBeenCalledWith("/sitrep", {
+				images: undefined,
+				onPromptAdmitted: expect.any(Function),
+			});
 		});
 
 		const image: ImageContent = { type: "image", data: "aGk=", mimeType: "image/png" };

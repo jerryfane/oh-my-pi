@@ -143,11 +143,13 @@ export const BUILTIN_SLASH_COMMANDS_INTERNAL: ReadonlyArray<SlashCommandSpec> = 
  *
  * Returns `false` when no builtin matched. Returns `true` when a command
  * consumed the input entirely. Returns a `string` when the command was handled
- * but remaining text should be sent as a prompt.
+ * but remaining text should be sent as a prompt. `options.onDispatch` runs
+ * once a builtin matched, right before its handler starts.
  */
 export async function executeBuiltinSlashCommand(
 	text: string,
 	runtime: BuiltinSlashCommandRuntime,
+	options?: { onDispatch?: () => void },
 ): Promise<string | boolean> {
 	const parsed = parseSlashCommand(text);
 	if (!parsed) return false;
@@ -169,6 +171,7 @@ export async function executeBuiltinSlashCommand(
 		}
 		return true;
 	}
+	options?.onDispatch?.();
 	if (command.handleTui) {
 		const result = await command.handleTui(parsed, runtime);
 		if (result && typeof result === "object" && "prompt" in result) return result.prompt;
