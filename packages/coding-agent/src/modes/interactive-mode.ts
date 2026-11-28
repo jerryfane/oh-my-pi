@@ -59,6 +59,7 @@ import type {
 	AutocompleteProviderFactory,
 	ContextUsage,
 	ExtensionCustomOptions,
+	ExtensionInputActivity,
 	ExtensionRunner,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
@@ -300,6 +301,7 @@ import type {
 	RenderSessionContextOptions,
 	ResumeSessionOptions,
 	ShowStatusOptions,
+	SubmissionActivity,
 	SubmittedUserInput,
 	YieldCompaction,
 } from "./types";
@@ -6712,6 +6714,30 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** True while a foreground submission is accepted but not yet handed to the session. */
 	hasPendingSubmission(): boolean {
 		return this.#pendingSubmittedInput !== undefined;
+	}
+
+	/** Track `submitInteractiveInput`'s dispatch; see `InputController.trackSubmission`. */
+	trackSubmission(): SubmissionActivity {
+		return this.#inputController.trackSubmission();
+	}
+
+	getInputActivity(): ExtensionInputActivity {
+		return untrack(() => {
+			const pending = this.#pendingSubmittedInput;
+			return {
+				editorFocused: this.shell.focused() === this.composer.field,
+				// Overlays cover the screen; editor-area dialogs replace the composer;
+				// ask/approval dialogs mount in dock slots above the composer.
+				dialogOpen:
+					this.shell.overlays.open() ||
+					this.#frame.editorArea.peek() !== undefined ||
+					this.#extensionUiController.hasActiveDialog(),
+				hasDraft: this.composer.text().length > 0 || this.composer.pendingImages.length > 0,
+				// A pending submission counts until `submitInteractiveInput` picks it up
+				// and tracks its own dispatch.
+				submitting: this.#inputController.isPreparingSubmission || (pending !== undefined && !pending.started),
+			};
+		});
 	}
 
 	async checkShutdownRequested(): Promise<void> {

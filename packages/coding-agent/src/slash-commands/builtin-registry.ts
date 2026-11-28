@@ -146,11 +146,13 @@ export const BUILTIN_SLASH_COMMANDS_INTERNAL: ReadonlyArray<SlashCommandSpec> = 
  *
  * Returns `false` when no builtin matched. Returns `true` when a command
  * consumed the input entirely. Returns a `string` when the command was handled
- * but remaining text should be sent as a prompt.
+ * but remaining text should be sent as a prompt. `options.onDispatch` runs
+ * once a builtin matched, right before its handler starts.
  */
 export async function executeBuiltinSlashCommand(
 	text: string,
 	runtime: BuiltinSlashCommandRuntime,
+	options?: { onDispatch?: () => void },
 ): Promise<string | boolean> {
 	const parsed = parseSlashCommand(text);
 	if (!parsed) return false;
@@ -175,6 +177,7 @@ export async function executeBuiltinSlashCommand(
 		}
 		return true;
 	}
+	options?.onDispatch?.();
 	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
 	if (command.handle) {
 		// No TUI-specific override: adapt the text-mode `handle`, routing output
@@ -212,6 +215,7 @@ export async function executeBuiltinSlashCommand(
 export async function executeViewedBuiltinSlashCommand(
 	text: string,
 	runtime: BuiltinSlashCommandRuntime,
+	options?: { onDispatch?: () => void },
 ): Promise<string | boolean> {
 	const parsed = parseSlashCommand(text);
 	if (!parsed) return false;
@@ -220,6 +224,7 @@ export async function executeViewedBuiltinSlashCommand(
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
 	const viewed = runtime.ctx.viewSession;
 	if (!isLocalAgentSession(viewed)) return false;
+	options?.onDispatch?.();
 	const ctx = runtime.ctx;
 	const result = await command.handle(
 		parsed,
