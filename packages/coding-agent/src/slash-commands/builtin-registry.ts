@@ -191,15 +191,17 @@ export const BUILTIN_SLASH_COMMANDS_INTERNAL: ReadonlyArray<SlashCommandSpec> = 
  *
  * Returns `false` when no builtin matched. Returns `true` when a command
  * consumed the input entirely. Returns a `string` when the command was handled
- * but remaining text should be sent as a prompt.
+ * but remaining text should be sent as a prompt. `options.onDispatch` runs
+ * once a builtin matched, right before its handler starts.
  */
 export async function executeBuiltinSlashCommand(
 	text: string,
 	runtime: BuiltinSlashCommandRuntime,
 	target: "main" | "focused" = "main",
+	options?: { onDispatch?: () => void },
 ): Promise<string | boolean> {
 	const parsed = parseSlashCommand(text);
-	return parsed ? dispatchBuiltinSlashCommand(parsed, runtime, target) : false;
+	return parsed ? dispatchBuiltinSlashCommand(parsed, runtime, target, options) : false;
 }
 
 /** Dispatch a picked command without interpreting an editor string as an invocation. */
@@ -220,6 +222,7 @@ async function dispatchBuiltinSlashCommand(
 	parsed: ParsedSlashCommand,
 	runtime: BuiltinSlashCommandRuntime,
 	target: "main" | "focused",
+	options?: { onDispatch?: () => void },
 ): Promise<string | boolean> {
 	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
 	if (!command) return false;
@@ -250,6 +253,7 @@ async function dispatchBuiltinSlashCommand(
 		}
 		return true;
 	}
+	options?.onDispatch?.();
 	// A focused view runs the same handler as main; session-scoped handlers act on the viewed session.
 	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
 	if (command.handle) {
