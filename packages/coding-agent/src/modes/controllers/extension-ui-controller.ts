@@ -276,6 +276,7 @@ export class ExtensionUiController {
 				this.ctx.composer.insertText(text);
 			},
 			getEditorText: () => this.ctx.composer.text(),
+			getInputActivity: () => this.ctx.getInputActivity(),
 			editor: (title, prefill, dialogOptions, editorOptions) =>
 				this.showCollabAwareEditor(title, prefill, dialogOptions, editorOptions),
 			addAutocompleteProvider: factory => this.ctx.addAutocompleteProvider(factory),
@@ -805,6 +806,11 @@ export class ExtensionUiController {
 	composerAsk(): "pending" | "skip" | undefined {
 		if (!this.#ask() || this.ctx.isBtwFocused) return undefined;
 		return this.#draftSkipsAsk() ? "skip" : "pending";
+	}
+
+	/** Whether an extension dialog, approval prompt, form, or ask is currently active. */
+	hasActiveDialog(): boolean {
+		return this.#dialogActive || this.#ask.peek() !== undefined;
 	}
 
 	/** Whether an ask waits above the composer while the keys are away from the composer (it draws faint). */

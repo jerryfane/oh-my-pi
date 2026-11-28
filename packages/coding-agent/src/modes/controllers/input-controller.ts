@@ -19,7 +19,7 @@ import { isSettingsInitialized, settings } from "../../config/settings";
 import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
 import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
-import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
+import type { InteractiveModeContext, SubmissionActivity, SubmittedUserInput } from "../../modes/types";
 import type { DequeuedMessage, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -271,6 +271,32 @@ export class InputController {
 			isTerminalLocal: isClipboardTerminalLocal,
 		},
 	) {}
+
+	/** Submissions between operator submit and session admission; see {@link trackSubmission}. */
+	readonly #preparingSubmissions = new Set<SubmissionActivity>();
+
+	/** True while a submission tracked by {@link trackSubmission} has not settled. */
+	get isPreparingSubmission(): boolean {
+		return this.#preparingSubmissions.size > 0;
+	}
+
+	/**
+	 * Count a prompt submission as being prepared (`getInputActivity().submitting`)
+	 * until the returned handle settles: on admission, local hand-off, drop, or failure.
+	 */
+	trackSubmission(): SubmissionActivity {
+		const preparing = this.#preparingSubmissions;
+		const activity: SubmissionActivity = {
+			settle: () => {
+				preparing.delete(activity);
+			},
+			reopen: () => {
+				preparing.add(activity);
+			},
+		};
+		preparing.add(activity);
+		return activity;
+	}
 
 	/** Resolve the current tiny role at use time so project/session reloads cannot leave a stale model. */
 	#resolveTinyTitleLocalModelKey(): string | undefined {
@@ -1128,7 +1154,7 @@ export class InputController {
 	}
 
 	setupEditorSubmitHandler(): void {
-		const submit = async (text: string) => {
+		const submit = async (text: string, activity: SubmissionActivity) => {
 			const submittedText = text;
 			// The composer resets its text before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.
@@ -1152,7 +1178,7 @@ export class InputController {
 				!text.startsWith("!") &&
 				parsePythonCommandInput(text) === undefined
 			) {
-				if (text) await this.#submitBtwFollowUp(text);
+				if (text) await this.#submitBtwFollowUp(text, activity);
 				return;
 			}
 
@@ -1161,7 +1187,7 @@ export class InputController {
 			// compaction queueing) is main-session-only. A tool-approval dialog
 			// owning the composer is the main session's, so its draft steers main.
 			if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-				await this.#submitToFocusedSession(text, "steer");
+				await this.#submitToFocusedSession(text, "steer", activity);
 				return;
 			}
 
@@ -1248,6 +1274,7 @@ export class InputController {
 					historyText: text,
 					images: inputImages,
 					imageLinks: inputImageLinks,
+					onPromptAdmitted: activity.settle,
 				});
 				return;
 			}
@@ -1272,7 +1299,11 @@ export class InputController {
 						: undefined;
 				let slashResult: string | boolean;
 				try {
-					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
+					slashResult = await executeBuiltinSlashCommand(
+						text,
+						{ ctx: this.ctx, input, draftDetached },
+						{ onDispatch: activity.settle },
+					);
 				} catch (error) {
 					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
 					// this caller — the one that took the draft's images out of the
@@ -1293,6 +1324,7 @@ export class InputController {
 					// "/loop 10 fix bug" rather than just "fix bug".
 					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
 					text = slashResult;
+					activity.reopen();
 				}
 			}
 
@@ -1330,6 +1362,7 @@ export class InputController {
 				await this.#runSideFileCommand(text, {
 					detach: () => this.#detachSideSubmission(draftText, submittedImages),
 					restore: () => this.#restoreResetSubmission(submittedText),
+					onDispatch: activity.settle,
 				})
 			) {
 				return;
@@ -1350,7 +1383,7 @@ export class InputController {
 					this.ctx.queueCompactionMessage(text, "steer", images);
 					return;
 				}
-				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks)) {
+				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, false, activity.settle)) {
 					// The dispatch above ran the turn inline without resolving the input
 					// callback, so nothing re-enters `getUserInput` to arm the next
 					// iteration. Arm it here, now that the turn has settled.
@@ -1374,6 +1407,7 @@ export class InputController {
 						return;
 					}
 					this.ctx.composer.addToHistory(text);
+					activity.settle();
 					await this.ctx.handleBashCommand(command, isExcluded);
 					this.ctx.isBashMode = false;
 					this.ctx.updateEditorBorderColor();
@@ -1395,6 +1429,7 @@ export class InputController {
 						return;
 					}
 					this.ctx.composer.addToHistory(text);
+					activity.settle();
 					await this.ctx.handlePythonCommand(code, isExcluded);
 					this.ctx.isPythonMode = false;
 					this.ctx.updateEditorBorderColor();
@@ -1421,7 +1456,7 @@ export class InputController {
 			if (this.#isLocalExtensionCommand(text)) {
 				this.#clearDraft(text);
 				try {
-					await this.ctx.session.prompt(text, { images: inputImages });
+					await this.ctx.session.prompt(text, { images: inputImages, onPromptAdmitted: activity.settle });
 				} catch (error) {
 					// Restore the snapshot only when nothing newer was attached
 					// while the command ran; otherwise the newer draft wins.
@@ -1452,7 +1487,12 @@ export class InputController {
 				try {
 					const forwarded = await this.ctx.withLocalSubmission(
 						text,
-						() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
+						() =>
+							this.ctx.session.prompt(text, {
+								streamingBehavior: "steer",
+								images,
+								onPromptAdmitted: activity.settle,
+							}),
 						{ imageCount: images?.length ?? 0 },
 					);
 					// An inline `/loop` body arms the loop only after dispatch
@@ -1518,7 +1558,12 @@ export class InputController {
 				try {
 					const forwarded = await this.ctx.withLocalSubmission(
 						text,
-						() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
+						() =>
+							this.ctx.session.prompt(text, {
+								streamingBehavior: "steer",
+								images,
+								onPromptAdmitted: activity.settle,
+							}),
 						{ imageCount: images?.length ?? 0 },
 					);
 					// The idle block above already armed this body synchronously.
@@ -1619,7 +1664,10 @@ export class InputController {
 	 * `draft.detach` releases the submission's remaining editor state before the side question
 	 * runs; `draft.restore` hands the submission back when its template fails to render.
 	 */
-	async #runSideFileCommand(text: string, draft: { detach?: () => void; restore: () => void }): Promise<boolean> {
+	async #runSideFileCommand(
+		text: string,
+		draft: { detach?: () => void; restore: () => void; onDispatch?: () => void },
+	): Promise<boolean> {
 		const invocation = parseFileSlashInvocation(text);
 		if (!invocation || !this.ctx.fileSlashCommands.has(invocation.name)) return false;
 		const session = this.ctx.session;
@@ -1638,17 +1686,19 @@ export class InputController {
 		}
 		this.ctx.composer.addToHistory(text);
 		draft.detach?.();
+		draft.onDispatch?.();
 		const args = invocation.args.trim();
 		await this.ctx.handleBtwCommand(question, undefined, args ? `/${command.name} ${args}` : `/${command.name}`);
 		return true;
 	}
 
 	/** Sends a draft (and its attachments) to the focused `/btw` note's topic; gives it back when none started. */
-	async #submitBtwFollowUp(text: string): Promise<void> {
+	async #submitBtwFollowUp(text: string, activity: SubmissionActivity): Promise<void> {
 		const composer = this.ctx.composer;
 		const images = composer.pendingImages.length > 0 ? [...composer.pendingImages] : undefined;
 		const imageLinks = composer.pendingImageLinks.length > 0 ? [...composer.pendingImageLinks] : undefined;
 		this.#clearDraft();
+		activity.settle();
 		if (await this.ctx.submitBtwFollowUp(text, images)) return;
 		restoreDetachedDraft(composer, text, images, imageLinks);
 	}
@@ -1689,7 +1739,11 @@ export class InputController {
 	}
 
 	/** Submit editor text to the focused subagent session (chat and continue shortcuts only). */
-	async #submitToFocusedSession(text: string, streamingBehavior: "steer" | "followUp"): Promise<void> {
+	async #submitToFocusedSession(
+		text: string,
+		streamingBehavior: "steer" | "followUp",
+		activity: SubmissionActivity,
+	): Promise<void> {
 		const target = this.ctx.viewSession;
 		const draftText = this.ctx.composer.text();
 		const images = this.ctx.composer.pendingImages.length > 0 ? [...this.ctx.composer.pendingImages] : undefined;
@@ -1719,7 +1773,10 @@ export class InputController {
 				// and /model, /switch, /effort change the focused agent's model and thinking.
 				this.#recordSlashCommandUsage(text);
 				const input = images ? { images, imageLinks } : undefined;
-				if ((await executeBuiltinSlashCommand(text, { ctx: this.ctx, input })) === true) {
+				if (
+					(await executeBuiltinSlashCommand(text, { ctx: this.ctx, input }, { onDispatch: activity.settle })) ===
+					true
+				) {
 					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
 					return;
 				}
@@ -1733,6 +1790,7 @@ export class InputController {
 			(await this.#runSideFileCommand(text, {
 				detach: () => this.#detachSideSubmission(draftText, images),
 				restore: () => this.#restoreResetSubmission(text),
+				onDispatch: activity.settle,
 			}))
 		) {
 			return;
@@ -1751,9 +1809,11 @@ export class InputController {
 			if (isContinueShortcut) {
 				await target.resume();
 			} else {
-				await this.ctx.withLocalSubmission(text, () => target.prompt(text, { streamingBehavior, images }), {
-					imageCount: images?.length ?? 0,
-				});
+				await this.ctx.withLocalSubmission(
+					text,
+					() => target.prompt(text, { streamingBehavior, images, onPromptAdmitted: activity.settle }),
+					{ imageCount: images?.length ?? 0 },
+				);
 			}
 		} catch (error) {
 			// Hand the message back, mirroring the main submit error path: restore
@@ -1967,6 +2027,7 @@ export class InputController {
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
 		preserveDraft = false,
+		onPromptAdmitted?: () => void,
 	): Promise<boolean> {
 		if (!isKnownSkillCommand(this.ctx, text)) return false;
 		const draftImages = images && images.length > 0 ? [...images] : undefined;
@@ -1995,6 +2056,7 @@ export class InputController {
 				imageLinks: draftImageLinks,
 				optimistic: true,
 				propagateErrors: true,
+				onPromptAdmitted,
 			});
 			if (!dispatched) restoreDraft();
 			return dispatched;
@@ -2014,7 +2076,13 @@ export class InputController {
 			this.ctx.showStatus("/retry is host-only during a collab session");
 			return;
 		}
-		const didRetry = await this.ctx.viewSession.retry();
+		const activity = this.trackSubmission();
+		let didRetry: boolean;
+		try {
+			didRetry = await this.ctx.viewSession.retry();
+		} finally {
+			activity.settle();
+		}
 		// Composer text is an unsent draft, not the request retry() resends.
 		if (!didRetry) {
 			this.ctx.showStatus("Nothing to retry");
@@ -2037,7 +2105,17 @@ export class InputController {
 		};
 		const images = source.images?.length ? [...source.images] : undefined;
 		const imageLinks = images && source.imageLinks?.length ? [...source.imageLinks] : undefined;
-		await this.#queueForYield(text, { images, imageLinks, detachedText: detached?.text });
+		const activity = this.trackSubmission();
+		try {
+			await this.#queueForYield(text, {
+				images,
+				imageLinks,
+				detachedText: detached?.text,
+				onPromptAdmitted: activity.settle,
+			});
+		} finally {
+			activity.settle();
+		}
 	}
 
 	async #queueForYield(
@@ -2048,6 +2126,8 @@ export class InputController {
 			imageLinks?: (string | undefined)[];
 			/** The submitted draft already left the editor; anything there now is newer. Restored on failure. */
 			detachedText?: string;
+			/** Forwarded as `PromptOptions.onPromptAdmitted` when the first message starts a turn. */
+			onPromptAdmitted?: () => void;
 		},
 	): Promise<void> {
 		// Queue shorthand reaches this helper before the normal guest input gate.
@@ -2116,7 +2196,13 @@ export class InputController {
 					try {
 						await this.ctx.withLocalSubmission(
 							first,
-							() => this.ctx.session.prompt(first, { images, streamingBehavior: "followUp", followUps }),
+							() =>
+								this.ctx.session.prompt(first, {
+									images,
+									streamingBehavior: "followUp",
+									followUps,
+									onPromptAdmitted: options.onPromptAdmitted,
+								}),
 							{ imageCount: images?.length ?? 0 },
 						);
 					} catch (error) {
@@ -2171,6 +2257,15 @@ export class InputController {
 
 	/** Send editor text as a follow-up message (queued behind current stream). */
 	async handleFollowUp(): Promise<void> {
+		const activity = this.trackSubmission();
+		try {
+			await this.#followUp(activity);
+		} finally {
+			activity.settle();
+		}
+	}
+
+	async #followUp(activity: SubmissionActivity): Promise<void> {
 		let text = this.#compactDraftImages(this.ctx.composer.expandedText().trim());
 		let images = this.ctx.composer.pendingImages.length > 0 ? [...this.ctx.composer.pendingImages] : undefined;
 		let imageLinks =
@@ -2181,7 +2276,7 @@ export class InputController {
 
 		// Focused subagent session: follow-ups go to it; non-chat input is gated.
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-			await this.#submitToFocusedSession(text, "followUp");
+			await this.#submitToFocusedSession(text, "followUp", activity);
 			return;
 		}
 
@@ -2221,7 +2316,7 @@ export class InputController {
 			} finally {
 				hooksDone.resolve();
 			}
-			await this.#dispatchFollowUp(text, images, imageLinks, origin, admitted);
+			await this.#dispatchFollowUp(text, images, imageLinks, origin, admitted, activity);
 		} finally {
 			admitted();
 		}
@@ -2234,10 +2329,14 @@ export class InputController {
 		imageLinks: (string | undefined)[] | undefined,
 		origin: ConversationPosition,
 		admitted: () => void,
+		activity: SubmissionActivity,
 	): Promise<void> {
 		// Ctrl+Enter detached the draft before the first await, so a side command
 		// has no editor state left to release; a render failure hands it back.
-		const restoreSideDraft = { restore: () => restoreDetachedDraft(this.ctx.composer, text, images, imageLinks) };
+		const restoreSideDraft = {
+			restore: () => restoreDetachedDraft(this.ctx.composer, text, images, imageLinks),
+			onDispatch: activity.settle,
+		};
 
 		// Compaction first: while compacting, free text gets queued via
 		// `queueCompactionMessage`, and `/skill:*` rides the same queue so a
@@ -2265,12 +2364,16 @@ export class InputController {
 			try {
 				const input =
 					(images?.length ?? 0) > 0 || (imageLinks?.length ?? 0) > 0 ? { images, imageLinks } : undefined;
-				const slashResult = await executeBuiltinSlashCommand(text, {
-					ctx: this.ctx,
-					input,
-					draftDetached: true,
-					followUp: origin,
-				});
+				const slashResult = await executeBuiltinSlashCommand(
+					text,
+					{
+						ctx: this.ctx,
+						input,
+						draftDetached: true,
+						followUp: origin,
+					},
+					{ onDispatch: activity.settle },
+				);
 				if (slashResult === true) {
 					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
 					return;
@@ -2280,6 +2383,7 @@ export class InputController {
 					// Record the original slash command text so Up Arrow recalls it.
 					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
 					text = slashResult;
+					activity.reopen();
 				}
 			} catch (error) {
 				restoreDetachedDraft(this.ctx.composer, text, images, imageLinks);
@@ -2293,7 +2397,7 @@ export class InputController {
 		// Skill commands invoke through the custom-message path regardless of
 		// which keybinding submitted them. Enter routes them as `steer`;
 		// Ctrl+Enter (this handler) routes them as `followUp`.
-		if (text && (await this.#invokeSkillCommand(text, "followUp", images, imageLinks, true))) {
+		if (text && (await this.#invokeSkillCommand(text, "followUp", images, imageLinks, true, activity.settle))) {
 			return;
 		}
 
@@ -2311,7 +2415,11 @@ export class InputController {
 				await this.ctx.withLocalSubmission(
 					text,
 					() => {
-						const pending = this.ctx.session.prompt(text, { streamingBehavior: "followUp", images });
+						const pending = this.ctx.session.prompt(text, {
+							streamingBehavior: "followUp",
+							images,
+							onPromptAdmitted: activity.settle,
+						});
 						admitted();
 						return pending;
 					},
@@ -2330,7 +2438,7 @@ export class InputController {
 			await this.ctx.withLocalSubmission(
 				text,
 				() => {
-					const pending = this.ctx.session.prompt(text, { images });
+					const pending = this.ctx.session.prompt(text, { images, onPromptAdmitted: activity.settle });
 					admitted();
 					return pending;
 				},
@@ -2412,17 +2520,22 @@ export class InputController {
 	}
 
 	/** Track an Enter submission from the moment it is taken until its dispatch ends. */
-	async #trackSubmission(text: string, dispatch: (text: string) => Promise<void>): Promise<void> {
+	async #trackSubmission(
+		text: string,
+		dispatch: (text: string, activity: SubmissionActivity) => Promise<void>,
+	): Promise<void> {
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
+		const activity = this.trackSubmission();
 		try {
-			await dispatch(text);
+			await dispatch(text, activity);
 		} catch (error) {
 			// Enter has already cleared the field. Keep the session usable, without erasing newer typing.
 			logger.error("Interactive submission failed", { err: error });
 			this.#restoreResetSubmission(text);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		} finally {
+			activity.settle();
 			this.#submissionDispatches.delete(done.promise);
 			done.resolve();
 		}

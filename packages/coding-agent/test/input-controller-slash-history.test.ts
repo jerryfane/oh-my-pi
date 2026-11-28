@@ -143,7 +143,10 @@ describe("input controller — slash command history (#3148)", () => {
 
 		await editor.onSubmit?.("/id [Image #1]");
 
-		expect(prompt).toHaveBeenCalledWith("/id [Image #1]", { images: [image] });
+		expect(prompt).toHaveBeenCalledWith("/id [Image #1]", {
+			images: [image],
+			onPromptAdmitted: expect.any(Function),
+		});
 		expect(addToHistory).toHaveBeenCalledWith("/id [Image #1]");
 		expect(onInputCallback).not.toHaveBeenCalled();
 		expect(editor.pendingImages).toEqual([]);
@@ -331,7 +334,7 @@ describe("input controller — bare slash commands opt-in", () => {
 
 		await editor.onSubmit?.("id");
 
-		expect(prompt).toHaveBeenCalledWith("/id", { images: undefined });
+		expect(prompt).toHaveBeenCalledWith("/id", { images: undefined, onPromptAdmitted: expect.any(Function) });
 		expect(onInputCallback).not.toHaveBeenCalled();
 	});
 

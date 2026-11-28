@@ -152,6 +152,7 @@ function runnerWith(sessionManager: SessionManager, select: ExtensionUIContext["
 			pasteToEditor: () => {},
 			setEditorText: () => {},
 			getEditorText: () => "",
+			getInputActivity: () => ({ editorFocused: false, dialogOpen: false, hasDraft: false, submitting: false }),
 			editor: async () => undefined,
 			addAutocompleteProvider: () => {},
 			get theme() {

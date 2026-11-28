@@ -642,6 +642,7 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.locallySubmittedUserSignatures.has("follow up after current response\u00000")).toBe(true);
 		expect(spies.prompt).toHaveBeenCalledWith("follow up after current response", {
 			streamingBehavior: "followUp",
+			onPromptAdmitted: expect.any(Function),
 		});
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
@@ -656,7 +657,10 @@ describe("InputController keybinding setup", () => {
 
 		expect(ctx.locallySubmittedUserSignatures.has("plain idle submit\u00000")).toBe(true);
 		// Idle submit calls prompt() with no streamingBehavior (images forwarded, undefined here).
-		expect(spies.prompt).toHaveBeenCalledWith("plain idle submit", { images: undefined });
+		expect(spies.prompt).toHaveBeenCalledWith("plain idle submit", {
+			images: undefined,
+			onPromptAdmitted: expect.any(Function),
+		});
 	});
 
 	it("surfaces and recovers from an idle follow-up dispatch failure", async () => {
@@ -958,6 +962,7 @@ describe("InputController keybinding setup", () => {
 		expect(spies.prompt).toHaveBeenCalledWith("for the new conversation", {
 			streamingBehavior: "followUp",
 			images: undefined,
+			onPromptAdmitted: expect.any(Function),
 		});
 		expect(editor.text()).toBe("/compact");
 	});
@@ -995,7 +1000,11 @@ describe("InputController keybinding setup", () => {
 		await editor.onSubmit?.("c");
 
 		expect(onInput).not.toHaveBeenCalled();
-		expect(spies.prompt).toHaveBeenCalledWith("c", { streamingBehavior: "steer", images: undefined });
+		expect(spies.prompt).toHaveBeenCalledWith("c", {
+			streamingBehavior: "steer",
+			images: undefined,
+			onPromptAdmitted: expect.any(Function),
+		});
 	});
 });
 
