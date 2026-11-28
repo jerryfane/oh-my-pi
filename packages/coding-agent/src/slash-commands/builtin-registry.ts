@@ -177,7 +177,7 @@ export async function executeBuiltinSlashCommand(
 		}
 		return true;
 	}
-	options?.onDispatch?.();
+	if (!command.mayReturnPrompt) options?.onDispatch?.();
 	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
 	if (command.handle) {
 		// No TUI-specific override: adapt the text-mode `handle`, routing output
@@ -224,7 +224,7 @@ export async function executeViewedBuiltinSlashCommand(
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
 	const viewed = runtime.ctx.viewSession;
 	if (!isLocalAgentSession(viewed)) return false;
-	options?.onDispatch?.();
+	if (!command.mayReturnPrompt) options?.onDispatch?.();
 	const ctx = runtime.ctx;
 	const result = await command.handle(
 		parsed,

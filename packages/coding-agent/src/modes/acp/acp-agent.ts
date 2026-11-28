@@ -57,6 +57,7 @@ import {
 	type ExtensionUIDialogOptions,
 	getExtensionUISelectOptionLabel,
 	timedOutAskDialogResult,
+	unobservableInputActivity,
 } from "../../extensibility/extensions";
 import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
@@ -1025,7 +1026,7 @@ export function createAcpExtensionUiContext(
 		setEditorText: () => {},
 		getEditorText: () => "",
 		// The ACP client owns the input surface; the agent cannot observe it.
-		getInputActivity: () => ({ editorFocused: false, dialogOpen: false, hasDraft: false, submitting: false }),
+		getInputActivity: unobservableInputActivity,
 		editor: async (title, prefill, dialogOptions) => {
 			if (!supportsForm) return undefined;
 			const value = await elicitFromAcpClient(

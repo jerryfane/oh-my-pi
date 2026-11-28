@@ -123,6 +123,12 @@ type SlashCommandHandler<Runtime> =
 
 /** Unified slash-command spec consumed by both TUI and ACP dispatchers. */
 export interface SlashCommandSpec extends BuiltinSlashCommand {
+	/**
+	 * True when the command may return `{ prompt }` for immediate submission rather than
+	 * consuming the turn locally. Keeps submission activity armed across resolution so
+	 * extensions do not observe an idle gap before the prompt reaches the session.
+	 */
+	mayReturnPrompt?: boolean;
 	/** ACP-specific override for `description` in `available_commands_update`. */
 	acpDescription?: string;
 	/** ACP-specific override for the advertised input hint. */

@@ -397,6 +397,11 @@ export interface ExtensionInputActivity {
 	submitting: boolean;
 }
 
+/** Fresh all-false snapshot for hosts that cannot observe local input (RPC, ACP, print, subagents, no UI). */
+export function unobservableInputActivity(): ExtensionInputActivity {
+	return { editorFocused: false, dialogOpen: false, hasDraft: false, submitting: false };
+}
+
 /** The renderings of a tool-approval prompt passed to `ExtensionUIContext.approve()`. */
 export interface ExtensionApprovalPrompt {
 	full: string;

@@ -151,8 +151,6 @@ export type SubmittedUserInput = {
 export interface SubmissionActivity {
 	/** Stop counting this submission as being prepared. Idempotent; safe to pass as `onPromptAdmitted`. */
 	readonly settle: () => void;
-	/** Count it again: a local command handed text back to submit as a prompt. */
-	readonly reopen: () => void;
 }
 
 /** A dialog that hands typing to the composer: registered by the ExtensionUiController approval, form and ask presenters, read by InputController's image and HTML paste routing. */
