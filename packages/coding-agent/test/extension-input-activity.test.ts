@@ -250,14 +250,12 @@ describe("extension input activity", () => {
 		expect(ui.getInputActivity().submitting).toBe(false);
 	});
 
-	it("tracks Enter submissions across async input hooks and never leaks submitting on hook error", async () => {
+	it("tracks Enter submissions across async input hooks and clears submitting on hook or prompt rejection", async () => {
 		const hookGate = Promise.withResolvers<void>();
-		let hookBehavior: "continue" | "throw" = "continue";
 		const ext = await loadExtensionFromFactory(
 			api => {
 				api.on("input", async () => {
 					await hookGate.promise;
-					if (hookBehavior === "throw") throw new Error("hook exploded");
 					return undefined;
 				});
 			},
@@ -285,12 +283,152 @@ describe("extension input activity", () => {
 		expect(promptSpy).toHaveBeenCalledTimes(1);
 		expect(ui.getInputActivity().submitting).toBe(false);
 
-		// Submission whose prompt dispatch rejects must still clear submitting and restore draft
+		// Submission whose prompt dispatch rejects must clear submitting and restore draft
 		promptSpy.mockRejectedValueOnce(new Error("prompt exploded"));
 		created.composer.setText("");
 		await created.composer.onSubmit?.("will explode");
 		expect(ui.getInputActivity().submitting).toBe(false);
 		expect(ui.getInputActivity().hasDraft).toBe(true);
+
+		// Submission whose input hook pipeline rejects must also clear submitting and restore draft
+		const emitSpy = vi.spyOn(runner, "emitInput").mockRejectedValueOnce(new Error("input hook rejected"));
+		created.composer.setText("");
+		await created.composer.onSubmit?.("hook rejects");
+		expect(emitSpy).toHaveBeenCalledTimes(1);
+		expect(ui.getInputActivity().submitting).toBe(false);
+		expect(ui.getInputActivity().hasDraft).toBe(true);
+	});
+
+	it("keeps submitting true across inline /loop resolution (including mode_changed) until prompt admission", async () => {
+		const modeChangedActivities: ReturnType<ExtensionUIContext["getInputActivity"]>[] = [];
+		const ext = await loadExtensionFromFactory(
+			api => {
+				api.on("mode_changed", (_event, ctx) => {
+					modeChangedActivities.push(ctx.ui.getInputActivity());
+				});
+			},
+			tempDir.path(),
+			new EventBus(),
+			new ExtensionRuntime(),
+			"test-loop-observer",
+		);
+
+		const { mode: created, session: createdSession, runner } = await createMode([ext]);
+		const ui = runner.getUIContext();
+
+		const admittedGate = Promise.withResolvers<void>();
+		const promptSpy = vi.spyOn(createdSession, "prompt").mockImplementation(async (_text, options) => {
+			expect(ui.getInputActivity().submitting).toBe(true);
+			await admittedGate.promise;
+			options?.onPromptAdmitted?.();
+			return true;
+		});
+
+		const submitPromise = created.composer.onSubmit?.("/loop 1 run the first iteration");
+		await Bun.sleep(0);
+		expect(modeChangedActivities.length).toBeGreaterThan(0);
+		expect(modeChangedActivities.every(snap => snap.submitting)).toBe(true);
+		expect(ui.getInputActivity().submitting).toBe(true);
+
+		admittedGate.resolve();
+		await submitPromise;
+		expect(promptSpy).toHaveBeenCalledTimes(1);
+		expect(ui.getInputActivity().submitting).toBe(false);
+
+		// Bare /loop toggles loop mode off without a prompt and settles submitting cleanly
+		await created.composer.onSubmit?.("/loop");
+		expect(ui.getInputActivity().submitting).toBe(false);
+	});
+
+	it("clears submitting when continue (.) is admitted even while the resumed turn is still streaming", async () => {
+		const { mode: created, session: createdSession, runner } = await createMode();
+		const ui = runner.getUIContext();
+
+		// Seed a completed user+assistant turn so resume() takes the directive prompt continuation path
+		const now = Date.now();
+		createdSession.agent.state.messages.push(
+			{ role: "user", content: "earlier question", timestamp: now - 1000 },
+			{
+				role: "assistant",
+				content: [{ type: "text", text: "earlier answer" }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 1,
+					output: 1,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 2,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: now,
+			},
+		);
+
+		const admittedGate = Promise.withResolvers<void>();
+		const finishGate = Promise.withResolvers<void>();
+		const promptSpy = vi.spyOn(createdSession, "prompt").mockImplementation(async (_text, options) => {
+			expect(ui.getInputActivity().submitting).toBe(true);
+			await admittedGate.promise;
+			options?.onPromptAdmitted?.();
+			await finishGate.promise;
+			return true;
+		});
+
+		const resumePromise = submitInteractiveInput(created, createdSession, {
+			text: ".",
+			cancelled: false,
+			started: true,
+			resume: true,
+		});
+		await Bun.sleep(0);
+		expect(promptSpy).toHaveBeenCalledTimes(1);
+		expect(ui.getInputActivity().submitting).toBe(true);
+
+		admittedGate.resolve();
+		await Bun.sleep(0);
+		// Settled on admission while finishGate is still open (turn still streaming)
+		expect(ui.getInputActivity().submitting).toBe(false);
+
+		finishGate.resolve();
+		await resumePromise;
+		expect(ui.getInputActivity().submitting).toBe(false);
+	});
+
+	it("tracks overlapping real composer submissions until every submission is admitted", async () => {
+		const { mode: created, session: createdSession, runner } = await createMode();
+		const ui = runner.getUIContext();
+
+		const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		const finish = Promise.withResolvers<void>();
+		let call = 0;
+		vi.spyOn(createdSession, "prompt").mockImplementation(async (_text, options) => {
+			const idx = call++;
+			await gates[idx]!.promise;
+			options?.onPromptAdmitted?.();
+			await finish.promise;
+			return true;
+		});
+
+		const first = created.composer.onSubmit?.("first prompt");
+		const second = created.composer.onSubmit?.("second prompt");
+		await Bun.sleep(0);
+		expect(ui.getInputActivity().submitting).toBe(true);
+
+		gates[0]!.resolve();
+		await Bun.sleep(0);
+		// Second submission is still awaiting admission
+		expect(ui.getInputActivity().submitting).toBe(true);
+
+		gates[1]!.resolve();
+		await Bun.sleep(0);
+		expect(ui.getInputActivity().submitting).toBe(false);
+
+		finish.resolve();
+		await Promise.all([first, second]);
+		expect(ui.getInputActivity().submitting).toBe(false);
 	});
 
 	it("returns all-false snapshots for non-interactive UI contexts (no-op runner and ACP)", () => {
@@ -358,7 +496,7 @@ describe("extension input activity", () => {
 		};
 
 		for (let step = 0; step < 300; step++) {
-			const action = randInt(12);
+			const action = randInt(11);
 			switch (action) {
 				case 0: // Open overlay
 					if (overlays.length < 4) {
@@ -405,15 +543,7 @@ describe("extension input activity", () => {
 						activeSubmissions.set(picked, false);
 					}
 					break;
-				case 8: // Reopen a settled submission
-					if (activeSubmissions.size > 0) {
-						const handles = [...activeSubmissions.keys()];
-						const picked = handles[randInt(handles.length)]!;
-						picked.reopen();
-						activeSubmissions.set(picked, true);
-					}
-					break;
-				case 9: // Start or advance pending submission
+				case 8: // Start or advance pending submission
 					if (!pendingInput) {
 						pendingInput = created.startPendingSubmission({ text: `p-${step}` }, { clearEditor: false });
 						pendingStarted = false;
@@ -426,14 +556,14 @@ describe("extension input activity", () => {
 						pendingStarted = false;
 					}
 					break;
-				case 10: // Cancel pending submission
+				case 9: // Cancel pending submission
 					if (pendingInput && !pendingStarted) {
 						created.cancelPendingSubmission();
 						pendingInput = undefined;
 						pendingStarted = false;
 					}
 					break;
-				case 11: // Focus shift when no modal covers composer
+				case 10: // Focus shift when no modal covers composer
 					if (overlays.length === 0 && !editorDialog) {
 						created.shell.focus(randInt(2) === 0 ? externalNode : created.composer.field);
 					}

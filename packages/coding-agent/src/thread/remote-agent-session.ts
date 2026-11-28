@@ -807,7 +807,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return restored;
 	}
 
-	resume(): Promise<void> {
+	resume(_options?: { onAdmitted?: () => void }): Promise<void> {
 		return this.#command("resume");
 	}
 
