@@ -171,7 +171,7 @@ export async function executeBuiltinSlashCommand(
 		}
 		return true;
 	}
-	options?.onDispatch?.();
+	if (!command.mayReturnPrompt) options?.onDispatch?.();
 	if (command.handleTui) {
 		const result = await command.handleTui(parsed, runtime);
 		if (result && typeof result === "object" && "prompt" in result) return result.prompt;

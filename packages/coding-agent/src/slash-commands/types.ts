@@ -172,6 +172,12 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	/** When false, the dispatcher refuses to handle invocations that include arguments. */
 	allowArgs?: boolean;
 	/**
+	 * True when the command may return `{ prompt }` for immediate submission rather than
+	 * consuming the turn locally. Keeps submission activity armed across resolution so
+	 * extensions do not observe an idle gap before the prompt reaches the session.
+	 */
+	mayReturnPrompt?: boolean;
+	/**
 	 * ACP-specific override for `description`. Used by `ACP_BUILTIN_SLASH_COMMANDS`
 	 * when building `available_commands_update` payloads so the client receives
 	 * mode-appropriate copy (e.g. `/dump` advertises "Return full transcript as

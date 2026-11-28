@@ -125,6 +125,7 @@ import type {
 	UserPythonEvent,
 	UserPythonEventResult,
 } from "./types";
+import { unobservableInputActivity } from "./types";
 
 import {
 	cfgExtensionAssistantTextRenderers,
@@ -567,7 +568,7 @@ const noOpUIContext: ExtensionUIContext = {
 	setEditorText: () => {},
 	pasteToEditor: () => {},
 	getEditorText: () => "",
-	getInputActivity: () => ({ editorFocused: false, dialogOpen: false, hasDraft: false, submitting: false }),
+	getInputActivity: unobservableInputActivity,
 	editor: async () => undefined,
 	addAutocompleteProvider: () => {},
 	get theme() {
