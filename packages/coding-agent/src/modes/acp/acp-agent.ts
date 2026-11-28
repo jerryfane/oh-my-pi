@@ -1026,6 +1026,8 @@ export function createAcpExtensionUiContext(
 		pasteToEditor: () => {},
 		setEditorText: () => {},
 		getEditorText: () => "",
+		// The ACP client owns the input surface; the agent cannot observe it.
+		getInputActivity: () => ({ editorFocused: false, dialogOpen: false, hasDraft: false, submitting: false }),
 		editor: async (title, prefill, dialogOptions) => {
 			if (!supportsForm) return undefined;
 			const value = await elicitFromAcpClient(

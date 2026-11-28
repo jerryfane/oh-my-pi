@@ -2117,7 +2117,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A row meant for another transcript is refused here, where it would be appended.
 		const rows: CustomMessage[] = [];
 		for (const row of this.#pendingExcludedRows.splice(0)) {
-			if (this.#recordedRowWaiters.get(row)?.signal?.aborted) this.#settleRecordedRow(row, new StaleTranscriptError());
+			if (this.#recordedRowWaiters.get(row)?.signal?.aborted)
+				this.#settleRecordedRow(row, new StaleTranscriptError());
 			else rows.push(row);
 		}
 		if (connected) {
