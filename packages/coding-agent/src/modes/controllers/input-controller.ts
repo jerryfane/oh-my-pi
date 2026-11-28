@@ -369,9 +369,6 @@ export class InputController {
 			settle: () => {
 				preparing.delete(activity);
 			},
-			reopen: () => {
-				preparing.add(activity);
-			},
 		};
 		preparing.add(activity);
 		return activity;
@@ -1795,7 +1792,7 @@ export class InputController {
 					// The input loop is parked on the running turn's prompt; resume here.
 					this.#clearDraft();
 					try {
-						await this.ctx.session.resume();
+						await this.ctx.session.resume({ onAdmitted: activity.settle });
 					} catch (error) {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
 					}
@@ -1891,7 +1888,6 @@ export class InputController {
 						? stripDraftPrefix(richText, text.length - remaining.length)
 						: undefined;
 					text = remaining;
-					activity.reopen();
 				}
 			}
 
@@ -2216,7 +2212,7 @@ export class InputController {
 	 */
 	async #runSideFileCommand(
 		text: string,
-		draft: { detach?: () => void; restore: () => void; onDispatch?: () => void },
+		draft: { detach?: () => void; restore: () => void; onDispatch: () => void },
 	): Promise<boolean> {
 		const invocation = parseFileSlashInvocation(text);
 		if (!invocation || !this.ctx.fileSlashCommands.has(invocation.name)) return false;
@@ -2236,7 +2232,7 @@ export class InputController {
 		}
 		this.ctx.composer.addToHistory(text);
 		draft.detach?.();
-		draft.onDispatch?.();
+		draft.onDispatch();
 		const args = invocation.args.trim();
 		await this.ctx.handleBtwCommand(question, undefined, args ? `/${command.name} ${args}` : `/${command.name}`);
 		return true;
@@ -2374,7 +2370,7 @@ export class InputController {
 		this.#clearDraft(text, richText);
 		try {
 			if (resume) {
-				await target.resume();
+				await target.resume({ onAdmitted: activity.settle });
 			} else {
 				await this.ctx.withLocalSubmission(
 					text,
@@ -2793,7 +2789,7 @@ export class InputController {
 			imageLinks?: (string | undefined)[];
 			original?: { text: string; richText?: readonly RichTextPart[] };
 			/** Forwarded as `PromptOptions.onPromptAdmitted` when the first message starts a turn. */
-			onPromptAdmitted?: () => void;
+			onPromptAdmitted: () => void;
 		},
 	): Promise<void> {
 		const composer = this.ctx.composer;
@@ -3059,7 +3055,6 @@ export class InputController {
 						? stripDraftPrefix(richText, text.length - remaining.length)
 						: undefined;
 					text = remaining;
-					activity.reopen();
 				}
 			} catch (error) {
 				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);

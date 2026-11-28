@@ -506,6 +506,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		acpInputHint: "[off] [count|duration] [--while|--until '<cmd>'] [prompt]",
 		hostFeature: "loop",
 		allowArgs: true,
+		mayReturnPrompt: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!runtime.ctx.loopModeEnabled) return "Loop: off";
 			if (runtime.ctx.loopModePaused) return "Loop: paused";
