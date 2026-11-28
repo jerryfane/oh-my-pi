@@ -249,7 +249,7 @@ async function dispatchBuiltinSlashCommand(
 		}
 		return true;
 	}
-	options?.onDispatch?.();
+	if (!command.mayReturnPrompt) options?.onDispatch?.();
 	if (focused && !focused.tui) {
 		const { ctx } = runtime;
 		const session = ctx.viewSession;

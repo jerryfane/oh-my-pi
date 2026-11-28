@@ -33,6 +33,7 @@ import {
 	type ExtensionWidgetOptions,
 	getExtensionUISelectOptionLabel,
 	timedOutAskDialogResult,
+	unobservableInputActivity,
 } from "../../extensibility/extensions";
 import {
 	type BuiltSkillPromptMessage,
@@ -2030,7 +2031,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 		getInputActivity(): ExtensionInputActivity {
 			// The RPC client owns the input surface; the agent cannot observe it.
-			return { editorFocused: false, dialogOpen: false, hasDraft: false, submitting: false };
+			return unobservableInputActivity();
 		}
 
 		async editor(
