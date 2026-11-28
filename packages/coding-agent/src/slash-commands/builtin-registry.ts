@@ -253,7 +253,7 @@ async function dispatchBuiltinSlashCommand(
 		}
 		return true;
 	}
-	options?.onDispatch?.();
+	if (!command.mayReturnPrompt) options?.onDispatch?.();
 	// A focused view runs the same handler as main; session-scoped handlers act on the viewed session.
 	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
 	if (command.handle) {
