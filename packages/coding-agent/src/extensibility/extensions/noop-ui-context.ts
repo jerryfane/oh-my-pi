@@ -26,6 +26,7 @@ export function createNoOpUIContext(getLinkClicksAvailable: () => boolean): Exte
 		setEditorText: () => {},
 		pasteToEditor: () => {},
 		getEditorText: () => "",
+		getInputActivity: () => ({ editorFocused: false, dialogOpen: false, hasDraft: false, submitting: false }),
 		editor: async () => undefined,
 		addAutocompleteProvider: () => {},
 		get theme() {
