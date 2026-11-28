@@ -290,9 +290,6 @@ export class InputController {
 			settle: () => {
 				preparing.delete(activity);
 			},
-			reopen: () => {
-				preparing.add(activity);
-			},
 		};
 		preparing.add(activity);
 		return activity;
@@ -1221,7 +1218,7 @@ export class InputController {
 					// The input loop is parked on the running turn's prompt; resume here.
 					this.#clearDraft();
 					try {
-						await this.ctx.session.resume();
+						await this.ctx.session.resume({ onAdmitted: activity.settle });
 					} catch (error) {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
 					}
@@ -1324,7 +1321,6 @@ export class InputController {
 					// "/loop 10 fix bug" rather than just "fix bug".
 					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
 					text = slashResult;
-					activity.reopen();
 				}
 			}
 
@@ -1666,7 +1662,7 @@ export class InputController {
 	 */
 	async #runSideFileCommand(
 		text: string,
-		draft: { detach?: () => void; restore: () => void; onDispatch?: () => void },
+		draft: { detach?: () => void; restore: () => void; onDispatch: () => void },
 	): Promise<boolean> {
 		const invocation = parseFileSlashInvocation(text);
 		if (!invocation || !this.ctx.fileSlashCommands.has(invocation.name)) return false;
@@ -1686,7 +1682,7 @@ export class InputController {
 		}
 		this.ctx.composer.addToHistory(text);
 		draft.detach?.();
-		draft.onDispatch?.();
+		draft.onDispatch();
 		const args = invocation.args.trim();
 		await this.ctx.handleBtwCommand(question, undefined, args ? `/${command.name} ${args}` : `/${command.name}`);
 		return true;
@@ -1807,7 +1803,7 @@ export class InputController {
 		this.#clearDraft(text);
 		try {
 			if (isContinueShortcut) {
-				await target.resume();
+				await target.resume({ onAdmitted: activity.settle });
 			} else {
 				await this.ctx.withLocalSubmission(
 					text,
@@ -2127,7 +2123,7 @@ export class InputController {
 			/** The submitted draft already left the editor; anything there now is newer. Restored on failure. */
 			detachedText?: string;
 			/** Forwarded as `PromptOptions.onPromptAdmitted` when the first message starts a turn. */
-			onPromptAdmitted?: () => void;
+			onPromptAdmitted: () => void;
 		},
 	): Promise<void> {
 		// Queue shorthand reaches this helper before the normal guest input gate.
@@ -2383,7 +2379,6 @@ export class InputController {
 					// Record the original slash command text so Up Arrow recalls it.
 					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
 					text = slashResult;
-					activity.reopen();
 				}
 			} catch (error) {
 				restoreDetachedDraft(this.ctx.composer, text, images, imageLinks);
