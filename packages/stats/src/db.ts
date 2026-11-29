@@ -503,9 +503,16 @@ function initializeStatsDatabase(database: Database): void {
 	const factoryRepoColumns = database.query("PRAGMA table_info(factory_pr_repos)").all() as { name: string }[];
 	if (!factoryRepoColumns.some(column => column.name === "checkpoint_at")) {
 		database.run("ALTER TABLE factory_pr_repos ADD COLUMN checkpoint_at INTEGER");
-		// Legacy completion timestamps cannot prove coverage of merges that landed during paging;
-		// require one recovery backfill before trusting incremental checkpoints.
-		database.run("UPDATE factory_pr_repos SET backfilled = 0 WHERE checkpoint_at IS NULL");
+	}
+	// One-time invalidation of any pre-migration checkpoints (both missing checkpoint_at
+	// and completion-time timestamps copied by earlier builds) so upgraded DBs perform
+	// one recovery backfill before trusting incremental checkpoints.
+	const checkpointMigrated = database.query("SELECT 1 FROM meta WHERE key = 'factory_pr_checkpoint_v1'").get();
+	if (!checkpointMigrated) {
+		database.transaction(() => {
+			database.run("UPDATE factory_pr_repos SET checkpoint_at = NULL, backfilled = 0");
+			database.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('factory_pr_checkpoint_v1', '1')");
+		})();
 	}
 	// Canonicalize any legacy mixed-case repository keys in place so SQLite primary keys stay lowercase.
 	if (database.query("SELECT 1 FROM factory_prs WHERE repo != LOWER(repo) LIMIT 1").get()) {

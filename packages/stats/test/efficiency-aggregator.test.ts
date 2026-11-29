@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { buildUtcEfficiencySeries } from "../src/client/routes/EfficiencyRoute";
-import { initDb } from "../src/db";
+import { closeDb, initDb } from "../src/db";
 import {
 	canonicalizeRepoSlug,
 	computeEfficiencyDashboardStats,
@@ -265,7 +265,7 @@ describe("factory efficiency aggregator", () => {
 	});
 
 	it("exhausts >100 pages without silent truncation and captures coverage checkpoint before paging", async () => {
-		const db = await initDb();
+		let db = await initDb();
 		const totalPages = 105;
 		const baseTs = Date.now() - 1000;
 		let pagesFetched = 0;
@@ -325,13 +325,24 @@ describe("factory efficiency aggregator", () => {
 		expect(emptyPageStatus.syncedRepoCount).toBe(1);
 		expect(emptyPageStatus.lastSyncedAt).not.toBeNull();
 
-		// A legacy repo row without checkpoint_at must NOT be trusted for incremental cutoffs:
-		// it must force a full recovery backfill before advancing checkpoint_at.
+		// Reopening a persisted DB whose factory_pr_repos row was written by an earlier build
+		// (checkpoint_at = last_synced_at = 12:30, backfilled = 1, without factory_pr_checkpoint_v1)
+		// must invalidate that copied checkpoint once, withhold freshness, and run a full recovery backfill.
+		const legacyTs = Date.parse("2026-11-29T12:30:00Z");
 		db.prepare(
-			"INSERT OR REPLACE INTO factory_pr_repos (repo, last_synced_at, checkpoint_at, last_error, backfilled) VALUES (?, ?, NULL, NULL, 1)",
-		).run("owner/legacy-upgrade", Date.parse("2026-11-29T12:30:00Z"));
+			"INSERT OR REPLACE INTO factory_pr_repos (repo, last_synced_at, checkpoint_at, last_error, backfilled) VALUES (?, ?, ?, NULL, 1)",
+		).run("owner/legacy-upgrade", legacyTs, legacyTs);
+		db.prepare("DELETE FROM meta WHERE key = 'factory_pr_checkpoint_v1'").run();
+		closeDb();
+
+		db = await initDb();
+		const invalidatedRow = db
+			.prepare("SELECT checkpoint_at, backfilled FROM factory_pr_repos WHERE repo = 'owner/legacy-upgrade'")
+			.get() as { checkpoint_at: number | null; backfilled: number };
+		expect(invalidatedRow).toEqual({ checkpoint_at: null, backfilled: 0 });
+
 		const legacyCursors: Array<string | null> = [];
-		await syncFactoryPrs({
+		const recoveredLegacy = await syncFactoryPrs({
 			repos: ["owner/legacy-upgrade"],
 			pageFetcher: async (repo, cursor) => {
 				legacyCursors.push(cursor);
@@ -368,9 +379,19 @@ describe("factory efficiency aggregator", () => {
 			},
 		});
 		expect(legacyCursors).toEqual([null, "p2"]);
+		expect(recoveredLegacy.lastSyncedAt).not.toBeNull();
 		expect(
 			db.prepare("SELECT number FROM factory_prs WHERE repo = 'owner/legacy-upgrade' AND number = 1").get(),
 		).toEqual({ number: 1 });
+
+		// A subsequent reopen with factory_pr_checkpoint_v1 set must keep the new valid checkpoint intact.
+		closeDb();
+		db = await initDb();
+		const preservedRow = db
+			.prepare("SELECT checkpoint_at, backfilled FROM factory_pr_repos WHERE repo = 'owner/legacy-upgrade'")
+			.get() as { checkpoint_at: number | null; backfilled: number };
+		expect(preservedRow.checkpoint_at).not.toBeNull();
+		expect(preservedRow.backfilled).toBe(1);
 
 		// Verify checkpoint_at is captured BEFORE paging (so a long sync that finishes 15m later
 		// does not skip PRs merged after page 1 was read).
