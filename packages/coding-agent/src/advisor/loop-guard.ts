@@ -3,15 +3,7 @@ import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { ToolCallLoopGuard } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
-import { renderToolCallLoopRedirect } from "../session/tool-call-loop-redirect";
-import { toolCommandCallName } from "../tools/tool-commands";
-
-import {
-	cfgModelToolCallLoopGuardEnabled,
-	cfgModelToolCallLoopGuardExemptTools,
-	cfgModelToolCallLoopGuardMaxCycleLength,
-	cfgModelToolCallLoopGuardThreshold,
-} from "../session/settings";
+import { readToolCallLoopGuardConfig, renderToolCallLoopRedirect } from "../session/tool-call-loop-redirect";
 
 /** Capabilities the advisor loop guard borrows from its agent. */
 export interface AdvisorLoopGuardHost {
@@ -99,24 +91,14 @@ export class AdvisorLoopGuard {
 	}
 
 	#activeGuard(): ToolCallLoopGuard | undefined {
-		if (cfgModelToolCallLoopGuardEnabled.get(this.#host.settings) !== true) {
+		const config = readToolCallLoopGuardConfig(this.#host.settings);
+		if (!config) {
 			this.reset();
 			return undefined;
 		}
-		const threshold = cfgModelToolCallLoopGuardThreshold.get(this.#host.settings);
-		const maxCycleLength = cfgModelToolCallLoopGuardMaxCycleLength.get(this.#host.settings);
-		const exemptTools = cfgModelToolCallLoopGuardExemptTools
-			.get(this.#host.settings)
-			.filter((tool): tool is string => typeof tool === "string" && tool.length > 0);
-		const settingsKey = `${threshold}:${maxCycleLength}:${JSON.stringify(exemptTools)}`;
-		if (!this.#guard || this.#guardSettingsKey !== settingsKey) {
-			this.#guard = new ToolCallLoopGuard({
-				threshold,
-				maxCycleLength,
-				exemptTools,
-				exemptionAlias: toolCommandCallName,
-			});
-			this.#guardSettingsKey = settingsKey;
+		if (!this.#guard || this.#guardSettingsKey !== config.key) {
+			this.#guard = new ToolCallLoopGuard(config.options);
+			this.#guardSettingsKey = config.key;
 		}
 		return this.#guard;
 	}
