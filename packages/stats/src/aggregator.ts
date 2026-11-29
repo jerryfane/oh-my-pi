@@ -2,12 +2,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDbPath, getStatsDbPath, isRecord, workerHostEntry } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { extractAgyConversationId, needsAgySummaryReparse } from "./agy-parser";
 import {
 	applySessionParseResults,
 	completeSessionSync,
 	getRecentErrors as dbGetRecentErrors,
 	getRecentRequests as dbGetRecentRequests,
 	type FileOffset,
+	getAgyMirrorFilesForConversations,
 	getFileOffsets,
 	getMessageById,
 	getMessageCount,
@@ -20,6 +22,7 @@ import {
 	getSessionEntry,
 	listAllSessionFiles,
 	matchesSessionFile,
+	needsAgyMirrorReparse,
 	type ParseSessionResult,
 	parseSessionFile,
 	type SessionParserState,
@@ -301,7 +304,24 @@ async function syncAllSessionsLocked(
 	await initDb();
 	const replay = prepareSessionSync();
 
-	const files = opts?.files ?? (await orderForIngest(await listAllSessionFiles()));
+	const files = opts?.files
+		? (() => {
+				const requested = [...opts.files];
+				const canonicalIds = requested
+					.map(file => extractAgyConversationId(file))
+					.filter((cid): cid is string => cid !== null);
+				if (canonicalIds.length > 0) {
+					const seen = new Set(requested);
+					for (const mirrorFile of getAgyMirrorFilesForConversations(canonicalIds)) {
+						if (!seen.has(mirrorFile)) {
+							seen.add(mirrorFile);
+							requested.push(mirrorFile);
+						}
+					}
+				}
+				return requested;
+			})()
+		: await orderForIngest(await listAllSessionFiles());
 	let totalProcessed = 0;
 	let totalChanges = 0;
 	let filesProcessed = 0;
@@ -380,17 +400,19 @@ async function syncAllSessionsLocked(
 		const metadataIndex = index - metadataStart;
 		const { fileStats, stored } = (await metadata)[metadataIndex];
 		if (failed || !fileStats) return null;
+		const sessionFile = files[index];
 		if (
 			!replay &&
 			stored?.parserState &&
 			stored.lastModified === fileStats.mtimeMs &&
 			stored.parserState.size === fileStats.size &&
-			matchesSessionFile(stored.parserState, fileStats)
+			matchesSessionFile(stored.parserState, fileStats) &&
+			!(await needsAgySummaryReparse(sessionFile, stored.parserState)) &&
+			!(await needsAgyMirrorReparse(stored.parserState))
 		) {
 			return null;
 		}
 
-		const sessionFile = files[index];
 		const unknownIdentity = stored !== undefined && !stored.parserState;
 		const fromOffset = unknownIdentity ? 0 : (stored?.offset ?? 0);
 		const result = await parse(sessionFile, fromOffset, stored?.parserState, replay);

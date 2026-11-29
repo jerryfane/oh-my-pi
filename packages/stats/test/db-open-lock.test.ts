@@ -124,4 +124,63 @@ describe("opening the stats database", () => {
 	it("reads no activity before any database exists", () => {
 		expect(db.readDailyActivity()).toBeNull();
 	});
+
+	it("does not publish an unmigrated db singleton when initDb fails on a transient write lock and completes backfills on retry", async () => {
+		await db.initDb();
+		const ts = Date.now() - 60_000;
+		db.insertMessageStats([
+			{
+				...request("agy-lock-retry", ts),
+				provider: "agy-cli",
+				api: "agy-cli",
+				model: "gemini-4-neon-high",
+				usage: {
+					input: 1_000_000,
+					output: 100_000,
+					cacheRead: 1_000_000,
+					cacheWrite: 0,
+					totalTokens: 2_100_000,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			},
+		]);
+		db.closeDb();
+
+		// Put the database in a pending-backfill state so initDb must write during migrations.
+		const raw = new Database(getStatsDbPath());
+		raw.run(
+			"UPDATE messages SET cost_input = 0, cost_output = 0, cost_cache_read = 0, cost_cache_write = 0, cost_total = 0, cost_no_cache_input = 0, cost_unpriced = 1 WHERE entry_id = 'agy-lock-retry'",
+		);
+		raw.run("DELETE FROM meta WHERE key = 'agy_cli_catalog_cost_v1'");
+		raw.close();
+
+		const prevTimeout = process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
+		process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = "25";
+		try {
+			await expect(whileLocked(() => db.initDb())).rejects.toThrow(/locked|busy/i);
+			// Failed init must close its handle and leave the singleton unset so retry re-runs migrations.
+			expect(db.currentDb()).toBeNull();
+
+			// Retry after the transient lock clears: migrations must run and backfill the agy-cli row.
+			await db.initDb();
+			expect(db.currentDb()).not.toBeNull();
+			const row = db
+				.currentDb()!
+				.query<{ cost_total: number; cost_no_cache_input: number; cost_unpriced: number }, []>(
+					"SELECT cost_total, cost_no_cache_input, cost_unpriced FROM messages WHERE entry_id = 'agy-lock-retry'",
+				)
+				.get();
+			expect(row?.cost_total).toBeCloseTo(4.65, 6);
+			expect(row?.cost_no_cache_input).toBeCloseTo(6.0, 6);
+			expect(row?.cost_unpriced).toBe(0);
+			const sentinel = db
+				.currentDb()!
+				.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'agy_cli_catalog_cost_v1'")
+				.get();
+			expect(sentinel?.value).toBe("complete");
+		} finally {
+			if (prevTimeout === undefined) delete process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
+			else process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = prevTimeout;
+		}
+	}, 20_000);
 });

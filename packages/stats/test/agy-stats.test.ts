@@ -9,10 +9,11 @@ import {
 	getToolDashboardStats,
 	syncAllSessions,
 } from "@oh-my-pi/omp-stats/aggregator";
-import { getRecentRequests, initDb } from "@oh-my-pi/omp-stats/db";
+import { resetAgySummaryCache, resolveAgyConversationMeta } from "@oh-my-pi/omp-stats/agy-parser";
+import { closeDb, getRecentRequests, initDb } from "@oh-my-pi/omp-stats/db";
 import { StatsLive } from "@oh-my-pi/omp-stats/live";
 import type { LiveStatus } from "@oh-my-pi/omp-stats/shared-types";
-import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 const AGY_CLI_API = "agy-cli";
@@ -267,9 +268,17 @@ describe("agy transcript ingestion", () => {
 				model: "agy-cli/gemini-4-neon-medium",
 			},
 			{
+				type: "custom",
+				id: "agy-s1",
+				parentId: "agy-1",
+				timestamp: nowIso,
+				customType: "agy_session",
+				data: { conversationId: "conv-dedupe" },
+			},
+			{
 				type: "message",
 				id: "agy-2",
-				parentId: "agy-1",
+				parentId: "agy-s1",
 				timestamp: nowIso,
 				message: {
 					role: "assistant",
@@ -555,5 +564,332 @@ describe("agy transcript ingestion", () => {
 		expect(backfilledNeon?.totalCost).toBeCloseTo(4.65, 6);
 		expect(backfilledNeon?.unpricedRequests).toBe(0);
 		expect(backfilledNeon?.cacheSavings).toBeCloseTo(0.475, 6);
+	});
+
+	it("retains OMP mirror usage when canonical data is absent or unusable and reconciles previously-ingested mirror duplicates when canonical arrives", async () => {
+		const nowIso = new Date().toISOString();
+		const sessionDir = path.join(getSessionsDir(), "--root--proj--", "1700000000001_parent");
+		await fs.mkdir(sessionDir, { recursive: true });
+
+		const baseTs = Date.now() - 5_000;
+		const makeMirrorEntries = (cid: string, input: number, toolName: string, tsOffsetMs: number) => {
+			const entryTs = baseTs + tsOffsetMs;
+			const entryIso = new Date(entryTs).toISOString();
+			return [
+				{ type: "session", version: 3, id: `mirror-${cid}`, timestamp: entryIso, cwd: "/root/proj" },
+				{
+					type: "model_change",
+					id: `${cid}-1`,
+					parentId: null,
+					timestamp: entryIso,
+					model: "agy-cli/gemini-4-neon-medium",
+				},
+				{
+					type: "custom",
+					id: `${cid}-2`,
+					parentId: `${cid}-1`,
+					timestamp: entryIso,
+					customType: "agy_session",
+					data: { conversationId: cid },
+				},
+				{
+					type: "message",
+					id: `${cid}-3`,
+					parentId: `${cid}-2`,
+					timestamp: entryIso,
+					message: {
+						role: "assistant",
+						content: [{ type: "toolCall", id: `call-${cid}`, name: toolName, arguments: { Path: "a.ts" } }],
+						api: AGY_CLI_API,
+						provider: AGY_CLI_PROVIDER,
+						model: "gemini-4-neon-medium",
+						stopReason: "toolUse",
+						timestamp: entryTs,
+						usage: {
+							input,
+							output: 30,
+							cacheRead: 100,
+							cacheWrite: 0,
+							totalTokens: input + 130,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+					},
+				},
+			];
+		};
+
+		// 1. Configured agy root: mirror with missing canonical file AND mirror whose canonical file only
+		// contains an ineligible ACTIVE snapshot must both retain their mirror usage and tool calls.
+		const missingMirror = path.join(sessionDir, "WorkerMissing.jsonl");
+		await Bun.write(
+			missingMirror,
+			`${makeMirrorEntries("conv-missing", 300, "read_file", 100)
+				.map(e => JSON.stringify(e))
+				.join("\n")}\n`,
+		);
+
+		const unusableMirror = path.join(sessionDir, "WorkerUnusable.jsonl");
+		await Bun.write(
+			unusableMirror,
+			`${makeMirrorEntries("conv-unusable", 250, "grep", 200)
+				.map(e => JSON.stringify(e))
+				.join("\n")}\n`,
+		);
+		await writeAgyTranscript("conv-unusable", [
+			{
+				step_index: 1,
+				source: "MODEL",
+				type: "PLANNER_RESPONSE",
+				status: "ACTIVE",
+				created_at: nowIso,
+				model: "gemini-4-neon-medium",
+				input_tokens: 0,
+				output_tokens: 0,
+				cache_read_tokens: 0,
+				content: "still streaming",
+			},
+		]);
+
+		await syncAllSessions({ workers: 1 });
+		let dash = await getDashboardStats("24h");
+		expect(dash.overall.totalRequests).toBe(2);
+		expect(dash.overall.totalInputTokens).toBe(550);
+		let tools = await getToolDashboardStats("24h");
+		expect(tools.byTool.find(t => t.tool === "read_file")?.calls).toBe(1);
+		expect(tools.byTool.find(t => t.tool === "grep")?.calls).toBe(1);
+
+		// 2. Import a mirror while canonical ingestion is disabled, then re-enable canonical ingestion
+		// with its canonical file present without modifying the mirror file -> mirror rows are removed,
+		// leaving exactly one canonical row and zero duplicates.
+		const reconcileMirror = path.join(sessionDir, "WorkerReconcile.jsonl");
+		await Bun.write(
+			reconcileMirror,
+			`${makeMirrorEntries("conv-reconcile", 400, "run_command", 300)
+				.map(e => JSON.stringify(e))
+				.join("\n")}\n`,
+		);
+
+		const prev = process.env[STATS_AGY_DATA_DIR_ENV];
+		process.env[STATS_AGY_DATA_DIR_ENV] = "";
+		try {
+			await syncAllSessions({ workers: 1 });
+			const disabledRecent = getRecentRequests(20);
+			expect(disabledRecent.filter(r => r.sessionFile === reconcileMirror)).toHaveLength(1);
+		} finally {
+			if (prev === undefined) delete process.env[STATS_AGY_DATA_DIR_ENV];
+			else process.env[STATS_AGY_DATA_DIR_ENV] = prev;
+		}
+
+		const canonicalReconcilePath = await writeAgyTranscript("conv-reconcile", [
+			{
+				step_index: 1,
+				source: "MODEL",
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				created_at: nowIso,
+				model: "gemini-4-neon-medium",
+				input_tokens: 400,
+				cache_read_tokens: 100,
+				output_tokens: 30,
+				tool_calls: [{ name: "run_command", args: { CommandLine: "echo ok" } }],
+			},
+		]);
+
+		await syncAllSessions({ workers: 1 });
+		const afterReconcile = getRecentRequests(20);
+		expect(afterReconcile.filter(r => r.sessionFile === reconcileMirror)).toHaveLength(0);
+		expect(afterReconcile.filter(r => r.sessionFile === canonicalReconcilePath)).toHaveLength(1);
+		dash = await getDashboardStats("24h");
+		expect(dash.overall.totalRequests).toBe(3);
+		expect(dash.overall.totalInputTokens).toBe(950);
+		tools = await getToolDashboardStats("24h");
+		expect(tools.byTool.find(t => t.tool === "run_command")?.calls).toBe(1);
+
+		// 3. Targeted watcher sync of a newly arriving canonical transcript also reconciles its prior mirror.
+		const canonicalMissingPath = await writeAgyTranscript("conv-missing", [
+			{
+				step_index: 1,
+				source: "MODEL",
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				created_at: nowIso,
+				model: "gemini-4-neon-medium",
+				input_tokens: 300,
+				cache_read_tokens: 100,
+				output_tokens: 30,
+				tool_calls: [{ name: "read_file", args: { Path: "a.ts" } }],
+			},
+		]);
+		await syncAllSessions({ files: [canonicalMissingPath], workers: 1 });
+		const afterTargeted = getRecentRequests(20);
+		expect(afterTargeted.filter(r => r.sessionFile === missingMirror)).toHaveLength(0);
+		expect(afterTargeted.filter(r => r.sessionFile === canonicalMissingPath)).toHaveLength(1);
+		dash = await getDashboardStats("24h");
+		expect(dash.overall.totalRequests).toBe(3);
+		expect(dash.overall.totalInputTokens).toBe(950);
+	});
+
+	it("repairs folder and subagent attribution on unchanged completed transcripts after summary-only updates", async () => {
+		const ts = new Date(Date.now() - 10_000).toISOString();
+		await writeAgyTranscript("conv-summary-only", [
+			{ step_index: 0, source: "USER", type: "USER_INPUT", status: "DONE", created_at: ts, content: "Inspect logs" },
+			{
+				step_index: 1,
+				source: "MODEL",
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				created_at: ts,
+				model: "gemini-4-neon-high",
+				input_tokens: 200,
+				cache_read_tokens: 50,
+				output_tokens: 20,
+			},
+		]);
+
+		// Initial sync before summary row exists records fallback folder "agy" and agentType "main".
+		await syncAllSessions({ workers: 1 });
+		let dash = await getDashboardStats("24h");
+		expect(dash.overall.totalRequests).toBe(1);
+		expect(dash.byFolder.map(f => f.folder)).toEqual(["agy"]);
+		expect(dash.byAgentType.find(a => a.agentType === "main")?.totalRequests).toBe(1);
+		expect(dash.byAgentType.find(a => a.agentType === "subagent")?.totalRequests ?? 0).toBe(0);
+
+		// Add summary metadata without touching the completed transcript file at all.
+		await createAgySummaryDb([
+			{
+				conversationId: "conv-summary-only",
+				workspaceUris: JSON.stringify(["file:///correct"]),
+				nestingDepth: 1,
+				parentConversationId: "conv-parent",
+			},
+		]);
+
+		await syncAllSessions({ workers: 1 });
+		dash = await getDashboardStats("24h");
+		expect(dash.overall.totalRequests).toBe(1);
+		expect(dash.byFolder.map(f => f.folder)).toEqual(["/correct"]);
+		expect(dash.byAgentType.find(a => a.agentType === "subagent")?.totalRequests).toBe(1);
+		expect(dash.byAgentType.find(a => a.agentType === "main")?.totalRequests ?? 0).toBe(0);
+	});
+
+	it("coalesces locked summary DB lookups with a short timeout and negative backoff cache without stalling inline sync", async () => {
+		const summaryDbPath = await createAgySummaryDb([
+			{ conversationId: "conv-lock-1", workspaceUris: JSON.stringify(["file:///root/unlocked-proj"]) },
+		]);
+		resetAgySummaryCache();
+
+		const locker = new Database(summaryDbPath);
+		locker.run("BEGIN EXCLUSIVE");
+		locker.run(
+			"INSERT OR REPLACE INTO conversation_summaries (conversation_id, workspace_uris, nesting_depth, parent_conversation_id) VALUES ('conv-lock-hold', '[]', 0, '')",
+		);
+		try {
+			const started = performance.now();
+			const concurrent = await Promise.all([
+				resolveAgyConversationMeta("conv-lock-1"),
+				resolveAgyConversationMeta("conv-lock-2"),
+				resolveAgyConversationMeta("conv-lock-3"),
+			]);
+			const followUp = await resolveAgyConversationMeta("conv-lock-4");
+			const elapsedMs = performance.now() - started;
+
+			for (const meta of [...concurrent, followUp]) {
+				expect(meta).toEqual({ folder: "agy", isNestedSubagent: false });
+			}
+			// Must coalesce to a single short busy wait + negative cache backoff rather than 1s per lookup.
+			expect(elapsedMs).toBeLessThan(500);
+		} finally {
+			locker.run("ROLLBACK");
+			locker.close();
+		}
+
+		// Once unlocked and cache reset, real metadata loads normally.
+		resetAgySummaryCache();
+		const recovered = await resolveAgyConversationMeta("conv-lock-1");
+		expect(recovered).toEqual({ folder: "/root/unlocked-proj", isNestedSubagent: false });
+	});
+
+	it("skips ACTIVE PLANNER_RESPONSE snapshots during request detail lookup and returns the ingested DONE record", async () => {
+		const ts1 = new Date(Date.now() - 10_000).toISOString();
+		const ts2 = new Date(Date.now() - 9_000).toISOString();
+		await writeAgyTranscript("conv-active-done", [
+			{
+				step_index: 1,
+				source: "MODEL",
+				type: "PLANNER_RESPONSE",
+				status: "ACTIVE",
+				created_at: ts1,
+				model: "gemini-4-neon-high",
+				content: "partial",
+				input_tokens: 0,
+				output_tokens: 0,
+				cache_read_tokens: 0,
+			},
+			{
+				step_index: 1,
+				source: "MODEL",
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				created_at: ts2,
+				model: "gemini-4-neon-high",
+				content: "final completed answer",
+				input_tokens: 17,
+				output_tokens: 9,
+				cache_read_tokens: 4,
+			},
+		]);
+
+		await syncAllSessions({ workers: 1 });
+		const recent = getRecentRequests(10);
+		const req = recent.find(r => r.entryId === "agy:conv-active-done:step:1");
+		expect(req).toBeDefined();
+		expect(req?.usage.input).toBe(17);
+
+		const details = await getRequestDetails(req!.id!);
+		expect(details).not.toBeNull();
+		const output = details?.output as { content?: Array<{ type: string; text?: string }>; usage?: { input: number } };
+		expect(output.content?.map(c => c.text).join("")).toBe("final completed answer");
+		expect(output.usage?.input).toBe(17);
+	});
+
+	it("restores cache savings and clears cost_unpriced when a later catalog release reprices historical agy-cli rows", async () => {
+		const ts = new Date(Date.now() - 5_000).toISOString();
+		await writeAgyTranscript("conv-later-release", [
+			{
+				step_index: 1,
+				source: "MODEL",
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				created_at: ts,
+				model: "gemini-4-neon-high",
+				input_tokens: 1_000_000,
+				cache_read_tokens: 1_000_000,
+				output_tokens: 100_000,
+			},
+		]);
+
+		await syncAllSessions({ workers: 1 });
+		closeDb();
+
+		// Simulate a historical row from an earlier release that had already completed
+		// `agy_cli_catalog_cost_v1` while this model was still unpriced (`cost_total = 0`,
+		// `cost_no_cache_input = 0`, `cost_unpriced = 1`), then upgraded to a newer release.
+		const raw = new Database(getStatsDbPath());
+		raw.run(
+			"UPDATE messages SET cost_input = 0, cost_output = 0, cost_cache_read = 0, cost_cache_write = 0, cost_total = 0, cost_no_cache_input = 0, cost_unpriced = 1 WHERE provider = 'agy-cli'",
+		);
+		raw.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('agy_cli_catalog_cost_v1', 'complete')");
+		raw.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('catalog_cost_backfill', '0.0.1-previous')");
+		raw.close();
+
+		await initDb();
+		const dash = await getDashboardStats("24h");
+		const neon = dash.byModel.find(m => m.model === "gemini-4-neon-high");
+		expect(neon?.totalCost).toBeCloseTo(4.65, 6);
+		expect(neon?.unpricedRequests).toBe(0);
+		expect(neon?.cacheSavings).toBeCloseTo(0.475, 6);
+
+		const recent = getRecentRequests(5);
+		expect(recent[0]?.costUnpriced).toBe(false);
 	});
 });
