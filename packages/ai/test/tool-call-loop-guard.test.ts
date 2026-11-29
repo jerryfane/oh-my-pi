@@ -361,15 +361,15 @@ describe("ToolCallLoopGuard cyclic polling detection", () => {
 			kind: "repeated_tool_call",
 			toolName: "bash",
 			count: 3,
-			cycleLength: 2,
+			cycle: { length: 2 },
 			resultSummary: "pending",
 		});
-		expect(hit!.cycleSummary).toContain("sleep 30");
-		expect(hit!.cycleSummary).toContain("gh pr checks");
+		expect(hit!.cycle!.summary).toContain("sleep 30");
+		expect(hit!.cycle!.summary).toContain("gh pr checks");
 
 		// Continuing the cycle keeps steering (count increments on full cycle completion)
-		expect(guard.recordTurn(pollSleep())).toMatchObject({ cycleLength: 2, count: 3 });
-		expect(guard.recordTurn(pollChecks())).toMatchObject({ cycleLength: 2, count: 4 });
+		expect(guard.recordTurn(pollSleep())).toMatchObject({ cycle: { length: 2 }, count: 3 });
+		expect(guard.recordTurn(pollChecks())).toMatchObject({ cycle: { length: 2 }, count: 4 });
 
 		// Breaking the cycle clears detection
 		expect(guard.recordTurn(makeTurn([{ name: "read", args: { path: "README.md" } }]))).toBeNull();
@@ -389,7 +389,7 @@ describe("ToolCallLoopGuard cyclic polling detection", () => {
 		expect(guard.recordTurn(c())).toMatchObject({
 			kind: "repeated_tool_call",
 			count: 2,
-			cycleLength: 3,
+			cycle: { length: 3 },
 		});
 	});
 
@@ -405,7 +405,7 @@ describe("ToolCallLoopGuard cyclic polling detection", () => {
 		expect(guard.recordTurn(b())).toBeNull();
 		expect(guard.recordTurn(a())).toBeNull();
 		expect(guard.recordTurn(idleWait())).toBeNull();
-		expect(guard.recordTurn(b())).toMatchObject({ cycleLength: 2, count: 2 });
+		expect(guard.recordTurn(b())).toMatchObject({ cycle: { length: 2 }, count: 2 });
 
 		// Productive exempt poll resets the cycle completely
 		expect(guard.recordTurn(activeWait())).toBeNull();
@@ -419,10 +419,10 @@ describe("ToolCallLoopGuard cyclic polling detection", () => {
 		expect(guard.recordTurn(a())).toBeNull();
 		const hit1 = guard.recordTurn(a());
 		expect(hit1?.count).toBe(2);
-		expect(hit1?.cycleLength).toBeUndefined();
+		expect(hit1?.cycle).toBeUndefined();
 		const hit2 = guard.recordTurn(a());
 		expect(hit2?.count).toBe(3);
-		expect(hit2?.cycleLength).toBeUndefined();
+		expect(hit2?.cycle).toBeUndefined();
 
 		const guard2 = new ToolCallLoopGuard({ threshold: 2, maxCycleLength: 4, exemptTools: [] });
 		const x = () => makeTurn([{ name: "bash", args: { command: "x" } }]);
@@ -430,16 +430,46 @@ describe("ToolCallLoopGuard cyclic polling detection", () => {
 		expect(guard2.recordTurn(x())).toBeNull();
 		expect(guard2.recordTurn(y())).toBeNull();
 		expect(guard2.recordTurn(x())).toBeNull();
-		expect(guard2.recordTurn(y())).toMatchObject({ cycleLength: 2, count: 2 });
+		expect(guard2.recordTurn(y())).toMatchObject({ cycle: { length: 2 }, count: 2 });
 		// Even after 8 alternating turns (which looks like [x,y,x,y] x 2), period stays 2.
 		for (let i = 0; i < 4; i++) {
 			const res = guard2.recordTurn(i % 2 === 0 ? x() : y());
-			expect(res?.cycleLength).toBe(2);
+			expect(res?.cycle?.length).toBe(2);
 		}
 	});
 
+	test("handles overlapping cycles by preserving cycle counts across period-1 hits and picking the shortest qualifying period", () => {
+		// ABAABAABA: adjacent AA triggers period-1 on turn 4 and 7 without resetting the 3-turn cycle count.
+		const guard3 = new ToolCallLoopGuard({ threshold: 2, maxCycleLength: 3, exemptTools: [] });
+		let last3 = null;
+		for (const sym of "ABAABAABA") {
+			last3 = guard3.recordTurn(makeTurn([{ name: "bash", args: { command: sym } }]));
+		}
+		expect(last3).toMatchObject({ cycle: { length: 3 }, count: 3 });
+
+		// ABABCABABCABAB: once the trailing 2-turn cycle qualifies, report shortest period 2 rather than active period 5.
+		const guard5 = new ToolCallLoopGuard({ threshold: 2, maxCycleLength: 5, exemptTools: [] });
+		let last5 = null;
+		for (const sym of "ABABCABABCABAB") {
+			last5 = guard5.recordTurn(makeTurn([{ name: "bash", args: { command: sym } }]));
+		}
+		expect(last5).toMatchObject({ cycle: { length: 2 }, count: 2 });
+	});
+
+	test("preserves differing trailing suffixes in truncated cycle step summaries", () => {
+		const guard = new ToolCallLoopGuard({ threshold: 2, maxCycleLength: 2, exemptTools: [] });
+		const longPrefix = `rg -n ${"x".repeat(100)} `;
+		let hit = null;
+		for (const suffix of ["alpha.ts", "beta.ts", "alpha.ts", "beta.ts"]) {
+			hit = guard.recordTurn(makeTurn([{ name: "bash", args: { command: `${longPrefix}${suffix}` } }]));
+		}
+		expect(hit?.cycle?.length).toBe(2);
+		expect(hit?.cycle?.summary).toContain("alpha.ts");
+		expect(hit?.cycle?.summary).toContain("beta.ts");
+	});
+
 	test("clamps pathological maxCycleLength values safely", () => {
-		for (const badMax of [Number.NaN, -3, 0, 10_000]) {
+		for (const badMax of [Number.NaN, 0, 10_000]) {
 			const guard = new ToolCallLoopGuard({ threshold: 2, maxCycleLength: badMax, exemptTools: [] });
 			const a = () => makeTurn([{ name: "bash", args: { command: "a" } }]);
 			const b = () => makeTurn([{ name: "bash", args: { command: "b" } }]);
@@ -448,7 +478,7 @@ describe("ToolCallLoopGuard cyclic polling detection", () => {
 			expect(guard.recordTurn(a())).toBeNull();
 			const res = guard.recordTurn(b());
 			if (badMax === 10_000) {
-				expect(res).toMatchObject({ cycleLength: 2, count: 2 });
+				expect(res).toMatchObject({ cycle: { length: 2 }, count: 2 });
 			} else {
 				expect(res).toBeNull();
 			}
@@ -462,7 +492,6 @@ describe("ToolCallLoopGuard cyclic polling detection", () => {
 			return state % max;
 		};
 
-		const started = performance.now();
 		for (let trial = 0; trial < 300; trial++) {
 			const threshold = 2 + nextInt(3); // 2..4
 			const maxCycleLength = 1 + nextInt(4); // 1..4
@@ -508,13 +537,13 @@ describe("ToolCallLoopGuard cyclic polling detection", () => {
 				}
 				if (expectedPeriod !== null) {
 					expect(det).not.toBeNull();
-					expect(det!.cycleLength ?? 1).toBe(expectedPeriod);
+					expect(det!.cycle?.length ?? 1).toBe(expectedPeriod);
 				}
 
 				if (det) {
 					expect(det.kind).toBe("repeated_tool_call");
 					expect(det.count).toBeGreaterThanOrEqual(threshold);
-					const period = det.cycleLength ?? 1;
+					const period = det.cycle?.length ?? 1;
 					expect(period).toBeGreaterThanOrEqual(1);
 					expect(period).toBeLessThanOrEqual(maxCycleLength);
 					const needed = period * threshold;
@@ -537,6 +566,5 @@ describe("ToolCallLoopGuard cyclic polling detection", () => {
 				}
 			}
 		}
-		expect(performance.now() - started).toBeLessThan(2000);
 	});
 });

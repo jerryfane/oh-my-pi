@@ -176,7 +176,7 @@ describe("AgentSession tool-call loop guard", () => {
 			kind: "repeated_tool_call",
 			toolName: "bash",
 			count: 2,
-			cycleLength: 2,
+			cycle: { length: 2 },
 		});
 		expect(String(redirects[0]!.content)).toContain("2-turn tool-call cycle");
 		expect(String(redirects[0]!.content)).toContain("sleep 30");
