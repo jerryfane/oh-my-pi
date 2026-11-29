@@ -49,6 +49,8 @@ export const STATS_AGY_DATA_DIR_ENV = "OMP_STATS_AGY_DATA_DIR";
 const CHECKPOINT_BYTES = 256;
 const TOOL_NAME_PATTERN = /^[\w.:-]+$/;
 const SUMMARY_CACHE_TTL_MS = 15_000;
+const SUMMARY_FAILURE_BACKOFF_MS = 5_000;
+const SUMMARY_BUSY_TIMEOUT_MS = 50;
 const AGY_ENTRY_ID_RE = /^agy:([^:]+):step:(\d+)$/;
 
 /** Persisted per-file cursor state for incremental tailing of `agy` transcripts. */
@@ -66,12 +68,14 @@ interface AgyConversationMeta {
 
 interface SummaryCache {
 	dbPath: string;
-	fingerprint: string;
+	fingerprint: string | null;
 	loadedAt: number;
+	failedUntil?: number;
 	byId: Map<string, AgyConversationMeta>;
 }
 
 let summaryCache: SummaryCache | null = null;
+let pendingSummaryLoad: { dbPath: string; promise: Promise<Map<string, AgyConversationMeta>> } | null = null;
 
 /**
  * Resolve the Antigravity CLI app-data directory (`~/.gemini/antigravity-cli`),
@@ -125,6 +129,18 @@ export function extractAgyConversationId(sessionPath: string): string | null {
 /** Whether `sessionPath` points to an `agy` conversation transcript under `<agyBrainDir>`. */
 export function isAgyTranscriptPath(sessionPath: string): boolean {
 	return extractAgyConversationId(sessionPath) !== null;
+}
+
+/** Resolve the canonical `agy` transcript path for `conversationId`, or `null` if disabled/invalid. */
+export function getAgyTranscriptPath(conversationId: string): string | null {
+	const brainDir = getAgyBrainDir();
+	if (!brainDir) return null;
+	const trimmed = conversationId.trim();
+	if (!trimmed || trimmed.includes("/") || trimmed.includes("\\") || trimmed === "." || trimmed === "..") {
+		return null;
+	}
+	const candidate = path.join(brainDir, trimmed, ".system_generated", "logs", "transcript.jsonl");
+	return extractAgyConversationId(candidate) === trimmed ? candidate : null;
 }
 
 /** List all `agy` conversation `transcript.jsonl` files under `<agyAppDataDir>/brain`. */
@@ -183,9 +199,26 @@ function parseWorkspaceUriToFolder(rawUris: string): string | null {
 	return null;
 }
 
+async function readSqliteChangeCounter(dbPath: string, size: number): Promise<number> {
+	if (size < 28) return 0;
+	let handle: fs.FileHandle | null = null;
+	try {
+		handle = await fs.open(dbPath, "r");
+		const buf = new Uint8Array(4);
+		const { bytesRead } = await handle.read(buf, 0, 4, 24);
+		if (bytesRead < 4) return 0;
+		return new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+	} catch {
+		return 0;
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+}
+
 async function summaryDbFingerprint(dbPath: string): Promise<string | null> {
 	try {
 		const mainStat = await fs.stat(dbPath);
+		const changeCounter = await readSqliteChangeCounter(dbPath, mainStat.size);
 		let walPart = "";
 		try {
 			const walStat = await fs.stat(`${dbPath}-wal`);
@@ -193,7 +226,7 @@ async function summaryDbFingerprint(dbPath: string): Promise<string | null> {
 		} catch {
 			// No active WAL file.
 		}
-		return `${mainStat.size}:${mainStat.mtimeMs}${walPart}`;
+		return `${mainStat.ino}:${mainStat.size}:${mainStat.mtimeMs}:${changeCounter}${walPart}`;
 	} catch {
 		return null;
 	}
@@ -203,53 +236,92 @@ async function loadConversationMetaMap(): Promise<Map<string, AgyConversationMet
 	const root = getAgyAppDataDir();
 	if (!root) return new Map();
 	const dbPath = path.join(root, "conversation_summaries.db");
-	const fingerprint = await summaryDbFingerprint(dbPath);
-	if (!fingerprint) return new Map();
 
 	const now = Date.now();
 	if (
 		summaryCache &&
 		summaryCache.dbPath === dbPath &&
-		summaryCache.fingerprint === fingerprint &&
-		now - summaryCache.loadedAt < SUMMARY_CACHE_TTL_MS
+		summaryCache.failedUntil !== undefined &&
+		now < summaryCache.failedUntil
 	) {
 		return summaryCache.byId;
 	}
 
-	const byId = new Map<string, AgyConversationMeta>();
-	let database: Database | null = null;
-	try {
-		database = new Database(dbPath, { readonly: true });
-		database.run("PRAGMA busy_timeout = 1000");
-		const rows = database
-			.query<
-				{
-					conversation_id: string;
-					workspace_uris: string;
-					nesting_depth: number;
-					parent_conversation_id: string;
-				},
-				[]
-			>("SELECT conversation_id, workspace_uris, nesting_depth, parent_conversation_id FROM conversation_summaries")
-			.all();
-		for (const row of rows) {
-			if (!row.conversation_id) continue;
-			byId.set(row.conversation_id, {
-				folder: parseWorkspaceUriToFolder(row.workspace_uris),
-				isNestedSubagent:
-					(typeof row.nesting_depth === "number" && row.nesting_depth > 0) ||
-					(typeof row.parent_conversation_id === "string" && row.parent_conversation_id.trim().length > 0),
-			});
-		}
-	} catch {
-		// Summary DB may be absent, locked, or schema-different: fall back cleanly to transcript-only defaults.
-		return summaryCache && summaryCache.dbPath === dbPath ? summaryCache.byId : byId;
-	} finally {
-		database?.close();
+	if (pendingSummaryLoad && pendingSummaryLoad.dbPath === dbPath) {
+		return pendingSummaryLoad.promise;
 	}
 
-	summaryCache = { dbPath, fingerprint, loadedAt: now, byId };
-	return byId;
+	const loadPromise = (async (): Promise<Map<string, AgyConversationMeta>> => {
+		const fingerprint = await summaryDbFingerprint(dbPath);
+		if (!fingerprint) return new Map();
+
+		const checkNow = Date.now();
+		if (
+			summaryCache &&
+			summaryCache.dbPath === dbPath &&
+			summaryCache.fingerprint === fingerprint &&
+			summaryCache.failedUntil === undefined &&
+			checkNow - summaryCache.loadedAt < SUMMARY_CACHE_TTL_MS
+		) {
+			return summaryCache.byId;
+		}
+
+		const byId = new Map<string, AgyConversationMeta>();
+		let database: Database | null = null;
+		try {
+			database = new Database(dbPath, { readonly: true });
+			database.run(`PRAGMA busy_timeout = ${SUMMARY_BUSY_TIMEOUT_MS}`);
+			const rows = database
+				.query<
+					{
+						conversation_id: string;
+						workspace_uris: string;
+						nesting_depth: number;
+						parent_conversation_id: string;
+					},
+					[]
+				>(
+					"SELECT conversation_id, workspace_uris, nesting_depth, parent_conversation_id FROM conversation_summaries",
+				)
+				.all();
+			for (const row of rows) {
+				if (!row.conversation_id) continue;
+				byId.set(row.conversation_id, {
+					folder: parseWorkspaceUriToFolder(row.workspace_uris),
+					isNestedSubagent:
+						(typeof row.nesting_depth === "number" && row.nesting_depth > 0) ||
+						(typeof row.parent_conversation_id === "string" && row.parent_conversation_id.trim().length > 0),
+				});
+			}
+		} catch {
+			// Summary DB may be absent, locked, or schema-different: cache a short failure backoff
+			// so concurrent or repeated lookups do not stall the sync thread once per transcript.
+			const fallback = summaryCache && summaryCache.dbPath === dbPath ? summaryCache.byId : byId;
+			const failedAt = Date.now();
+			summaryCache = {
+				dbPath,
+				fingerprint,
+				loadedAt: failedAt,
+				failedUntil: failedAt + SUMMARY_FAILURE_BACKOFF_MS,
+				byId: fallback,
+			};
+			return fallback;
+		} finally {
+			database?.close();
+		}
+
+		summaryCache = { dbPath, fingerprint, loadedAt: Date.now(), byId };
+		return byId;
+	})();
+
+	pendingSummaryLoad = { dbPath, promise: loadPromise };
+	try {
+		return await loadPromise;
+	} finally {
+		if (pendingSummaryLoad?.promise === loadPromise) {
+			pendingSummaryLoad = null;
+		}
+	}
 }
 
 /** Look up the workspace folder for an `agy` transcript, falling back to `"agy"`. */
@@ -262,6 +334,28 @@ export async function resolveAgyConversationMeta(
 		folder: found?.folder ?? "agy",
 		isNestedSubagent: found?.isNestedSubagent ?? false,
 	};
+}
+
+/** Whether newly available `conversation_summaries.db` metadata changes an already-ingested transcript's attribution. */
+export function shouldResetAgyMetadata(
+	saved: AgyParserState,
+	meta: { folder: string; isNestedSubagent: boolean },
+): boolean {
+	if (meta.folder !== "agy" && saved.folder !== meta.folder) return true;
+	if (meta.isNestedSubagent && saved.agentType !== "subagent") return true;
+	return false;
+}
+
+/**
+ * Check whether an unchanged `agy` transcript needs re-parsing because `conversation_summaries.db`
+ * now provides updated folder or nested-subagent attribution.
+ */
+export async function needsAgySummaryReparse(sessionPath: string, state: SessionParserState): Promise<boolean> {
+	if (!state.agy) return false;
+	const conversationId = extractAgyConversationId(sessionPath);
+	if (!conversationId) return false;
+	const meta = await resolveAgyConversationMeta(conversationId);
+	return shouldResetAgyMetadata(state.agy, meta);
 }
 
 function stripUserRequestTags(content: string): string {
@@ -355,6 +449,82 @@ function visitAgyJsonLines(bytes: Uint8Array, onRecord: (record: Record<string, 
 	return pos;
 }
 
+interface EligibleAgyPlannerRecord {
+	stepIndex: number;
+	status: "DONE" | "ERROR";
+	model: string;
+	input: number;
+	output: number;
+	cacheRead: number;
+	totalTokens: number;
+	timestamp: number;
+	rawToolCalls: unknown[];
+	stopReason: StopReason;
+	errorMessage: string | null;
+	record: Record<string, unknown>;
+}
+
+/**
+ * Shared eligibility filter for `PLANNER_RESPONSE` records used by transcript ingestion,
+ * request-detail lookup, and canonical-transcript usability checks so all three select
+ * the exact same terminal records and never match transient `ACTIVE` snapshots.
+ */
+function extractEligibleAgyPlannerRecord(record: Record<string, unknown>): EligibleAgyPlannerRecord | null {
+	if (record.type !== "PLANNER_RESPONSE") return null;
+	const stepIndex =
+		typeof record.step_index === "number" && Number.isFinite(record.step_index) ? record.step_index : -1;
+	if (stepIndex < 0) return null;
+	const status = typeof record.status === "string" ? record.status : "";
+	if (status !== "DONE" && status !== "ERROR") return null;
+	const model = typeof record.model === "string" ? record.model.trim() : "";
+	if (!model) return null;
+
+	const input = finiteNonNegInt(record.input_tokens);
+	const output = finiteNonNegInt(record.output_tokens);
+	const cacheRead = finiteNonNegInt(record.cache_read_tokens);
+	const totalTokens = input + output + cacheRead;
+	if (totalTokens === 0 && status !== "ERROR") return null;
+
+	const timestamp = parseIsoTimestampMs(record.created_at);
+	const rawToolCalls = Array.isArray(record.tool_calls) ? record.tool_calls : [];
+	const stopReason: StopReason = status === "ERROR" ? "error" : rawToolCalls.length > 0 ? "toolUse" : "stop";
+	return {
+		stepIndex,
+		status,
+		model,
+		input,
+		output,
+		cacheRead,
+		totalTokens,
+		timestamp,
+		rawToolCalls,
+		stopReason,
+		errorMessage: typeof record.error === "string" ? record.error : null,
+		record,
+	};
+}
+
+/**
+ * Whether `<agyBrainDir>/<conversationId>/.system_generated/logs/transcript.jsonl`
+ * exists and contains at least one eligible terminal `PLANNER_RESPONSE` record.
+ */
+export async function hasUsableCanonicalAgyTranscript(conversationId: string): Promise<boolean> {
+	const transcriptPath = getAgyTranscriptPath(conversationId);
+	if (!transcriptPath) return false;
+	try {
+		const bytes = await fs.readFile(transcriptPath);
+		let usable = false;
+		visitAgyJsonLines(bytes, record => {
+			if (!usable && extractEligibleAgyPlannerRecord(record) !== null) {
+				usable = true;
+			}
+		});
+		return usable;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Incrementally parse an `agy` `transcript.jsonl` into the standard `ParseSessionResult`
  * shape consumed by `syncAllSessions` and `applySessionParseResults`.
@@ -372,6 +542,7 @@ export async function parseAgyTranscriptFile(
 	const userStats: UserMessageStats[] = [];
 	const userLinks: UserMessageLink[] = [];
 	const toolCalls: ToolCallStats[] = [];
+	const seenStepIndices = new Set<number>();
 
 	let info: nodeFs.Stats;
 	let start = fromOffset;
@@ -428,22 +599,13 @@ export async function parseAgyTranscriptFile(
 			return;
 		}
 
-		if (type !== "PLANNER_RESPONSE") return;
-		const status = typeof record.status === "string" ? record.status : "";
-		if (status !== "DONE" && status !== "ERROR") return;
-		const model = typeof record.model === "string" ? record.model.trim() : "";
-		if (!model || stepIndex < 0) return;
+		const planner = extractEligibleAgyPlannerRecord(record);
+		if (!planner || seenStepIndices.has(planner.stepIndex)) return;
+		seenStepIndices.add(planner.stepIndex);
 
-		const input = finiteNonNegInt(record.input_tokens);
-		const output = finiteNonNegInt(record.output_tokens);
-		const cacheRead = finiteNonNegInt(record.cache_read_tokens);
-		const totalTokens = input + output + cacheRead;
-		if (totalTokens === 0 && status !== "ERROR") return;
-
-		const timestamp = parseIsoTimestampMs(record.created_at);
-		const rawToolCalls = Array.isArray(record.tool_calls) ? record.tool_calls : [];
-		const stopReason: StopReason = status === "ERROR" ? "error" : rawToolCalls.length > 0 ? "toolUse" : "stop";
-		const entryId = `agy:${conversationId}:step:${stepIndex}`;
+		const { model, input, output, cacheRead, totalTokens, timestamp, rawToolCalls, stopReason, errorMessage } =
+			planner;
+		const entryId = `agy:${conversationId}:step:${planner.stepIndex}`;
 
 		stats.push({
 			sessionFile: sessionPath,
@@ -456,7 +618,7 @@ export async function parseAgyTranscriptFile(
 			duration: null,
 			ttft: null,
 			stopReason,
-			errorMessage: typeof record.error === "string" ? record.error : null,
+			errorMessage,
 			usage: {
 				input,
 				output,
@@ -526,12 +688,9 @@ export async function parseAgyTranscriptFile(
 					const previous = await readCheckpoint(handle, fromOffset);
 					reset = Bun.hash(previous).toString(16) !== state.checkpoint;
 				}
-				// If conversation_summaries.db resolved a real folder where an earlier pass fell back to "agy",
-				// rebuild this transcript from byte 0 so stored folder attribution updates cleanly.
-				if (!reset && state.agy && state.agy.folder === "agy" && meta.folder !== "agy") {
-					reset = true;
-				}
-				if (!reset && state.agy && meta.isNestedSubagent && state.agy.agentType !== "subagent") {
+				// If conversation_summaries.db resolved updated folder or nested-subagent attribution,
+				// rebuild this transcript from byte 0 so stored attribution updates cleanly.
+				if (!reset && state.agy && shouldResetAgyMetadata(state.agy, meta)) {
 					reset = true;
 				}
 				resume = !reset;
@@ -617,6 +776,8 @@ export async function parseAgyTranscriptFile(
 export async function getAgySessionEntry(sessionPath: string, entryId: string): Promise<SessionEntry | null> {
 	const match = AGY_ENTRY_ID_RE.exec(entryId);
 	if (!match) return null;
+	const expectedConvId = extractAgyConversationId(sessionPath);
+	if (expectedConvId !== null && match[1] !== expectedConvId) return null;
 	const targetStep = Number(match[2]);
 	if (!Number.isFinite(targetStep)) return null;
 
@@ -631,8 +792,20 @@ export async function getAgySessionEntry(sessionPath: string, entryId: string): 
 				continue;
 			}
 			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-			const record = parsed as Record<string, unknown>;
-			if (record.type !== "PLANNER_RESPONSE" || record.step_index !== targetStep) continue;
+			const planner = extractEligibleAgyPlannerRecord(parsed as Record<string, unknown>);
+			if (!planner || planner.stepIndex !== targetStep) continue;
+			const {
+				record,
+				model,
+				input,
+				output,
+				cacheRead,
+				totalTokens,
+				timestamp,
+				rawToolCalls,
+				stopReason,
+				errorMessage,
+			} = planner;
 
 			const content: Array<Record<string, unknown>> = [];
 			if (typeof record.thinking === "string" && record.thinking.length > 0) {
@@ -641,22 +814,17 @@ export async function getAgySessionEntry(sessionPath: string, entryId: string): 
 			if (typeof record.content === "string" && record.content.length > 0) {
 				content.push({ type: "text", text: record.content });
 			}
-			if (Array.isArray(record.tool_calls)) {
-				for (let idx = 0; idx < record.tool_calls.length; idx++) {
-					const tc = record.tool_calls[idx] as { name?: unknown; args?: unknown } | null;
-					if (tc && typeof tc.name === "string") {
-						content.push({
-							type: "toolCall",
-							id: `${entryId}:tool:${idx}`,
-							name: tc.name,
-							arguments: tc.args && typeof tc.args === "object" ? tc.args : {},
-						});
-					}
+			for (let idx = 0; idx < rawToolCalls.length; idx++) {
+				const tc = rawToolCalls[idx] as { name?: unknown; args?: unknown } | null;
+				if (tc && typeof tc.name === "string") {
+					content.push({
+						type: "toolCall",
+						id: `${entryId}:tool:${idx}`,
+						name: tc.name,
+						arguments: tc.args && typeof tc.args === "object" ? tc.args : {},
+					});
 				}
 			}
-			const input = finiteNonNegInt(record.input_tokens);
-			const output = finiteNonNegInt(record.output_tokens);
-			const cacheRead = finiteNonNegInt(record.cache_read_tokens);
 			const tsIso = typeof record.created_at === "string" ? record.created_at : new Date(0).toISOString();
 			const entry: SessionMessageEntry = {
 				type: "message",
@@ -668,22 +836,18 @@ export async function getAgySessionEntry(sessionPath: string, entryId: string): 
 					content: content as never,
 					api: AGY_CLI_API as never,
 					provider: AGY_CLI_PROVIDER as never,
-					model: typeof record.model === "string" ? record.model : "unknown",
+					model,
 					usage: {
 						input,
 						output,
 						cacheRead,
 						cacheWrite: 0,
-						totalTokens: input + output + cacheRead,
+						totalTokens,
 						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 					},
-					stopReason:
-						record.status === "ERROR"
-							? "error"
-							: Array.isArray(record.tool_calls) && record.tool_calls.length > 0
-								? "toolUse"
-								: "stop",
-					timestamp: parseIsoTimestampMs(record.created_at),
+					stopReason,
+					...(errorMessage ? { errorMessage } : {}),
+					timestamp,
 				},
 			};
 			return entry;
@@ -698,4 +862,5 @@ export async function getAgySessionEntry(sessionPath: string, entryId: string): 
 /** Clear the in-memory `conversation_summaries.db` cache (for tests). */
 export function resetAgySummaryCache(): void {
 	summaryCache = null;
+	pendingSummaryLoad = null;
 }
