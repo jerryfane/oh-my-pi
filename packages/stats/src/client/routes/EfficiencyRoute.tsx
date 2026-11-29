@@ -96,16 +96,19 @@ function formatKloc(loc: number): string {
 
 export function EfficiencyRoute({ active, range }: EfficiencyRouteProps) {
 	const [syncingClick, setSyncingClick] = useState(false);
-	const [waitingForSync, setWaitingForSync] = useState(false);
+	const [syncStartedAt, setSyncStartedAt] = useState<number | null>(null);
 	const [syncNotice, setSyncNotice] = useState<string | null>(null);
-	const [refreshKey, setRefreshKey] = useState(0);
 
-	const eff = useQuery(["efficiency", range, refreshKey], ({ signal }) => getEfficiencyDashboardStats(range, signal), {
+	// Keep the query key constant across refreshes so single-flight polling via
+	// `eff.refetch()` never aborts an in-flight slow response.
+	const eff = useQuery(["efficiency", range], ({ signal }) => getEfficiencyDashboardStats(range, signal), {
 		enabled: active,
 	});
+	const { refetch } = eff;
 
 	const meta = rangeMeta(range);
 	const data = eff.data;
+	const waitingForSync = syncStartedAt !== null;
 	const isSyncing = syncingClick || waitingForSync || Boolean(data?.sync.syncing);
 
 	const handleSync = useCallback(async () => {
@@ -114,34 +117,36 @@ export function EfficiencyRoute({ active, range }: EfficiencyRouteProps) {
 		try {
 			const status = await triggerEfficiencySync();
 			if (status.syncing) {
-				setWaitingForSync(true);
+				setSyncStartedAt(Date.now());
 				setSyncNotice(`Syncing merged PRs for ${status.repos.length} repo(s)…`);
 			} else {
-				setWaitingForSync(false);
+				setSyncStartedAt(null);
 				setSyncNotice(status.errors.length > 0 ? status.errors.join(" · ") : null);
 			}
-			setRefreshKey(k => k + 1);
+			refetch();
 		} catch (err) {
-			setWaitingForSync(false);
+			setSyncStartedAt(null);
 			setSyncNotice(err instanceof Error ? err.message : String(err));
 		} finally {
 			setSyncingClick(false);
 		}
-	}, []);
+	}, [refetch]);
 
-	// Poll while a sync is in flight so the dashboard refreshes as soon as the server completes.
+	// Poll the same query key while a sync is in flight. `refetch()` is a no-op
+	// while a request for the same key is already in flight, so slow responses finish cleanly.
 	useEffect(() => {
 		if (!active || !(waitingForSync || data?.sync.syncing)) return;
-		const id = setInterval(() => setRefreshKey(k => k + 1), SYNC_POLL_MS);
+		const id = setInterval(() => refetch(), SYNC_POLL_MS);
 		return () => clearInterval(id);
-	}, [active, waitingForSync, data?.sync.syncing]);
+	}, [active, waitingForSync, data?.sync.syncing, refetch]);
 
-	// Once the server reports syncing=false, stop polling and clear the transient in-progress notice.
+	// Once a post-click response arrives with syncing=false, clear the wait state.
 	useEffect(() => {
-		if (!waitingForSync || !data || data.sync.syncing || eff.loading) return;
-		setWaitingForSync(false);
+		if (syncStartedAt === null || !data || data.sync.syncing || eff.refreshing) return;
+		if (eff.updatedAt === null || eff.updatedAt < syncStartedAt) return;
+		setSyncStartedAt(null);
 		setSyncNotice(null);
-	}, [waitingForSync, data, eff.loading]);
+	}, [syncStartedAt, data, eff.refreshing, eff.updatedAt]);
 
 	const series = useMemo(() => buildUtcEfficiencySeries(range, data?.timeSeries ?? []), [data, range]);
 

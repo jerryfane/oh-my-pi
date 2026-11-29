@@ -32,7 +32,16 @@ const INCREMENTAL_OVERLAP_MS = 10 * 60_000;
 const GH_TIMEOUT_MS = 30_000;
 const SYNC_CONCURRENCY = 4;
 const GRAPHQL_PAGE_SIZE = 100;
-const MAX_GRAPHQL_PAGES = 100;
+
+function createAbortError(): Error {
+	const err = new Error("Factory PR sync aborted");
+	err.name = "AbortError";
+	return err;
+}
+
+function isAbortError(err: unknown): boolean {
+	return err instanceof Error && err.name === "AbortError";
+}
 
 const BUCKET_LABELS: Record<EfficiencyBucketId, string> = {
 	subagent: "Subagents (Neon / agy-cli & others)",
@@ -60,17 +69,23 @@ export interface FactoryPrFetchPage {
 	nextCursor: string | null;
 }
 
-export type FactoryPrPageFetcher = (repo: string, cursor: string | null) => Promise<FactoryPrFetchPage>;
+export type FactoryPrPageFetcher = (
+	repo: string,
+	cursor: string | null,
+	signal?: AbortSignal,
+) => Promise<FactoryPrFetchPage>;
 
 interface SyncState {
 	inFlight: Promise<EfficiencySyncStatus> | null;
 	autoTimer: NodeJS.Timeout | null;
+	autoAbort: AbortController | null;
 	onComplete: (() => void) | null;
 }
 
 const syncState: SyncState = {
 	inFlight: null,
 	autoTimer: null,
+	autoAbort: null,
 	onComplete: null,
 };
 
@@ -190,18 +205,21 @@ export function upsertFactoryPrs(database: Database, prs: readonly FactoryPrInpu
 interface RepoSyncRow {
 	repo: string;
 	last_synced_at: number | null;
+	checkpoint_at: number | null;
 	last_error: string | null;
 	backfilled: number;
 }
 
 function readRepoSyncMap(database: Database): Map<string, RepoSyncRow> {
 	const rows = database
-		.prepare("SELECT repo, last_synced_at, last_error, backfilled FROM factory_pr_repos")
+		.prepare(
+			"SELECT repo, last_synced_at, checkpoint_at, last_error, backfilled FROM factory_pr_repos ORDER BY COALESCE(last_synced_at, -1) DESC, rowid DESC",
+		)
 		.all() as RepoSyncRow[];
 	const map = new Map<string, RepoSyncRow>();
 	for (const r of rows) {
 		const canonical = canonicalizeRepoSlug(r.repo);
-		if (canonical) map.set(canonical, r);
+		if (canonical && !map.has(canonical)) map.set(canonical, r);
 	}
 	return map;
 }
@@ -209,24 +227,25 @@ function readRepoSyncMap(database: Database): Map<string, RepoSyncRow> {
 function recordRepoSyncResult(
 	database: Database,
 	repo: string,
-	result: { ok: true; syncedAt: number; backfilled: boolean } | { ok: false; error: string },
+	result: { ok: true; syncedAt: number; checkpointAt: number; backfilled: boolean } | { ok: false; error: string },
 ): void {
 	if (result.ok) {
 		database
 			.prepare(`
-				INSERT INTO factory_pr_repos (repo, last_synced_at, last_error, backfilled)
-				VALUES (?, ?, NULL, ?)
+				INSERT INTO factory_pr_repos (repo, last_synced_at, checkpoint_at, last_error, backfilled)
+				VALUES (?, ?, ?, NULL, ?)
 				ON CONFLICT(repo) DO UPDATE SET
 					last_synced_at = excluded.last_synced_at,
+					checkpoint_at = excluded.checkpoint_at,
 					last_error = NULL,
 					backfilled = MAX(factory_pr_repos.backfilled, excluded.backfilled)
 			`)
-			.run(repo, Math.trunc(result.syncedAt), result.backfilled ? 1 : 0);
+			.run(repo, Math.trunc(result.syncedAt), Math.trunc(result.checkpointAt), result.backfilled ? 1 : 0);
 	} else {
 		database
 			.prepare(`
-				INSERT INTO factory_pr_repos (repo, last_synced_at, last_error, backfilled)
-				VALUES (?, NULL, ?, 0)
+				INSERT INTO factory_pr_repos (repo, last_synced_at, checkpoint_at, last_error, backfilled)
+				VALUES (?, NULL, NULL, ?, 0)
 				ON CONFLICT(repo) DO UPDATE SET
 					last_error = excluded.last_error
 			`)
@@ -247,8 +266,8 @@ export function getEfficiencySyncStatus(database: Database): EfficiencySyncStatu
 		};
 	});
 
-	const syncedRepos = repoStatus.filter(r => r.lastSyncedAt !== null && r.lastError === null);
-	// Only report an overall fresh timestamp when EVERY configured repo succeeded cleanly.
+	const syncedRepos = repoStatus.filter(r => r.backfilled && r.lastSyncedAt !== null && r.lastError === null);
+	// Only report an overall fresh timestamp when EVERY configured repo completed backfill cleanly.
 	const allSynced = repos.length > 0 && syncedRepos.length === repos.length;
 	const lastSyncedAt = allSynced ? Math.min(...syncedRepos.map(r => r.lastSyncedAt as number)) : null;
 
@@ -261,10 +280,10 @@ export function getEfficiencySyncStatus(database: Database): EfficiencySyncStatu
 		repos.length > 0
 			? database
 					.prepare(
-						`SELECT COUNT(*) as c FROM factory_prs WHERE LOWER(repo) IN (${repos.map(() => "?").join(", ")})`,
+						`SELECT COUNT(*) AS c FROM (SELECT 1 FROM factory_prs WHERE LOWER(repo) IN (${repos.map(() => "?").join(", ")}) GROUP BY LOWER(repo), number)`,
 					)
 					.get(...repos)
-			: database.prepare("SELECT COUNT(*) as c FROM factory_prs").get()
+			: database.prepare("SELECT COUNT(*) AS c FROM (SELECT 1 FROM factory_prs GROUP BY LOWER(repo), number)").get()
 	) as { c: number } | null;
 	return {
 		syncing: syncState.inFlight !== null,
@@ -320,7 +339,12 @@ interface GraphQlResponse {
 	errors?: Array<{ message?: string }>;
 }
 
-async function fetchMergedPrPageGraphQl(repo: string, cursor: string | null): Promise<FactoryPrFetchPage> {
+async function fetchMergedPrPageGraphQl(
+	repo: string,
+	cursor: string | null,
+	signal?: AbortSignal,
+): Promise<FactoryPrFetchPage> {
+	if (signal?.aborted) throw createAbortError();
 	const [owner, name] = repo.split("/");
 	const args = [
 		"gh",
@@ -338,13 +362,15 @@ async function fetchMergedPrPageGraphQl(repo: string, cursor: string | null): Pr
 	if (cursor) args.push("-f", `after=${cursor}`);
 
 	const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
-	const timer = setTimeout(() => {
+	const killProc = () => {
 		try {
 			proc.kill();
 		} catch {
 			// Already exited
 		}
-	}, GH_TIMEOUT_MS);
+	};
+	const timer = setTimeout(killProc, GH_TIMEOUT_MS);
+	signal?.addEventListener("abort", killProc, { once: true });
 
 	try {
 		const [stdout, stderr, exitCode] = await Promise.all([
@@ -352,6 +378,7 @@ async function fetchMergedPrPageGraphQl(repo: string, cursor: string | null): Pr
 			new Response(proc.stderr).text(),
 			proc.exited,
 		]);
+		if (signal?.aborted) throw createAbortError();
 		if (exitCode !== 0) {
 			throw new Error(`gh api graphql ${repo} exited ${exitCode}: ${stderr.trim().slice(0, 160)}`);
 		}
@@ -391,6 +418,7 @@ async function fetchMergedPrPageGraphQl(repo: string, cursor: string | null): Pr
 		return { prs, nextCursor: hasNext ? endCursor : null };
 	} finally {
 		clearTimeout(timer);
+		signal?.removeEventListener("abort", killProc);
 	}
 }
 
@@ -399,36 +427,48 @@ async function syncSingleRepo(
 	repo: string,
 	prior: RepoSyncRow | undefined,
 	pageFetcher: FactoryPrPageFetcher,
+	signal?: AbortSignal,
 ): Promise<void> {
-	const syncStart = Date.now();
-	const isIncremental = prior?.backfilled === 1 && prior.last_synced_at !== null && prior.last_error === null;
-	const stopBeforeMs = isIncremental ? (prior.last_synced_at as number) - INCREMENTAL_OVERLAP_MS : null;
+	if (signal?.aborted) throw createAbortError();
+	// Capture the coverage checkpoint BEFORE paging so PRs merged while a long sync
+	// is still paging are never skipped by the next incremental run.
+	const coverageStartMs = Date.now();
+	const priorCheckpoint = prior?.checkpoint_at ?? prior?.last_synced_at ?? null;
+	// Preserve a valid checkpoint across transient failures so retries remain incremental.
+	const isIncremental = prior?.backfilled === 1 && priorCheckpoint !== null;
+	const stopBeforeMs = isIncremental ? priorCheckpoint - INCREMENTAL_OVERLAP_MS : null;
 
 	let cursor: string | null = null;
-	let completedAllPages = false;
-	for (let page = 0; page < MAX_GRAPHQL_PAGES; page++) {
-		const res = await pageFetcher(repo, cursor);
-		upsertFactoryPrs(database, res.prs, syncStart);
+	const seenCursors = new Set<string>();
+	for (;;) {
+		if (signal?.aborted) throw createAbortError();
+		const res = await pageFetcher(repo, cursor, signal);
+		if (signal?.aborted) throw createAbortError();
+		upsertFactoryPrs(database, res.prs, coverageStartMs);
 
 		if (stopBeforeMs !== null && res.prs.length > 0) {
 			const oldestUpdated = Math.min(...res.prs.map(p => p.updatedAt ?? p.mergedAt));
 			if (oldestUpdated < stopBeforeMs) {
-				completedAllPages = true;
 				break;
 			}
 		}
 
 		if (!res.nextCursor || res.prs.length === 0) {
-			completedAllPages = true;
 			break;
 		}
+		if (seenCursors.has(res.nextCursor)) {
+			throw new Error(`Duplicate pagination cursor for ${repo}`);
+		}
+		seenCursors.add(res.nextCursor);
 		cursor = res.nextCursor;
 	}
 
+	if (signal?.aborted) throw createAbortError();
 	recordRepoSyncResult(database, repo, {
 		ok: true,
 		syncedAt: Date.now(),
-		backfilled: completedAllPages || prior?.backfilled === 1,
+		checkpointAt: coverageStartMs,
+		backfilled: true,
 	});
 }
 
@@ -437,6 +477,7 @@ function beginFactoryPrSync(
 	options?: {
 		repos?: string[];
 		pageFetcher?: FactoryPrPageFetcher;
+		signal?: AbortSignal;
 	},
 ): Promise<EfficiencySyncStatus> {
 	if (syncState.inFlight) return syncState.inFlight;
@@ -452,6 +493,7 @@ function beginFactoryPrSync(
 
 	writeMeta(database, META_REPOS_KEY, JSON.stringify(repos));
 	const pageFetcher = options?.pageFetcher ?? fetchMergedPrPageGraphQl;
+	const signal = options?.signal;
 	const priorMap = readRepoSyncMap(database);
 
 	let run: Promise<EfficiencySyncStatus> | null = null;
@@ -461,11 +503,13 @@ function beginFactoryPrSync(
 
 			const worker = async () => {
 				while (cursor < repos.length) {
+					if (signal?.aborted) break;
 					const repo = repos[cursor++];
 					if (!repo) break;
 					try {
-						await syncSingleRepo(database, repo, priorMap.get(repo), pageFetcher);
+						await syncSingleRepo(database, repo, priorMap.get(repo), pageFetcher, signal);
 					} catch (err) {
+						if (isAbortError(err) || signal?.aborted) break;
 						const msg = err instanceof Error ? err.message : String(err);
 						recordRepoSyncResult(database, repo, { ok: false, error: msg });
 						logger.warn("Factory PR sync failed for repo", { repo, error: msg });
@@ -478,7 +522,9 @@ function beginFactoryPrSync(
 		} finally {
 			if (syncState.inFlight === run) syncState.inFlight = null;
 		}
-		syncState.onComplete?.();
+		if (!signal?.aborted) {
+			syncState.onComplete?.();
+		}
 		return getEfficiencySyncStatus(database);
 	})();
 
@@ -493,6 +539,7 @@ function beginFactoryPrSync(
 export async function syncFactoryPrs(options?: {
 	repos?: string[];
 	pageFetcher?: FactoryPrPageFetcher;
+	signal?: AbortSignal;
 }): Promise<EfficiencySyncStatus> {
 	const database = await initDb();
 	return beginFactoryPrSync(database, options);
@@ -505,6 +552,7 @@ export async function syncFactoryPrs(options?: {
 export async function startFactoryPrSync(options?: {
 	repos?: string[];
 	pageFetcher?: FactoryPrPageFetcher;
+	signal?: AbortSignal;
 }): Promise<EfficiencySyncStatus> {
 	const database = await initDb();
 	const run = beginFactoryPrSync(database, options);
@@ -524,12 +572,17 @@ export async function startFactoryPrSync(options?: {
  */
 export function startFactoryPrAutoSync(onComplete?: () => void): void {
 	syncState.onComplete = onComplete ?? null;
-	if (process.env.OMP_STATS_DISABLE_AUTO_PR_SYNC === "1" || process.env.NODE_ENV === "test") return;
+	if (process.env.OMP_STATS_DISABLE_AUTO_PR_SYNC === "1") return;
 	if (syncState.autoTimer) return;
 
+	const controller = new AbortController();
+	syncState.autoAbort = controller;
+
 	const tick = async () => {
+		if (controller.signal.aborted) return;
 		try {
 			const database = await initDb();
+			if (controller.signal.aborted) return;
 			const repos = resolveFactoryRepos(database);
 			if (repos.length === 0 || syncState.inFlight) return;
 			const status = getEfficiencySyncStatus(database);
@@ -537,11 +590,13 @@ export function startFactoryPrAutoSync(onComplete?: () => void): void {
 				status.syncedRepoCount < repos.length ||
 				status.lastSyncedAt === null ||
 				Date.now() - status.lastSyncedAt >= AUTO_SYNC_INTERVAL_MS;
-			if (needsRefresh) {
-				await beginFactoryPrSync(database);
+			if (needsRefresh && !controller.signal.aborted) {
+				await beginFactoryPrSync(database, { signal: controller.signal });
 			}
 		} catch (err) {
-			logger.warn("Scheduled factory PR sync failed", { error: String(err) });
+			if (!isAbortError(err) && !controller.signal.aborted) {
+				logger.warn("Scheduled factory PR sync failed", { error: String(err) });
+			}
 		}
 	};
 
@@ -556,6 +611,10 @@ export function stopFactoryPrAutoSync(): void {
 	if (syncState.autoTimer) {
 		clearInterval(syncState.autoTimer);
 		syncState.autoTimer = null;
+	}
+	if (syncState.autoAbort) {
+		syncState.autoAbort.abort();
+		syncState.autoAbort = null;
 	}
 	syncState.onComplete = null;
 }
@@ -671,16 +730,33 @@ export function computeEfficiencyDashboardStats(
 		}
 		const prWhere = prWhereParts.length > 0 ? `WHERE ${prWhereParts.join(" AND ")}` : "";
 
-		// Deduplicate across any pre-existing mixed-case rows via canonical LOWER(repo), number.
+		// Deduplicate across any pre-existing mixed-case rows by selecting ONE complete
+		// newest row per canonical (LOWER(repo), number) so additions/deletions stay paired.
+		const dedupCte = `
+			WITH ranked AS (
+				SELECT
+					LOWER(repo) AS repo,
+					number,
+					merged_at,
+					additions,
+					deletions,
+					ROW_NUMBER() OVER (
+						PARTITION BY LOWER(repo), number
+						ORDER BY synced_at DESC, merged_at DESC, rowid DESC
+					) AS rn
+				FROM factory_prs
+				${prWhere}
+			),
+			dedup AS (
+				SELECT repo, number, merged_at, additions, deletions
+				FROM ranked
+				WHERE rn = 1
+			)
+		`;
+
 		groupedPrDays = database
 			.prepare(`
-				WITH dedup AS (
-					SELECT LOWER(repo) AS repo, number, MAX(merged_at) AS merged_at,
-					       MAX(additions) AS additions, MAX(deletions) AS deletions
-					FROM factory_prs
-					${prWhere}
-					GROUP BY LOWER(repo), number
-				)
+				${dedupCte}
 				SELECT
 					strftime('%Y-%m-%d', merged_at / 1000, 'unixepoch') AS utc_date,
 					COUNT(*) AS merged_prs,
@@ -692,13 +768,7 @@ export function computeEfficiencyDashboardStats(
 
 		groupedPrRepos = database
 			.prepare(`
-				WITH dedup AS (
-					SELECT LOWER(repo) AS repo, number, MAX(merged_at) AS merged_at,
-					       MAX(additions) AS additions, MAX(deletions) AS deletions
-					FROM factory_prs
-					${prWhere}
-					GROUP BY LOWER(repo), number
-				)
+				${dedupCte}
 				SELECT
 					repo,
 					COUNT(*) AS merged_prs,

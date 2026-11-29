@@ -127,24 +127,42 @@ describe("factory efficiency aggregator", () => {
 			"job-widget",
 		);
 
-		// Insert one canonical PR + one pre-existing mixed-case duplicate of the same PR number + one second repo PR
+		// Insert one canonical PR + one pre-existing mixed-case older row with different additions/deletions
+		// (80/0 older vs 10/70 newer -> must pick ONE complete row = 80 LOC, never MAX(80,10)+MAX(0,70)=150)
+		// plus one second repo PR (900/300 = 1200 LOC).
 		upsertFactoryPrs(
 			db,
 			[
-				{ repo: "JerryFane/Oh-My-Pi", number: 10, title: "PR 10", mergedAt: day1, additions: 600, deletions: 200 },
+				{
+					repo: "JerryFane/Oh-My-Pi",
+					number: 10,
+					title: "PR 10 new",
+					mergedAt: day1,
+					additions: 10,
+					deletions: 70,
+				},
 				{ repo: "gitmoot/gitmoot", number: 20, title: "PR 20", mergedAt: day1, additions: 900, deletions: 300 },
 			],
 			now,
 		);
-		// Simulate legacy mixed-case row already in SQLite for the exact same PR #10
 		db.prepare(
 			"INSERT INTO factory_prs (repo, number, title, merged_at, merged_date, additions, deletions, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-		).run("JerryFane/Oh-My-Pi", 10, "PR 10 legacy", day1, new Date(day1).toISOString().slice(0, 10), 600, 200, now);
+		).run(
+			"JerryFane/Oh-My-Pi",
+			10,
+			"PR 10 legacy",
+			day1,
+			new Date(day1).toISOString().slice(0, 10),
+			80,
+			0,
+			now - 10_000,
+		);
 
 		const stats = computeEfficiencyDashboardStats(db, "24h");
 		expect(stats.overall.mergedPrs).toBe(2);
-		expect(stats.overall.totalLoc).toBe(2000);
-		expect(stats.overall.avgLocPerPr).toBe(1000);
+		expect(stats.sync.prCount).toBe(2);
+		expect(stats.overall.totalLoc).toBe(1280);
+		expect(stats.overall.avgLocPerPr).toBe(640);
 		expect(stats.overall.totalTokens).toBe(50_000_000);
 		expect(stats.overall.agyTokens).toBe(20_000_000);
 		expect(stats.overall.agyTokenShare).toBeCloseTo(0.4, 6);
@@ -154,7 +172,7 @@ describe("factory efficiency aggregator", () => {
 		// Direct Anthropic ($7.50 + $3 + $1) + Bedrock Claude ($2.50) = $14 -> $7.00/PR
 		expect(stats.overall.claudeCost).toBeCloseTo(14.0, 6);
 		expect(stats.overall.claudeCostPerPr).toBeCloseTo(7.0, 6);
-		expect(stats.overall.klocPer100MTokens).toBeCloseTo(4.0, 6);
+		expect(stats.overall.klocPer100MTokens).toBeCloseTo(2.56, 6);
 
 		// Verify 4 buckets are mutually exclusive and sum to 100% of tokens & cost
 		const sumTokens = stats.buckets.reduce((s, b) => s + b.tokens, 0);
@@ -219,7 +237,7 @@ describe("factory efficiency aggregator", () => {
 		expect(firstStatus.lastSyncedAt).not.toBeNull();
 		expect(cursorsSeen).toEqual([null, "p2", "p3"]);
 
-		// Second sync should stop after page 1 because oldest updatedAt on page 1 is older than lastSyncedAt - 10m
+		// Second sync should stop after page 1 because oldest updatedAt on page 1 is older than checkpoint - 10m
 		cursorsSeen.length = 0;
 		const secondStatus = await syncFactoryPrs({ repos: ["jerryfane/oh-my-pi"], pageFetcher: fetcher });
 		expect(secondStatus.syncing).toBe(false);
@@ -228,6 +246,160 @@ describe("factory efficiency aggregator", () => {
 		expect(db.prepare("SELECT backfilled FROM factory_pr_repos WHERE repo = 'jerryfane/oh-my-pi'").get()).toEqual({
 			backfilled: 1,
 		});
+
+		// Transient failure must preserve valid checkpoint so retry stays incremental (1 page, not 3)
+		const failed = await syncFactoryPrs({
+			repos: ["jerryfane/oh-my-pi"],
+			pageFetcher: async () => {
+				throw new Error("transient 502");
+			},
+		});
+		expect(failed.errors).toHaveLength(1);
+		expect(failed.lastSyncedAt).toBeNull();
+
+		cursorsSeen.length = 0;
+		const retried = await syncFactoryPrs({ repos: ["jerryfane/oh-my-pi"], pageFetcher: fetcher });
+		expect(retried.errors).toEqual([]);
+		expect(retried.lastSyncedAt).not.toBeNull();
+		expect(cursorsSeen).toEqual([null]);
+	});
+
+	it("exhausts >100 pages without silent truncation and captures coverage checkpoint before paging", async () => {
+		const db = await initDb();
+		const totalPages = 105;
+		const baseTs = Date.now() - 1000;
+		let pagesFetched = 0;
+
+		const manyPageFetcher: FactoryPrPageFetcher = async (repo, cursor) => {
+			pagesFetched++;
+			const idx = cursor ? Number(cursor) : 1;
+			return {
+				prs: [
+					{
+						repo,
+						number: totalPages - idx + 1,
+						title: `PR #${totalPages - idx + 1}`,
+						mergedAt: baseTs - idx * 60_000,
+						updatedAt: baseTs - idx * 60_000,
+						additions: 1,
+						deletions: 1,
+					},
+				],
+				nextCursor: idx < totalPages ? String(idx + 1) : null,
+			};
+		};
+
+		const status = await syncFactoryPrs({ repos: ["owner/large"], pageFetcher: manyPageFetcher });
+		expect(pagesFetched).toBe(105);
+		expect(status.prCount).toBe(105);
+		expect(status.syncedRepoCount).toBe(1);
+		expect(status.lastSyncedAt).not.toBeNull();
+
+		// Verify checkpoint_at is captured BEFORE paging (so a long sync that finishes 15m later
+		// does not skip PRs merged after page 1 was read).
+		const realNow = Date.now;
+		let fakeNow = Date.parse("2026-11-29T12:15:00Z");
+		Date.now = () => fakeNow;
+		try {
+			await syncFactoryPrs({
+				repos: ["owner/clock"],
+				pageFetcher: async (repo, cursor) => {
+					if (cursor === null) {
+						return {
+							prs: [
+								{
+									repo,
+									number: 10,
+									title: "Before sync",
+									mergedAt: Date.parse("2026-11-29T12:14:00Z"),
+									updatedAt: Date.parse("2026-11-29T12:14:00Z"),
+									additions: 5,
+									deletions: 5,
+								},
+							],
+							nextCursor: "p2",
+						};
+					}
+					// Simulate paging taking 15 minutes until 12:30Z
+					fakeNow = Date.parse("2026-11-29T12:30:00Z");
+					return {
+						prs: [
+							{
+								repo,
+								number: 9,
+								title: "Older PR",
+								mergedAt: Date.parse("2026-11-29T11:00:00Z"),
+								updatedAt: Date.parse("2026-11-29T11:00:00Z"),
+								additions: 5,
+								deletions: 5,
+							},
+						],
+						nextCursor: null,
+					};
+				},
+			});
+
+			const row = db
+				.prepare("SELECT checkpoint_at, last_synced_at FROM factory_pr_repos WHERE repo = 'owner/clock'")
+				.get() as { checkpoint_at: number; last_synced_at: number };
+			expect(row.checkpoint_at).toBe(Date.parse("2026-11-29T12:15:00Z"));
+			expect(row.last_synced_at).toBe(Date.parse("2026-11-29T12:30:00Z"));
+
+			// Next incremental sync at 12:35Z: page 1 crosses 12:20Z (which would have stopped early
+			// if cutoff used completion time 12:30Z - 10m), while PR #11 merged at 12:16Z sits on page 2.
+			fakeNow = Date.parse("2026-11-29T12:35:00Z");
+			const nextCursors: Array<string | null> = [];
+			await syncFactoryPrs({
+				repos: ["owner/clock"],
+				pageFetcher: async (repo, cursor) => {
+					nextCursors.push(cursor);
+					if (cursor === null) {
+						return {
+							prs: [
+								{
+									repo,
+									number: 12,
+									title: "Merged at 12:19",
+									mergedAt: Date.parse("2026-11-29T12:19:00Z"),
+									updatedAt: Date.parse("2026-11-29T12:19:00Z"),
+									additions: 5,
+									deletions: 5,
+								},
+							],
+							nextCursor: "p2",
+						};
+					}
+					return {
+						prs: [
+							{
+								repo,
+								number: 11,
+								title: "Merged at 12:16 during long sync",
+								mergedAt: Date.parse("2026-11-29T12:16:00Z"),
+								updatedAt: Date.parse("2026-11-29T12:16:00Z"),
+								additions: 5,
+								deletions: 5,
+							},
+							{
+								repo,
+								number: 9,
+								title: "Older PR",
+								mergedAt: Date.parse("2026-11-29T11:00:00Z"),
+								updatedAt: Date.parse("2026-11-29T11:00:00Z"),
+								additions: 5,
+								deletions: 5,
+							},
+						],
+						nextCursor: "p3",
+					};
+				},
+			});
+			expect(nextCursors).toEqual([null, "p2"]);
+			const pr11 = db.prepare("SELECT number FROM factory_prs WHERE repo = 'owner/clock' AND number = 11").get();
+			expect(pr11).toEqual({ number: 11 });
+		} finally {
+			Date.now = realNow;
+		}
 	});
 
 	it("reports syncing=true on startFactoryPrSync and syncing=false on completion, plus accurate partial-sync errors", async () => {
@@ -327,6 +499,56 @@ describe("factory efficiency aggregator", () => {
 			if (prevRepos === undefined) delete process.env.OMP_STATS_FACTORY_REPOS;
 			else process.env.OMP_STATS_FACTORY_REPOS = prevRepos;
 		}
+	});
+
+	it("aborts in-flight syncs immediately on signal abort without launching further pages or writing rows", async () => {
+		const db = await initDb();
+		const controller = new AbortController();
+		let pagesCalled = 0;
+		let markPage1Started!: () => void;
+		const page1Started = new Promise<void>(resolve => {
+			markPage1Started = resolve;
+		});
+		let releasePage1!: () => void;
+		const page1Gate = new Promise<void>(resolve => {
+			releasePage1 = resolve;
+		});
+
+		const syncPromise = syncFactoryPrs({
+			repos: ["owner/abortable"],
+			pageFetcher: async (repo, cursor) => {
+				pagesCalled++;
+				if (cursor === null) {
+					markPage1Started();
+					await page1Gate;
+					return {
+						prs: [
+							{
+								repo,
+								number: 1,
+								title: "Should not write after abort",
+								mergedAt: Date.now() - 1000,
+								additions: 10,
+								deletions: 5,
+							},
+						],
+						nextCursor: "p2",
+					};
+				}
+				return { prs: [], nextCursor: null };
+			},
+			signal: controller.signal,
+		});
+
+		// Wait until page 1 is actually in flight, then abort and release page 1.
+		await page1Started;
+		controller.abort();
+		releasePage1();
+		const status = await syncPromise;
+		expect(pagesCalled).toBe(1);
+		expect(status.prCount).toBe(0);
+		expect(status.errors).toEqual([]);
+		expect(db.prepare("SELECT COUNT(*) as c FROM factory_prs").get()).toEqual({ c: 0 });
 	});
 
 	it("builds UTC day chart axes aligned strictly to YYYY-MM-DD UTC regardless of local timezone", () => {

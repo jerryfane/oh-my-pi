@@ -28,7 +28,12 @@ import {
 	setStatsJudgeProvider,
 	startFrustrationRun,
 } from "./frustration";
-import { getEfficiencyDashboardStats, startFactoryPrSync } from "./efficiency-aggregator";
+import {
+	getEfficiencyDashboardStats,
+	startFactoryPrAutoSync,
+	startFactoryPrSync,
+	stopFactoryPrAutoSync,
+} from "./efficiency-aggregator";
 import { getGainDashboardStats } from "./gain-aggregator";
 import { statsLive } from "./live";
 import {
@@ -673,7 +678,9 @@ export async function startServer(
 	}
 	await ensureClientBuild();
 	const register = (server: Server<undefined>): StatsServerHandle => {
-		liveServers++;
+		if (++liveServers === 1) {
+			startFactoryPrAutoSync(() => statsLive().notifyExternalChange());
+		}
 		let stopped = false;
 		const boundPort = server.port ?? port;
 		const keys = port === 0 ? [`${hostname}:${boundPort}`] : [requestedKey, `${hostname}:${boundPort}`];
@@ -686,8 +693,9 @@ export async function startServer(
 				server.stop(true);
 				if (stopped) return;
 				stopped = true;
-				// The last dashboard in this process takes background ingest and Spotlight builds down with it.
+				// The last dashboard in this process takes background ingest, auto PR sync, and Spotlight builds down with it.
 				if (--liveServers === 0) {
+					stopFactoryPrAutoSync();
 					statsLive().stop();
 					spotlightBuilds.abort(new Error("Stats dashboard stopped"));
 					spotlightBuilds = new AbortController();

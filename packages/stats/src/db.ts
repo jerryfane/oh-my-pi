@@ -494,10 +494,85 @@ function initializeStatsDatabase(database: Database): void {
 		CREATE TABLE IF NOT EXISTS factory_pr_repos (
 			repo TEXT PRIMARY KEY,
 			last_synced_at INTEGER,
+			checkpoint_at INTEGER,
 			last_error TEXT,
 			backfilled INTEGER NOT NULL DEFAULT 0
 		);
 	`);
+
+	const factoryRepoColumns = database.query("PRAGMA table_info(factory_pr_repos)").all() as { name: string }[];
+	if (!factoryRepoColumns.some(column => column.name === "checkpoint_at")) {
+		database.run("ALTER TABLE factory_pr_repos ADD COLUMN checkpoint_at INTEGER");
+		database.run(
+			"UPDATE factory_pr_repos SET checkpoint_at = last_synced_at WHERE backfilled = 1 AND checkpoint_at IS NULL",
+		);
+	}
+	// Canonicalize any legacy mixed-case repository keys in place so SQLite primary keys stay lowercase.
+	if (database.query("SELECT 1 FROM factory_prs WHERE repo != LOWER(repo) LIMIT 1").get()) {
+		database.transaction(() => {
+			database.run(`
+				CREATE TEMP TABLE _factory_prs_canon AS
+				WITH ranked AS (
+					SELECT
+						LOWER(repo) AS repo,
+						number,
+						title,
+						merged_at,
+						merged_date,
+						additions,
+						deletions,
+						author,
+						url,
+						synced_at,
+						ROW_NUMBER() OVER (
+							PARTITION BY LOWER(repo), number
+							ORDER BY synced_at DESC, merged_at DESC, rowid DESC
+						) AS rn
+					FROM factory_prs
+				)
+				SELECT repo, number, title, merged_at, merged_date, additions, deletions, author, url, synced_at
+				FROM ranked
+				WHERE rn = 1
+			`);
+			database.run("DELETE FROM factory_prs");
+			database.run(`
+				INSERT INTO factory_prs (repo, number, title, merged_at, merged_date, additions, deletions, author, url, synced_at)
+				SELECT repo, number, title, merged_at, merged_date, additions, deletions, author, url, synced_at
+				FROM _factory_prs_canon
+			`);
+			database.run("DROP TABLE _factory_prs_canon");
+		})();
+	}
+	if (database.query("SELECT 1 FROM factory_pr_repos WHERE repo != LOWER(repo) LIMIT 1").get()) {
+		database.transaction(() => {
+			database.run(`
+				CREATE TEMP TABLE _factory_pr_repos_canon AS
+				WITH ranked AS (
+					SELECT
+						LOWER(repo) AS repo,
+						last_synced_at,
+						checkpoint_at,
+						last_error,
+						backfilled,
+						ROW_NUMBER() OVER (
+							PARTITION BY LOWER(repo)
+							ORDER BY COALESCE(last_synced_at, -1) DESC, rowid DESC
+						) AS rn
+					FROM factory_pr_repos
+				)
+				SELECT repo, last_synced_at, checkpoint_at, last_error, backfilled
+				FROM ranked
+				WHERE rn = 1
+			`);
+			database.run("DELETE FROM factory_pr_repos");
+			database.run(`
+				INSERT INTO factory_pr_repos (repo, last_synced_at, checkpoint_at, last_error, backfilled)
+				SELECT repo, last_synced_at, checkpoint_at, last_error, backfilled
+				FROM _factory_pr_repos_canon
+			`);
+			database.run("DROP TABLE _factory_pr_repos_canon");
+		})();
+	}
 
 	const offsetColumns = database.query("PRAGMA table_info(file_offsets)").all() as { name: string }[];
 	if (!offsetColumns.some(column => column.name === "parser_state")) {
