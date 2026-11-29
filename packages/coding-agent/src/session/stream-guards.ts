@@ -13,6 +13,7 @@ import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 import { SettingsToolCallLoopGuard } from "./settings-tool-call-loop-guard";
 import {
+	readToolCallLoopGuardConfig,
 	renderToolCallLoopRedirect,
 	TOOL_CALL_LOOP_REDIRECT_TYPE,
 	toolCallLoopRedirectDetails,
@@ -203,6 +204,7 @@ export class LoopGuards {
 			kind: detection.kind,
 			toolName: detection.toolName,
 			count: detection.count,
+			...(detection.cycle ? { cycleLength: detection.cycle.length } : {}),
 		});
 		const content = renderToolCallLoopRedirect(detection);
 		const details = toolCallLoopRedirectDetails(detection);
