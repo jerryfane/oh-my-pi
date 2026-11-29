@@ -1,4 +1,5 @@
 export * from "./CostsRoute";
+export * from "./EfficiencyRoute";
 export * from "./ErrorsRoute";
 export * from "./FrustrationRoute";
 export * from "./GainRoute";

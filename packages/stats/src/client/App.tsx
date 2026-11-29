@@ -5,6 +5,7 @@ import { LiveProvider } from "./data/live";
 import { useHashRoute } from "./data/useHashRoute";
 import {
 	CostsRoute,
+	EfficiencyRoute,
 	ErrorsRoute,
 	FrustrationRoute,
 	GainRoute,
@@ -63,6 +64,8 @@ function Dashboard() {
 				return <ProjectsRoute active={active} range={range} />;
 			case "gain":
 				return <GainRoute active={active} range={range} />;
+			case "efficiency":
+				return <EfficiencyRoute active={active} range={range} />;
 			case "spotlight":
 				return <SpotlightRoute active={active} range={range} />;
 		}
