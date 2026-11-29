@@ -39,11 +39,17 @@ export interface ToolCallLoopTurn {
 	readonly unresolvedToolCallIds?: readonly string[];
 }
 
+/** Repeating multi-turn cycle details attached when `ToolCallLoopGuard` detects a cycle of length > 1. */
+export interface RepeatedToolCallCycle {
+	readonly length: number;
+	readonly summary: string;
+}
+
 /**
  * Details needed to steer the model away from a tool-call loop.
  *
  * `repeated_tool_call`: the same calls (or a repeating multi-turn cycle when
- * `cycleLength > 1`) repeated across consecutive turns.
+ * `cycle` is present) repeated across consecutive turns.
  * `unresolved_tool_call`: consecutive turns called only tools that do not
  * exist, whatever their names or arguments; the reported call is the latest.
  */
@@ -51,10 +57,8 @@ export interface RepeatedToolCallDetection {
 	readonly kind: "repeated_tool_call" | "unresolved_tool_call";
 	readonly toolName: string;
 	readonly count: number;
-	/** Number of distinct turns in the detected repeating cycle (present when > 1). */
-	readonly cycleLength?: number;
-	/** Compact summary of the repeating sequence of turns (present when cycleLength > 1). */
-	readonly cycleSummary?: string;
+	/** Repeating multi-turn cycle details (present when cycle length > 1). */
+	readonly cycle?: RepeatedToolCallCycle;
 	readonly resultSummary: string;
 	readonly argumentsSummary: string;
 }
@@ -70,12 +74,24 @@ interface ActiveCycle {
 	turns: number;
 }
 
-function summarizeTurnStep(toolCalls: readonly ToolCall[]): string {
-	const parts = toolCalls.map(tc => {
-		const args = summarizeText(JSON.stringify(canonicalizeToolCallValue(tc.arguments)), CYCLE_STEP_SUMMARY_LIMIT);
-		return `${tc.name}(${args})`;
+/**
+ * Collapses whitespace and truncates over-long labels by keeping both prefix
+ * and suffix so commands differing only at the end remain distinguishable.
+ */
+function summarizeStepText(text: string, limit: number): string {
+	const clean = text.replace(/\s+/g, " ").trim();
+	if (clean.length <= limit) return clean;
+	const headLen = Math.ceil((limit - 1) * 0.6);
+	const tailLen = limit - 1 - headLen;
+	return `${clean.slice(0, headLen)}…${clean.slice(clean.length - tailLen)}`;
+}
+
+function summarizeTurnStep(serializedCalls: readonly { name: string; canonicalArgs: string }[]): string {
+	const parts = serializedCalls.map(call => {
+		const args = summarizeStepText(call.canonicalArgs, CYCLE_STEP_SUMMARY_LIMIT);
+		return `${call.name}(${args})`;
 	});
-	return summarizeText(parts.join(" + "), CYCLE_STEP_SUMMARY_LIMIT);
+	return summarizeStepText(parts.join(" + "), CYCLE_STEP_SUMMARY_LIMIT);
 }
 
 /** Returns true when `entries` of length `period` is not itself a repetition of a smaller divisor period. */
@@ -188,7 +204,7 @@ export class ToolCallLoopGuard {
 	#lastAssistantText: string | undefined;
 	#unresolvedCount = 0;
 	#history: TurnHistoryEntry[] = [];
-	#activeCycle: ActiveCycle | undefined;
+	#activeCycles = new Map<number, ActiveCycle>();
 
 	/** Keeps transport-specific exemption policy outside the shared repetition detector. */
 	constructor(options: ToolCallLoopGuardOptions) {
@@ -208,7 +224,7 @@ export class ToolCallLoopGuard {
 		this.#lastAssistantText = undefined;
 		this.#unresolvedCount = 0;
 		this.#history = [];
-		this.#activeCycle = undefined;
+		this.#activeCycles.clear();
 	}
 
 	/** Applies the same exemption policy when counting turns and choosing the reported call. */
@@ -253,8 +269,13 @@ export class ToolCallLoopGuard {
 			this.#unresolvedCount = 0;
 		}
 
-		const canonicalCalls = toolCalls
-			.map(tc => JSON.stringify([tc.name, canonicalizeToolCallValue(tc.arguments)]))
+		const serializedCalls = toolCalls.map(tc => ({
+			call: tc,
+			name: tc.name,
+			canonicalArgs: JSON.stringify(canonicalizeToolCallValue(tc.arguments)),
+		}));
+		const canonicalCalls = serializedCalls
+			.map(({ name, canonicalArgs }) => JSON.stringify([name, canonicalArgs]))
 			.sort();
 		const turnHash = JSON.stringify(canonicalCalls);
 		const normalizedCalls = toolCalls
@@ -283,57 +304,48 @@ export class ToolCallLoopGuard {
 		this.#lastAssistantText = assistantText.length > 0 ? assistantText : undefined;
 
 		if (this.#maxCycleLength > 1) {
-			this.#history.push({ hash: turnHash, label: summarizeTurnStep(toolCalls) });
-			const maxWindow = this.#threshold * this.#maxCycleLength;
-			if (this.#history.length > maxWindow) {
-				this.#history.splice(0, this.#history.length - maxWindow);
-			}
-			if (this.#activeCycle) {
-				const expected = this.#activeCycle.pattern[this.#activeCycle.turns % this.#activeCycle.period];
-				if (turnHash === expected) {
-					this.#activeCycle.turns++;
-				} else {
-					this.#activeCycle = undefined;
-				}
-			}
+			this.#recordCycleHistory(turnHash, summarizeTurnStep(serializedCalls));
 		}
 
 		// The unresolved streak wins a tie: "that tool does not exist" is the
 		// corrective an identical miss needs, not "change the arguments".
 		if (this.#unresolvedCount >= this.#threshold) {
-			return this.#detection("unresolved_tool_call", toolCalls[toolCalls.length - 1]!, this.#unresolvedCount, turn);
+			const last = serializedCalls[serializedCalls.length - 1]!;
+			return this.#detection("unresolved_tool_call", last.call, last.canonicalArgs, this.#unresolvedCount, turn);
 		}
 		if (this.#count >= this.#threshold) {
 			this.#activeCycle = undefined;
-			const reportCall = toolCalls.find(tc => !this.#isExemptCall(tc, turn.toolResults)) ?? toolCalls[0]!;
-			return this.#detection("repeated_tool_call", reportCall, this.#count, turn);
+			const report = serializedCalls.find(entry => !this.#isExemptCall(entry.call, turn.toolResults)) ?? serializedCalls[0]!;
+			return this.#detection("repeated_tool_call", report.call, report.canonicalArgs, this.#count, turn);
 		}
 		if (this.#maxCycleLength > 1) {
-			const cycleMatch = this.#detectCycle();
+			const cycleMatch = this.#shortestActiveCycle();
 			if (cycleMatch) {
-				const reportCall = toolCalls.find(tc => !this.#isExemptCall(tc, turn.toolResults)) ?? toolCalls[0]!;
-				return this.#detection("repeated_tool_call", reportCall, cycleMatch.count, turn, {
-					cycleLength: cycleMatch.period,
-					cycleSummary: cycleMatch.summary,
+				const report = serializedCalls.find(entry => !this.#isExemptCall(entry.call, turn.toolResults)) ?? serializedCalls[0]!;
+				return this.#detection("repeated_tool_call", report.call, report.canonicalArgs, cycleMatch.count, turn, {
+					length: cycleMatch.period,
+					summary: cycleMatch.summary,
 				});
 			}
 		}
 		return null;
 	}
 
-	#detectCycle(): { period: number; count: number; summary: string } | null {
-		if (this.#activeCycle) {
-			const period = this.#activeCycle.period;
-			const tail = this.#history.slice(-period);
-			return {
-				period,
-				count: Math.floor(this.#activeCycle.turns / period),
-				summary: summarizeText(tail.map(entry => entry.label).join(" -> "), CYCLE_SUMMARY_LIMIT),
-			};
+	#recordCycleHistory(turnHash: string, label: string): void {
+		this.#history.push({ hash: turnHash, label });
+		const maxWindow = this.#threshold * this.#maxCycleLength;
+		if (this.#history.length > maxWindow) {
+			this.#history.splice(0, this.#history.length - maxWindow);
 		}
-
 		const len = this.#history.length;
 		for (let period = 2; period <= this.#maxCycleLength; period++) {
+			const existing = this.#activeCycles.get(period);
+			if (existing && turnHash === existing.pattern[existing.turns % period]) {
+				existing.turns++;
+				continue;
+			}
+			this.#activeCycles.delete(period);
+
 			const needed = period * this.#threshold;
 			if (len < needed) continue;
 			const start = len - needed;
@@ -348,15 +360,23 @@ export class ToolCallLoopGuard {
 			if (!matches) continue;
 			const cycleEntries = this.#history.slice(tailStart);
 			if (!isPrimitiveCycle(cycleEntries, period)) continue;
-			this.#activeCycle = {
+			this.#activeCycles.set(period, {
 				period,
 				pattern: cycleEntries.map(entry => entry.hash),
 				turns: needed,
-			};
+			});
+		}
+	}
+
+	#shortestActiveCycle(): { period: number; count: number; summary: string } | null {
+		for (let period = 2; period <= this.#maxCycleLength; period++) {
+			const active = this.#activeCycles.get(period);
+			if (!active) continue;
+			const tail = this.#history.slice(-period);
 			return {
 				period,
-				count: this.#threshold,
-				summary: summarizeText(cycleEntries.map(entry => entry.label).join(" -> "), CYCLE_SUMMARY_LIMIT),
+				count: Math.floor(active.turns / period),
+				summary: summarizeText(tail.map(entry => entry.label).join(" -> "), CYCLE_SUMMARY_LIMIT),
 			};
 		}
 		return null;
@@ -365,20 +385,18 @@ export class ToolCallLoopGuard {
 	#detection(
 		kind: RepeatedToolCallDetection["kind"],
 		reportCall: ToolCall,
+		canonicalArgs: string,
 		count: number,
 		turn: ToolCallLoopTurn,
-		cycle?: { cycleLength: number; cycleSummary: string },
+		cycle?: RepeatedToolCallCycle,
 	): RepeatedToolCallDetection {
 		return {
 			kind,
 			toolName: reportCall.name,
 			count,
-			...(cycle ? { cycleLength: cycle.cycleLength, cycleSummary: cycle.cycleSummary } : {}),
+			...(cycle ? { cycle } : {}),
 			resultSummary: summarizeToolResult(turn.toolResults, reportCall.id),
-			argumentsSummary: summarizeText(
-				JSON.stringify(canonicalizeToolCallValue(reportCall.arguments)),
-				ARGUMENT_SUMMARY_LIMIT,
-			),
+			argumentsSummary: summarizeText(canonicalArgs, ARGUMENT_SUMMARY_LIMIT),
 		};
 	}
 }
