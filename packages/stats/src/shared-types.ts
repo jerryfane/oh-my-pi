@@ -1242,10 +1242,20 @@ export interface EfficiencyOverall {
 	klocPer100MTokens: number | null;
 }
 
+export interface EfficiencyRepoSyncStatus {
+	repo: string;
+	lastSyncedAt: number | null;
+	lastError: string | null;
+	backfilled: boolean;
+}
+
 export interface EfficiencySyncStatus {
 	syncing: boolean;
+	/** Oldest successful sync timestamp across all configured repos, or null when any configured repo has not synced cleanly. */
 	lastSyncedAt: number | null;
 	repos: string[];
+	syncedRepoCount: number;
+	repoStatus: EfficiencyRepoSyncStatus[];
 	prCount: number;
 	errors: string[];
 }

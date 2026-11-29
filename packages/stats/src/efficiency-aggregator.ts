@@ -7,6 +7,7 @@
  */
 
 import type { Database } from "bun:sqlite";
+import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { getTimeRangeConfig } from "./aggregator";
 import { AGY_CLI_PROVIDER } from "./agy-parser";
@@ -18,16 +19,20 @@ import type {
 	EfficiencyDashboardStats,
 	EfficiencyOverall,
 	EfficiencyRepoRow,
+	EfficiencyRepoSyncStatus,
 	EfficiencySyncStatus,
 } from "./shared-types";
+import { sideChannelCategory } from "./side-channels";
 
-const REPO_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?\/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$/;
-const META_LAST_SYNC_KEY = "factory_prs_last_sync";
+const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const REPO_NAME_RE = /^[A-Za-z0-9_.-]{1,100}$/;
 const META_REPOS_KEY = "factory_prs_repos";
-const AUTO_SYNC_TTL_MS = 15 * 60_000;
+const AUTO_SYNC_INTERVAL_MS = 15 * 60_000;
+const INCREMENTAL_OVERLAP_MS = 10 * 60_000;
 const GH_TIMEOUT_MS = 30_000;
 const SYNC_CONCURRENCY = 4;
-const DEFAULT_PR_LIMIT = 200;
+const GRAPHQL_PAGE_SIZE = 100;
+const MAX_GRAPHQL_PAGES = 100;
 
 const BUCKET_LABELS: Record<EfficiencyBucketId, string> = {
 	subagent: "Subagents (Neon / agy-cli & others)",
@@ -43,52 +48,58 @@ export interface FactoryPrInput {
 	number: number;
 	title: string;
 	mergedAt: number;
+	updatedAt?: number;
 	additions: number;
 	deletions: number;
 	author?: string | null;
 	url?: string | null;
 }
 
+export interface FactoryPrFetchPage {
+	prs: FactoryPrInput[];
+	nextCursor: string | null;
+}
+
+export type FactoryPrPageFetcher = (repo: string, cursor: string | null) => Promise<FactoryPrFetchPage>;
+
 interface SyncState {
 	inFlight: Promise<EfficiencySyncStatus> | null;
-	lastErrors: string[];
+	autoTimer: NodeJS.Timeout | null;
+	onComplete: (() => void) | null;
 }
 
 const syncState: SyncState = {
 	inFlight: null,
-	lastErrors: [],
+	autoTimer: null,
+	onComplete: null,
 };
 
-/** Ensure the `factory_prs` table and index exist on `db`. */
-export function ensureFactoryPrSchema(database: Database): void {
-	database.exec(`
-		CREATE TABLE IF NOT EXISTS factory_prs (
-			repo TEXT NOT NULL,
-			number INTEGER NOT NULL,
-			title TEXT NOT NULL,
-			merged_at INTEGER NOT NULL,
-			merged_date TEXT NOT NULL,
-			additions INTEGER NOT NULL DEFAULT 0,
-			deletions INTEGER NOT NULL DEFAULT 0,
-			author TEXT,
-			url TEXT,
-			synced_at INTEGER NOT NULL,
-			PRIMARY KEY (repo, number)
-		);
-		CREATE INDEX IF NOT EXISTS idx_factory_prs_merged_at ON factory_prs(merged_at);
-	`);
+/**
+ * Validate and canonicalize a single GitHub `owner/repo` slug to lowercase.
+ * Accepts valid GitHub names such as `github/.github` while rejecting traversal
+ * (`..`), whitespace, or invalid owner syntax.
+ */
+export function canonicalizeRepoSlug(raw: string): string | null {
+	const trimmed = raw.trim();
+	const slash = trimmed.indexOf("/");
+	if (slash <= 0 || slash !== trimmed.lastIndexOf("/")) return null;
+	const owner = trimmed.slice(0, slash);
+	const name = trimmed.slice(slash + 1);
+	if (!OWNER_RE.test(owner) || owner.includes("--")) return null;
+	if (!REPO_NAME_RE.test(name) || name === "." || name === ".." || name.includes("..")) return null;
+	return `${owner.toLowerCase()}/${name.toLowerCase()}`;
 }
 
-/** Parse and validate a comma-separated list of `owner/repo` slugs. */
+/** Parse, validate, canonicalize, and deduplicate a comma-separated list of `owner/repo` slugs. */
 export function parseFactoryRepoList(raw: string | undefined): string[] {
 	if (!raw) return [];
 	const seen = new Set<string>();
 	const out: string[] = [];
 	for (const part of raw.split(",")) {
-		const trimmed = part.trim();
-		if (!trimmed || trimmed.includes("..") || !REPO_SLUG_RE.test(trimmed) || seen.has(trimmed)) continue;
-		seen.add(trimmed);
-		out.push(trimmed);
+		const slug = canonicalizeRepoSlug(part);
+		if (!slug || seen.has(slug)) continue;
+		seen.add(slug);
+		out.push(slug);
 	}
 	return out;
 }
@@ -110,7 +121,7 @@ function writeMeta(database: Database, key: string, value: string): void {
 	database.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(key, value);
 }
 
-/** Resolve configured repositories from `OMP_STATS_FACTORY_REPOS` or cached `meta`. */
+/** Resolve canonical configured repositories from `OMP_STATS_FACTORY_REPOS`, cached `meta`, or existing rows. */
 export function resolveFactoryRepos(database: Database, envValue = process.env.OMP_STATS_FACTORY_REPOS): string[] {
 	const fromEnv = parseFactoryRepoList(envValue);
 	if (fromEnv.length > 0) return fromEnv;
@@ -120,23 +131,22 @@ export function resolveFactoryRepos(database: Database, envValue = process.env.O
 		try {
 			const parsed = JSON.parse(stored);
 			if (Array.isArray(parsed)) {
-				return parseFactoryRepoList(parsed.filter((v): v is string => typeof v === "string").join(","));
+				const list = parseFactoryRepoList(parsed.filter((v): v is string => typeof v === "string").join(","));
+				if (list.length > 0) return list;
 			}
 		} catch {
 			// Ignore malformed cached list
 		}
 	}
 
-	// Fallback: any repos already present in `factory_prs`
-	const rows = database.prepare("SELECT DISTINCT repo FROM factory_prs ORDER BY repo").all() as Array<{
+	const rows = database.prepare("SELECT DISTINCT LOWER(repo) as repo FROM factory_prs ORDER BY repo").all() as Array<{
 		repo: string;
 	}>;
-	return rows.map(r => r.repo).filter(r => REPO_SLUG_RE.test(r));
+	return parseFactoryRepoList(rows.map(r => r.repo).join(","));
 }
 
-/** Upsert merged pull requests into `factory_prs`. */
+/** Upsert merged pull requests into `factory_prs` under canonical lowercase repo keys. */
 export function upsertFactoryPrs(database: Database, prs: readonly FactoryPrInput[], syncedAt = Date.now()): number {
-	ensureFactoryPrSchema(database);
 	if (prs.length === 0) return 0;
 
 	const stmt = database.prepare(`
@@ -156,9 +166,10 @@ export function upsertFactoryPrs(database: Database, prs: readonly FactoryPrInpu
 	let written = 0;
 	const tx = database.transaction((items: readonly FactoryPrInput[]) => {
 		for (const pr of items) {
-			if (!REPO_SLUG_RE.test(pr.repo) || !Number.isFinite(pr.mergedAt) || pr.mergedAt <= 0) continue;
+			const canonical = canonicalizeRepoSlug(pr.repo);
+			if (!canonical || !Number.isFinite(pr.mergedAt) || pr.mergedAt <= 0) continue;
 			stmt.run(
-				pr.repo,
+				canonical,
 				pr.number,
 				pr.title,
 				Math.trunc(pr.mergedAt),
@@ -176,52 +187,157 @@ export function upsertFactoryPrs(database: Database, prs: readonly FactoryPrInpu
 	return written;
 }
 
+interface RepoSyncRow {
+	repo: string;
+	last_synced_at: number | null;
+	last_error: string | null;
+	backfilled: number;
+}
+
+function readRepoSyncMap(database: Database): Map<string, RepoSyncRow> {
+	const rows = database
+		.prepare("SELECT repo, last_synced_at, last_error, backfilled FROM factory_pr_repos")
+		.all() as RepoSyncRow[];
+	const map = new Map<string, RepoSyncRow>();
+	for (const r of rows) {
+		const canonical = canonicalizeRepoSlug(r.repo);
+		if (canonical) map.set(canonical, r);
+	}
+	return map;
+}
+
+function recordRepoSyncResult(
+	database: Database,
+	repo: string,
+	result: { ok: true; syncedAt: number; backfilled: boolean } | { ok: false; error: string },
+): void {
+	if (result.ok) {
+		database
+			.prepare(`
+				INSERT INTO factory_pr_repos (repo, last_synced_at, last_error, backfilled)
+				VALUES (?, ?, NULL, ?)
+				ON CONFLICT(repo) DO UPDATE SET
+					last_synced_at = excluded.last_synced_at,
+					last_error = NULL,
+					backfilled = MAX(factory_pr_repos.backfilled, excluded.backfilled)
+			`)
+			.run(repo, Math.trunc(result.syncedAt), result.backfilled ? 1 : 0);
+	} else {
+		database
+			.prepare(`
+				INSERT INTO factory_pr_repos (repo, last_synced_at, last_error, backfilled)
+				VALUES (?, NULL, ?, 0)
+				ON CONFLICT(repo) DO UPDATE SET
+					last_error = excluded.last_error
+			`)
+			.run(repo, result.error);
+	}
+}
+
 export function getEfficiencySyncStatus(database: Database): EfficiencySyncStatus {
-	ensureFactoryPrSchema(database);
-	const lastRaw = readMeta(database, META_LAST_SYNC_KEY);
-	const lastParsed = lastRaw ? Number.parseInt(lastRaw, 10) : Number.NaN;
-	const lastSyncedAt = Number.isFinite(lastParsed) && lastParsed > 0 ? lastParsed : null;
-	const countRow = database.prepare("SELECT COUNT(*) as c FROM factory_prs").get() as { c: number } | null;
+	const repos = resolveFactoryRepos(database);
+	const repoMap = readRepoSyncMap(database);
+	const repoStatus: EfficiencyRepoSyncStatus[] = repos.map(repo => {
+		const row = repoMap.get(repo);
+		return {
+			repo,
+			lastSyncedAt: row?.last_synced_at ?? null,
+			lastError: row?.last_error ?? null,
+			backfilled: row?.backfilled === 1,
+		};
+	});
+
+	const syncedRepos = repoStatus.filter(r => r.lastSyncedAt !== null && r.lastError === null);
+	// Only report an overall fresh timestamp when EVERY configured repo succeeded cleanly.
+	const allSynced = repos.length > 0 && syncedRepos.length === repos.length;
+	const lastSyncedAt = allSynced ? Math.min(...syncedRepos.map(r => r.lastSyncedAt as number)) : null;
+
+	const errors: string[] = [];
+	for (const r of repoStatus) {
+		if (r.lastError) errors.push(`${r.repo}: ${r.lastError}`);
+	}
+
+	const countRow = (
+		repos.length > 0
+			? database
+					.prepare(
+						`SELECT COUNT(*) as c FROM factory_prs WHERE LOWER(repo) IN (${repos.map(() => "?").join(", ")})`,
+					)
+					.get(...repos)
+			: database.prepare("SELECT COUNT(*) as c FROM factory_prs").get()
+	) as { c: number } | null;
 	return {
 		syncing: syncState.inFlight !== null,
 		lastSyncedAt,
-		repos: resolveFactoryRepos(database),
+		repos,
+		syncedRepoCount: syncedRepos.length,
+		repoStatus,
 		prCount: countRow?.c ?? 0,
-		errors: [...syncState.lastErrors],
+		errors,
 	};
 }
 
-interface GhPrRecord {
+const MERGED_PRS_GRAPHQL = `
+query($owner: String!, $name: String!, $first: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: MERGED, orderBy: { field: UPDATED_AT, direction: DESC }, first: $first, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        mergedAt
+        updatedAt
+        additions
+        deletions
+        author { login }
+        url
+      }
+    }
+  }
+}
+`;
+
+interface GraphQlPrNode {
 	number?: number;
 	title?: string;
 	mergedAt?: string;
+	updatedAt?: string;
 	additions?: number;
 	deletions?: number;
 	author?: { login?: string } | null;
 	url?: string;
 }
 
-async function fetchMergedPrsForRepo(repo: string, limit = DEFAULT_PR_LIMIT): Promise<FactoryPrInput[]> {
-	const proc = Bun.spawn(
-		[
-			"gh",
-			"pr",
-			"list",
-			"--repo",
-			repo,
-			"--state",
-			"merged",
-			"--limit",
-			String(limit),
-			"--json",
-			"number,title,mergedAt,additions,deletions,author,url",
-		],
-		{
-			stdout: "pipe",
-			stderr: "pipe",
-		},
-	);
+interface GraphQlResponse {
+	data?: {
+		repository?: {
+			pullRequests?: {
+				pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+				nodes?: GraphQlPrNode[];
+			};
+		} | null;
+	};
+	errors?: Array<{ message?: string }>;
+}
 
+async function fetchMergedPrPageGraphQl(repo: string, cursor: string | null): Promise<FactoryPrFetchPage> {
+	const [owner, name] = repo.split("/");
+	const args = [
+		"gh",
+		"api",
+		"graphql",
+		"-f",
+		`query=${MERGED_PRS_GRAPHQL}`,
+		"-f",
+		`owner=${owner}`,
+		"-f",
+		`name=${name}`,
+		"-F",
+		`first=${GRAPHQL_PAGE_SIZE}`,
+	];
+	if (cursor) args.push("-f", `after=${cursor}`);
+
+	const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
 	const timer = setTimeout(() => {
 		try {
 			proc.kill();
@@ -237,137 +353,247 @@ async function fetchMergedPrsForRepo(repo: string, limit = DEFAULT_PR_LIMIT): Pr
 			proc.exited,
 		]);
 		if (exitCode !== 0) {
-			throw new Error(`gh pr list ${repo} exited ${exitCode}: ${stderr.trim().slice(0, 160)}`);
+			throw new Error(`gh api graphql ${repo} exited ${exitCode}: ${stderr.trim().slice(0, 160)}`);
 		}
-		const parsed = JSON.parse(stdout) as GhPrRecord[];
-		if (!Array.isArray(parsed)) return [];
-		const out: FactoryPrInput[] = [];
-		for (const item of parsed) {
+		const parsed = JSON.parse(stdout) as GraphQlResponse;
+		if (parsed.errors && parsed.errors.length > 0) {
+			throw new Error(
+				parsed.errors
+					.map(e => e.message ?? "GraphQL error")
+					.join("; ")
+					.slice(0, 160),
+			);
+		}
+		const prConn = parsed.data?.repository?.pullRequests;
+		if (!prConn) {
+			throw new Error(`repository ${repo} not found or inaccessible`);
+		}
+		const prs: FactoryPrInput[] = [];
+		for (const item of prConn.nodes ?? []) {
 			if (typeof item.number !== "number" || typeof item.mergedAt !== "string") continue;
 			const mergedAt = Date.parse(item.mergedAt);
 			if (!Number.isFinite(mergedAt)) continue;
-			out.push({
+			const updatedAt = typeof item.updatedAt === "string" ? Date.parse(item.updatedAt) : mergedAt;
+			prs.push({
 				repo,
 				number: item.number,
 				title: typeof item.title === "string" ? item.title : "",
 				mergedAt,
+				updatedAt: Number.isFinite(updatedAt) ? updatedAt : mergedAt,
 				additions: typeof item.additions === "number" ? item.additions : 0,
 				deletions: typeof item.deletions === "number" ? item.deletions : 0,
 				author: item.author?.login ?? null,
 				url: typeof item.url === "string" ? item.url : null,
 			});
 		}
-		return out;
+		const hasNext = prConn.pageInfo?.hasNextPage === true;
+		const endCursor = typeof prConn.pageInfo?.endCursor === "string" ? prConn.pageInfo.endCursor : null;
+		return { prs, nextCursor: hasNext ? endCursor : null };
 	} finally {
 		clearTimeout(timer);
 	}
 }
 
-/**
- * Trigger a single-flight background sync of merged PRs for all configured
- * factory repos. Safe to call repeatedly; concurrent calls share one run.
- */
-export async function syncFactoryPrs(options?: {
-	repos?: string[];
-	limit?: number;
-	fetcher?: (repo: string, limit: number) => Promise<FactoryPrInput[]>;
-}): Promise<EfficiencySyncStatus> {
-	const database = await initDb();
-	ensureFactoryPrSchema(database);
+async function syncSingleRepo(
+	database: Database,
+	repo: string,
+	prior: RepoSyncRow | undefined,
+	pageFetcher: FactoryPrPageFetcher,
+): Promise<void> {
+	const syncStart = Date.now();
+	const isIncremental = prior?.backfilled === 1 && prior.last_synced_at !== null && prior.last_error === null;
+	const stopBeforeMs = isIncremental ? (prior.last_synced_at as number) - INCREMENTAL_OVERLAP_MS : null;
+
+	let cursor: string | null = null;
+	let completedAllPages = false;
+	for (let page = 0; page < MAX_GRAPHQL_PAGES; page++) {
+		const res = await pageFetcher(repo, cursor);
+		upsertFactoryPrs(database, res.prs, syncStart);
+
+		if (stopBeforeMs !== null && res.prs.length > 0) {
+			const oldestUpdated = Math.min(...res.prs.map(p => p.updatedAt ?? p.mergedAt));
+			if (oldestUpdated < stopBeforeMs) {
+				completedAllPages = true;
+				break;
+			}
+		}
+
+		if (!res.nextCursor || res.prs.length === 0) {
+			completedAllPages = true;
+			break;
+		}
+		cursor = res.nextCursor;
+	}
+
+	recordRepoSyncResult(database, repo, {
+		ok: true,
+		syncedAt: Date.now(),
+		backfilled: completedAllPages || prior?.backfilled === 1,
+	});
+}
+
+function beginFactoryPrSync(
+	database: Database,
+	options?: {
+		repos?: string[];
+		pageFetcher?: FactoryPrPageFetcher;
+	},
+): Promise<EfficiencySyncStatus> {
 	if (syncState.inFlight) return syncState.inFlight;
 
 	const repos = options?.repos ? parseFactoryRepoList(options.repos.join(",")) : resolveFactoryRepos(database);
 	if (repos.length === 0) {
-		syncState.lastErrors = ["No repositories configured (set OMP_STATS_FACTORY_REPOS=owner/repo,...)"];
-		return getEfficiencySyncStatus(database);
+		const status = getEfficiencySyncStatus(database);
+		return Promise.resolve({
+			...status,
+			errors: ["No repositories configured (set OMP_STATS_FACTORY_REPOS=owner/repo,...)"],
+		});
 	}
 
-	const limit = options?.limit ?? DEFAULT_PR_LIMIT;
-	const fetcher = options?.fetcher ?? fetchMergedPrsForRepo;
+	writeMeta(database, META_REPOS_KEY, JSON.stringify(repos));
+	const pageFetcher = options?.pageFetcher ?? fetchMergedPrPageGraphQl;
+	const priorMap = readRepoSyncMap(database);
 
-	const run = (async (): Promise<EfficiencySyncStatus> => {
-		const errors: string[] = [];
-		const now = Date.now();
-		let cursor = 0;
+	let run: Promise<EfficiencySyncStatus> | null = null;
+	run = (async (): Promise<EfficiencySyncStatus> => {
+		try {
+			let cursor = 0;
 
-		const worker = async () => {
-			while (cursor < repos.length) {
-				const repo = repos[cursor++];
-				if (!repo) break;
-				try {
-					const prs = await fetcher(repo, limit);
-					upsertFactoryPrs(database, prs, now);
-				} catch (err) {
-					const msg = err instanceof Error ? err.message : String(err);
-					errors.push(`${repo}: ${msg}`);
-					logger.warn("Factory PR sync failed for repo", { repo, error: msg });
+			const worker = async () => {
+				while (cursor < repos.length) {
+					const repo = repos[cursor++];
+					if (!repo) break;
+					try {
+						await syncSingleRepo(database, repo, priorMap.get(repo), pageFetcher);
+					} catch (err) {
+						const msg = err instanceof Error ? err.message : String(err);
+						recordRepoSyncResult(database, repo, { ok: false, error: msg });
+						logger.warn("Factory PR sync failed for repo", { repo, error: msg });
+					}
 				}
-			}
-		};
+			};
 
-		const workerCount = Math.min(SYNC_CONCURRENCY, repos.length);
-		await Promise.all(Array.from({ length: workerCount }, () => worker()));
-
-		writeMeta(database, META_REPOS_KEY, JSON.stringify(repos));
-		if (errors.length < repos.length) {
-			writeMeta(database, META_LAST_SYNC_KEY, String(Date.now()));
+			const workerCount = Math.min(SYNC_CONCURRENCY, repos.length);
+			await Promise.all(Array.from({ length: workerCount }, () => worker()));
+		} finally {
+			if (syncState.inFlight === run) syncState.inFlight = null;
 		}
-		syncState.lastErrors = errors;
+		syncState.onComplete?.();
 		return getEfficiencySyncStatus(database);
 	})();
 
 	syncState.inFlight = run;
-	try {
-		return await run;
-	} finally {
-		if (syncState.inFlight === run) syncState.inFlight = null;
-	}
+	return run;
 }
 
-/** Fire-and-forget sync trigger for HTTP routes. */
-export async function startFactoryPrSync(): Promise<EfficiencySyncStatus> {
+/**
+ * Run a single-flight sync of merged PRs for all configured factory repos and
+ * await its completion. The returned status reports `syncing: false`.
+ */
+export async function syncFactoryPrs(options?: {
+	repos?: string[];
+	pageFetcher?: FactoryPrPageFetcher;
+}): Promise<EfficiencySyncStatus> {
 	const database = await initDb();
-	ensureFactoryPrSchema(database);
+	return beginFactoryPrSync(database, options);
+}
+
+/**
+ * Trigger a background PR sync for `POST /api/efficiency/sync`. Sets `inFlight`
+ * synchronously before returning so callers immediately observe `syncing: true`.
+ */
+export async function startFactoryPrSync(options?: {
+	repos?: string[];
+	pageFetcher?: FactoryPrPageFetcher;
+}): Promise<EfficiencySyncStatus> {
+	const database = await initDb();
+	const run = beginFactoryPrSync(database, options);
 	if (!syncState.inFlight) {
-		void syncFactoryPrs().catch(err => {
-			logger.warn("Background factory PR sync failed", { error: String(err) });
-		});
+		return run;
 	}
+	void run.catch(err => {
+		logger.warn("Background factory PR sync failed", { error: String(err) });
+	});
 	return getEfficiencySyncStatus(database);
 }
 
-function maybeTriggerAutoSync(database: Database): void {
+/**
+ * Start independent periodic PR refresh on the dashboard server lifecycle
+ * (never triggered by HTTP GET). Skips when `OMP_STATS_FACTORY_REPOS` is empty
+ * or auto-sync is disabled.
+ */
+export function startFactoryPrAutoSync(onComplete?: () => void): void {
+	syncState.onComplete = onComplete ?? null;
 	if (process.env.OMP_STATS_DISABLE_AUTO_PR_SYNC === "1" || process.env.NODE_ENV === "test") return;
-	if (syncState.inFlight) return;
-	const repos = resolveFactoryRepos(database);
-	if (repos.length === 0) return;
-	const lastRaw = readMeta(database, META_LAST_SYNC_KEY);
-	const last = lastRaw ? Number.parseInt(lastRaw, 10) : 0;
-	if (!Number.isFinite(last) || Date.now() - last >= AUTO_SYNC_TTL_MS) {
-		void syncFactoryPrs().catch(() => {});
+	if (syncState.autoTimer) return;
+
+	const tick = async () => {
+		try {
+			const database = await initDb();
+			const repos = resolveFactoryRepos(database);
+			if (repos.length === 0 || syncState.inFlight) return;
+			const status = getEfficiencySyncStatus(database);
+			const needsRefresh =
+				status.syncedRepoCount < repos.length ||
+				status.lastSyncedAt === null ||
+				Date.now() - status.lastSyncedAt >= AUTO_SYNC_INTERVAL_MS;
+			if (needsRefresh) {
+				await beginFactoryPrSync(database);
+			}
+		} catch (err) {
+			logger.warn("Scheduled factory PR sync failed", { error: String(err) });
+		}
+	};
+
+	void tick();
+	syncState.autoTimer = setInterval(() => {
+		void tick();
+	}, AUTO_SYNC_INTERVAL_MS);
+	syncState.autoTimer.unref?.();
+}
+
+export function stopFactoryPrAutoSync(): void {
+	if (syncState.autoTimer) {
+		clearInterval(syncState.autoTimer);
+		syncState.autoTimer = null;
+	}
+	syncState.onComplete = null;
+}
+
+function isClaudeModel(provider: string, model: string): boolean {
+	if (provider === "anthropic") return true;
+	try {
+		return classifyModel(provider, model, { lenient: true }).class === "anthropic";
+	} catch {
+		return false;
 	}
 }
 
-interface MessageRow {
-	session_file: string;
-	entry_id: string;
-	timestamp: number;
+interface GroupedMessageRow {
+	utc_date: string;
 	provider: string;
+	model: string;
 	agent_type: string;
 	purpose: string | null;
+	has_wait: number;
+	requests: number;
 	total_tokens: number;
-	input_tokens: number;
-	cache_read_tokens: number;
-	cache_write_tokens: number;
-	cost_total: number;
+	total_cost: number;
+	ctx_sum: number;
 }
 
-interface PrRow {
+interface GroupedPrDayRow {
+	utc_date: string;
+	merged_prs: number;
+	loc: number;
+}
+
+interface GroupedPrRepoRow {
 	repo: string;
-	merged_at: number;
-	merged_date: string;
+	merged_prs: number;
 	additions: number;
 	deletions: number;
+	last_merged_at: number;
 }
 
 interface DayAcc {
@@ -388,31 +614,123 @@ interface BucketAcc {
 	ctxSum: number;
 }
 
-/** Pure DB query computing software-factory efficiency KPIs over `database`. */
+/**
+ * Pure read-only SQLite KPI aggregation executed inside a single atomic WAL
+ * read snapshot (`BEGIN DEFERRED` ... `COMMIT`), grouping messages inside
+ * SQLite with an indexed `EXISTS` lookup for `wait` calls.
+ */
 export function computeEfficiencyDashboardStats(
 	database: Database,
 	rangeParam: string | null | undefined,
 ): EfficiencyDashboardStats {
-	ensureFactoryPrSchema(database);
 	const cfg = getTimeRangeConfig(rangeParam);
 	const cutoff = cfg.cutoff;
 	const range = rangeParam?.trim() || "24h";
 
-	// 1. Collect `(session_file, entry_id)` keys that invoked `wait` in range.
-	const waitKeys = new Set<string>();
-	const waitQuery =
-		cutoff !== null
-			? database.prepare("SELECT session_file, entry_id FROM tool_calls WHERE timestamp >= ? AND tool_name = 'wait'")
-			: database.prepare("SELECT session_file, entry_id FROM tool_calls WHERE tool_name = 'wait'");
-	const waitRows = (cutoff !== null ? waitQuery.all(cutoff) : waitQuery.all()) as Array<{
-		session_file: string;
-		entry_id: string;
-	}>;
-	for (const w of waitRows) {
-		waitKeys.add(`${w.session_file}\0${w.entry_id}`);
+	let groupedMessages: GroupedMessageRow[] = [];
+	let groupedPrDays: GroupedPrDayRow[] = [];
+	let groupedPrRepos: GroupedPrRepoRow[] = [];
+	let activeRepos: string[] = [];
+	let syncStatus: EfficiencySyncStatus;
+
+	const runSnapshot = (): void => {
+		const msgSql = `
+			SELECT
+				strftime('%Y-%m-%d', m.timestamp / 1000, 'unixepoch') AS utc_date,
+				m.provider AS provider,
+				m.model AS model,
+				m.agent_type AS agent_type,
+				m.purpose AS purpose,
+				CASE WHEN EXISTS (
+					SELECT 1 FROM tool_calls tc
+					WHERE tc.session_file = m.session_file
+					  AND tc.entry_id = m.entry_id
+					  AND tc.tool_name = 'wait'
+				) THEN 1 ELSE 0 END AS has_wait,
+				COUNT(*) AS requests,
+				COALESCE(SUM(m.total_tokens), 0) AS total_tokens,
+				COALESCE(SUM(m.cost_total), 0.0) AS total_cost,
+				COALESCE(SUM(m.input_tokens + m.cache_read_tokens + m.cache_write_tokens), 0) AS ctx_sum
+			FROM messages m
+			${cutoff !== null ? "WHERE m.timestamp >= ?" : ""}
+			GROUP BY utc_date, m.provider, m.model, m.agent_type, m.purpose, has_wait
+		`;
+		const msgStmt = database.prepare(msgSql);
+		groupedMessages = (cutoff !== null ? msgStmt.all(cutoff) : msgStmt.all()) as GroupedMessageRow[];
+
+		activeRepos = resolveFactoryRepos(database);
+		const prWhereParts: string[] = [];
+		const prParams: Array<string | number> = [];
+		if (cutoff !== null) {
+			prWhereParts.push("merged_at >= ?");
+			prParams.push(cutoff);
+		}
+		if (activeRepos.length > 0) {
+			prWhereParts.push(`LOWER(repo) IN (${activeRepos.map(() => "?").join(", ")})`);
+			prParams.push(...activeRepos);
+		}
+		const prWhere = prWhereParts.length > 0 ? `WHERE ${prWhereParts.join(" AND ")}` : "";
+
+		// Deduplicate across any pre-existing mixed-case rows via canonical LOWER(repo), number.
+		groupedPrDays = database
+			.prepare(`
+				WITH dedup AS (
+					SELECT LOWER(repo) AS repo, number, MAX(merged_at) AS merged_at,
+					       MAX(additions) AS additions, MAX(deletions) AS deletions
+					FROM factory_prs
+					${prWhere}
+					GROUP BY LOWER(repo), number
+				)
+				SELECT
+					strftime('%Y-%m-%d', merged_at / 1000, 'unixepoch') AS utc_date,
+					COUNT(*) AS merged_prs,
+					COALESCE(SUM(additions + deletions), 0) AS loc
+				FROM dedup
+				GROUP BY utc_date
+			`)
+			.all(...prParams) as GroupedPrDayRow[];
+
+		groupedPrRepos = database
+			.prepare(`
+				WITH dedup AS (
+					SELECT LOWER(repo) AS repo, number, MAX(merged_at) AS merged_at,
+					       MAX(additions) AS additions, MAX(deletions) AS deletions
+					FROM factory_prs
+					${prWhere}
+					GROUP BY LOWER(repo), number
+				)
+				SELECT
+					repo,
+					COUNT(*) AS merged_prs,
+					COALESCE(SUM(additions), 0) AS additions,
+					COALESCE(SUM(deletions), 0) AS deletions,
+					MAX(merged_at) AS last_merged_at
+				FROM dedup
+				GROUP BY repo
+				ORDER BY merged_prs DESC, repo ASC
+			`)
+			.all(...prParams) as GroupedPrRepoRow[];
+
+		syncStatus = getEfficiencySyncStatus(database);
+	};
+
+	if (database.inTransaction) {
+		runSnapshot();
+	} else {
+		database.exec("BEGIN DEFERRED");
+		try {
+			runSnapshot();
+			database.exec("COMMIT");
+		} catch (err) {
+			try {
+				database.exec("ROLLBACK");
+			} catch {
+				// Ignore rollback failure
+			}
+			throw err;
+		}
 	}
 
-	// 2. Single-pass scan over `messages` in range.
 	const dayMap = new Map<string, DayAcc>();
 	const getDay = (date: string): DayAcc => {
 		let d = dayMap.get(date);
@@ -437,26 +755,21 @@ export function computeEfficiencyDashboardStats(
 	let claudeCost = 0;
 	let agyCost = 0;
 
-	const msgQuery =
-		cutoff !== null
-			? database.prepare(`
-					SELECT session_file, entry_id, timestamp, provider, agent_type, purpose,
-					       total_tokens, input_tokens, cache_read_tokens, cache_write_tokens, cost_total
-					FROM messages
-					WHERE timestamp >= ?
-				`)
-			: database.prepare(`
-					SELECT session_file, entry_id, timestamp, provider, agent_type, purpose,
-					       total_tokens, input_tokens, cache_read_tokens, cache_write_tokens, cost_total
-					FROM messages
-				`);
+	const claudeCache = new Map<string, boolean>();
+	const checkClaude = (provider: string, model: string): boolean => {
+		const key = `${provider}\0${model}`;
+		const cached = claudeCache.get(key);
+		if (cached !== undefined) return cached;
+		const res = isClaudeModel(provider, model);
+		claudeCache.set(key, res);
+		return res;
+	};
 
-	const msgRows = (cutoff !== null ? msgQuery.all(cutoff) : msgQuery.all()) as MessageRow[];
-	for (const m of msgRows) {
-		const isClaude = m.provider === "anthropic";
-		const isAgy = m.provider === AGY_CLI_PROVIDER;
-		const tokens = m.total_tokens || 0;
-		const cost = m.cost_total || 0;
+	for (const row of groupedMessages) {
+		const isClaude = checkClaude(row.provider, row.model);
+		const isAgy = row.provider === AGY_CLI_PROVIDER;
+		const tokens = row.total_tokens || 0;
+		const cost = row.total_cost || 0;
 		const cCost = isClaude ? cost : 0;
 
 		totalTokens += tokens;
@@ -468,68 +781,48 @@ export function computeEfficiencyDashboardStats(
 		totalCost += cost;
 		claudeCost += cCost;
 
-		const day = getDay(utcDateKey(m.timestamp));
-		day.totalTokens += tokens;
-		if (isClaude) day.claudeTokens += tokens;
-		if (isAgy) day.agyTokens += tokens;
-		day.totalCost += cost;
-		day.claudeCost += cCost;
+		if (row.utc_date) {
+			const day = getDay(row.utc_date);
+			day.totalTokens += tokens;
+			if (isClaude) day.claudeTokens += tokens;
+			if (isAgy) day.agyTokens += tokens;
+			day.totalCost += cost;
+			day.claudeCost += cCost;
+		}
 
-		// Mutually-exclusive 4-bucket classification (sums to 100% of tokens & cost).
+		// Reuse shared turn vs side-channel classifier:
+		// - NULL purpose and `discarded-turn` are conversation turns (`sideChannelCategory === null`)
+		// - `compaction` / `compaction:*` stays in conversation rather than silent background noise
+		const scCat = sideChannelCategory(row.purpose);
 		let bucketId: EfficiencyBucketId;
-		if (m.purpose !== null && !m.purpose.startsWith("compaction")) {
+		if (scCat !== null && scCat !== "compaction") {
 			bucketId = "silent_bg";
-		} else if (waitKeys.has(`${m.session_file}\0${m.entry_id}`)) {
+		} else if (row.has_wait === 1) {
 			bucketId = "wait_polling";
-		} else if (m.agent_type === "subagent") {
+		} else if (row.agent_type === "subagent") {
 			bucketId = "subagent";
 		} else {
 			bucketId = "main";
 		}
 
 		const b = bucketMap[bucketId];
-		b.requests += 1;
+		b.requests += row.requests || 0;
 		b.tokens += tokens;
 		b.totalCost += cost;
 		b.claudeCost += cCost;
-		b.ctxSum += (m.input_tokens || 0) + (m.cache_read_tokens || 0) + (m.cache_write_tokens || 0);
+		b.ctxSum += row.ctx_sum || 0;
 	}
-
-	// 3. Scan `factory_prs` in range (filtered to active configured repos if configured).
-	const activeRepos = resolveFactoryRepos(database);
-	const repoSet = activeRepos.length > 0 ? new Set(activeRepos) : null;
-
-	const prQuery =
-		cutoff !== null
-			? database.prepare(
-					"SELECT repo, merged_at, merged_date, additions, deletions FROM factory_prs WHERE merged_at >= ?",
-				)
-			: database.prepare("SELECT repo, merged_at, merged_date, additions, deletions FROM factory_prs");
-	const prRows = (cutoff !== null ? prQuery.all(cutoff) : prQuery.all()) as PrRow[];
 
 	let mergedPrs = 0;
 	let totalLoc = 0;
-	const repoMap = new Map<string, { mergedPrs: number; additions: number; deletions: number; lastMergedAt: number }>();
-
-	for (const pr of prRows) {
-		if (repoSet && !repoSet.has(pr.repo)) continue;
-		const loc = (pr.additions || 0) + (pr.deletions || 0);
-		mergedPrs += 1;
-		totalLoc += loc;
-
-		const day = getDay(pr.merged_date || utcDateKey(pr.merged_at));
-		day.mergedPrs += 1;
-		day.loc += loc;
-
-		let r = repoMap.get(pr.repo);
-		if (!r) {
-			r = { mergedPrs: 0, additions: 0, deletions: 0, lastMergedAt: 0 };
-			repoMap.set(pr.repo, r);
+	for (const row of groupedPrDays) {
+		mergedPrs += row.merged_prs || 0;
+		totalLoc += row.loc || 0;
+		if (row.utc_date) {
+			const day = getDay(row.utc_date);
+			day.mergedPrs += row.merged_prs || 0;
+			day.loc += row.loc || 0;
 		}
-		r.mergedPrs += 1;
-		r.additions += pr.additions || 0;
-		r.deletions += pr.deletions || 0;
-		if (pr.merged_at > r.lastMergedAt) r.lastMergedAt = pr.merged_at;
 	}
 
 	const overall: EfficiencyOverall = {
@@ -586,20 +879,18 @@ export function computeEfficiencyDashboardStats(
 		};
 	});
 
-	const byRepo: EfficiencyRepoRow[] = [...repoMap.entries()]
-		.map(([repo, r]) => {
-			const loc = r.additions + r.deletions;
-			return {
-				repo,
-				mergedPrs: r.mergedPrs,
-				additions: r.additions,
-				deletions: r.deletions,
-				loc,
-				avgLocPerPr: r.mergedPrs > 0 ? loc / r.mergedPrs : 0,
-				lastMergedAt: r.lastMergedAt,
-			};
-		})
-		.sort((a, b) => b.mergedPrs - a.mergedPrs || a.repo.localeCompare(b.repo));
+	const byRepo: EfficiencyRepoRow[] = groupedPrRepos.map(r => {
+		const loc = (r.additions || 0) + (r.deletions || 0);
+		return {
+			repo: r.repo,
+			mergedPrs: r.merged_prs,
+			additions: r.additions,
+			deletions: r.deletions,
+			loc,
+			avgLocPerPr: r.merged_prs > 0 ? loc / r.merged_prs : 0,
+			lastMergedAt: r.last_merged_at,
+		};
+	});
 
 	return {
 		range,
@@ -607,16 +898,14 @@ export function computeEfficiencyDashboardStats(
 		timeSeries,
 		buckets,
 		byRepo,
-		sync: getEfficiencySyncStatus(database),
+		sync: syncStatus!,
 	};
 }
 
-/** Server entrypoint for `/api/stats/efficiency`. */
+/** Strictly read-only server entrypoint for `GET /api/stats/efficiency`. */
 export async function getEfficiencyDashboardStats(
 	rangeParam: string | null | undefined,
 ): Promise<EfficiencyDashboardStats> {
 	const database = await initDb();
-	ensureFactoryPrSchema(database);
-	maybeTriggerAutoSync(database);
 	return computeEfficiencyDashboardStats(database, rangeParam);
 }

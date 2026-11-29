@@ -1,10 +1,9 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { getEfficiencyDashboardStats, triggerEfficiencySync } from "../api";
 import { Chart, type ChartSeries, Legend } from "../charts";
 import { formatCompact, formatCost, formatInteger, formatPercent, formatRelativeTime } from "../data/formatters";
 import { useQuery } from "../data/query";
-import { bucketAxis, rangeMeta } from "../data/range";
-import { densify } from "../data/series";
+import { rangeMeta } from "../data/range";
 import type { EfficiencyBucketRow, EfficiencyDailyPoint, EfficiencyRepoRow, TimeRange } from "../types";
 import {
 	Card,
@@ -25,7 +24,66 @@ export interface EfficiencyRouteProps {
 }
 
 const DAY_MS = 86_400_000;
+const MAX_UTC_DAYS = 1500;
+const SYNC_POLL_MS = 1500;
 const DAY_LABEL = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+
+export interface UtcEfficiencySeries {
+	days: Array<{ date: string; timestamp: number }>;
+	prsPer100M: number[];
+	claudeCostPerPr: number[];
+}
+
+/**
+ * Build a contiguous UTC calendar-day chart axis keyed strictly by `YYYY-MM-DD`
+ * UTC strings so chart slots and hover dates match the UTC ledger regardless of
+ * the browser's local timezone or DST transitions.
+ */
+export function buildUtcEfficiencySeries(
+	range: TimeRange,
+	points: readonly EfficiencyDailyPoint[],
+	now = Date.now(),
+): UtcEfficiencySeries {
+	const alignUtcDay = (ms: number) => Math.floor(ms / DAY_MS) * DAY_MS;
+	const byDate = new Map<string, EfficiencyDailyPoint>();
+	let earliestData = Number.POSITIVE_INFINITY;
+	let latestData = Number.NEGATIVE_INFINITY;
+	for (const p of points) {
+		byDate.set(p.date, p);
+		const ts = Date.parse(`${p.date}T00:00:00Z`);
+		if (Number.isFinite(ts)) {
+			if (ts < earliestData) earliestData = ts;
+			if (ts > latestData) latestData = ts;
+		}
+	}
+
+	const span = rangeMeta(range).spanMs;
+	let last = alignUtcDay(now);
+	if (Number.isFinite(latestData) && latestData > last) {
+		last = alignUtcDay(latestData);
+	}
+	let first: number;
+	if (span !== null) {
+		first = alignUtcDay(now - span);
+	} else if (Number.isFinite(earliestData)) {
+		first = alignUtcDay(earliestData);
+	} else {
+		first = last;
+	}
+	first = Math.max(first, last - (MAX_UTC_DAYS - 1) * DAY_MS);
+
+	const days: Array<{ date: string; timestamp: number }> = [];
+	const prsPer100M: number[] = [];
+	const claudeCostPerPr: number[] = [];
+	for (let t = first; t <= last; t += DAY_MS) {
+		const date = new Date(t).toISOString().slice(0, 10);
+		const point = byDate.get(date);
+		days.push({ date, timestamp: t });
+		prsPer100M.push(point?.prsPer100MTokens ?? 0);
+		claudeCostPerPr.push(point?.claudeCostPerPr ?? 0);
+	}
+	return { days, prsPer100M, claudeCostPerPr };
+}
 
 function formatRate(value: number | null, digits = 2): string {
 	if (value === null || !Number.isFinite(value)) return "–";
@@ -38,6 +96,7 @@ function formatKloc(loc: number): string {
 
 export function EfficiencyRoute({ active, range }: EfficiencyRouteProps) {
 	const [syncingClick, setSyncingClick] = useState(false);
+	const [waitingForSync, setWaitingForSync] = useState(false);
 	const [syncNotice, setSyncNotice] = useState<string | null>(null);
 	const [refreshKey, setRefreshKey] = useState(0);
 
@@ -45,38 +104,46 @@ export function EfficiencyRoute({ active, range }: EfficiencyRouteProps) {
 		enabled: active,
 	});
 
+	const meta = rangeMeta(range);
+	const data = eff.data;
+	const isSyncing = syncingClick || waitingForSync || Boolean(data?.sync.syncing);
+
 	const handleSync = useCallback(async () => {
 		setSyncingClick(true);
 		setSyncNotice(null);
 		try {
 			const status = await triggerEfficiencySync();
-			setSyncNotice(
-				status.errors.length > 0
-					? status.errors[0]
-					: `Sync started for ${status.repos.length} repo(s); refresh in a few seconds.`,
-			);
-			setTimeout(() => setRefreshKey(k => k + 1), 3500);
+			if (status.syncing) {
+				setWaitingForSync(true);
+				setSyncNotice(`Syncing merged PRs for ${status.repos.length} repo(s)…`);
+			} else {
+				setWaitingForSync(false);
+				setSyncNotice(status.errors.length > 0 ? status.errors.join(" · ") : null);
+			}
+			setRefreshKey(k => k + 1);
 		} catch (err) {
+			setWaitingForSync(false);
 			setSyncNotice(err instanceof Error ? err.message : String(err));
 		} finally {
 			setSyncingClick(false);
 		}
 	}, []);
 
-	const meta = rangeMeta(range);
-	const data = eff.data;
+	// Poll while a sync is in flight so the dashboard refreshes as soon as the server completes.
+	useEffect(() => {
+		if (!active || !(waitingForSync || data?.sync.syncing)) return;
+		const id = setInterval(() => setRefreshKey(k => k + 1), SYNC_POLL_MS);
+		return () => clearInterval(id);
+	}, [active, waitingForSync, data?.sync.syncing]);
 
-	const series = useMemo(() => {
-		const points = (data?.timeSeries ?? []).map(p => ({ ...p, timestamp: Date.parse(`${p.date}T00:00:00Z`) }));
-		const buckets = bucketAxis(
-			range,
-			points.map(p => p.timestamp),
-			DAY_MS,
-		);
-		const prsPer100M = densify(points, buckets, p => p.prsPer100MTokens ?? 0);
-		const claudeCostPerPr = densify(points, buckets, p => p.claudeCostPerPr ?? 0);
-		return { buckets, prsPer100M, claudeCostPerPr };
-	}, [data, range]);
+	// Once the server reports syncing=false, stop polling and clear the transient in-progress notice.
+	useEffect(() => {
+		if (!waitingForSync || !data || data.sync.syncing || eff.loading) return;
+		setWaitingForSync(false);
+		setSyncNotice(null);
+	}, [waitingForSync, data, eff.loading]);
+
+	const series = useMemo(() => buildUtcEfficiencySeries(range, data?.timeSeries ?? []), [data, range]);
 
 	const chartSeries: ChartSeries[] = [
 		{ key: "prsPer100M", label: "PRs / 100M tok", color: "var(--chart-primary)", values: series.prsPer100M },
@@ -91,6 +158,7 @@ export function EfficiencyRoute({ active, range }: EfficiencyRouteProps) {
 	];
 
 	const dailyRows = useMemo(() => [...(data?.timeSeries ?? [])].reverse(), [data]);
+	const syncErrors = data?.sync.errors ?? [];
 
 	return (
 		<div className="page">
@@ -99,28 +167,36 @@ export function EfficiencyRoute({ active, range }: EfficiencyRouteProps) {
 				description={`Merged PR output against total software-factory tokens and API-equivalent cost in ${meta.windowLabel}.`}
 				actions={
 					<div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-						{data?.sync.lastSyncedAt && (
+						{data?.sync.lastSyncedAt ? (
 							<span className="muted" style={{ fontSize: 12 }}>
-								PRs synced {formatRelativeTime(data.sync.lastSyncedAt)} ({data.sync.repos.length} repos)
+								PRs synced {formatRelativeTime(data.sync.lastSyncedAt)} ({data.sync.syncedRepoCount}/
+								{data.sync.repos.length} repos)
 							</span>
-						)}
-						<button
-							type="button"
-							className="btn"
-							disabled={syncingClick || data?.sync.syncing}
-							onClick={handleSync}
-						>
-							{syncingClick || data?.sync.syncing ? "Syncing PRs…" : "Sync PRs"}
+						) : data && data.sync.repos.length > 0 ? (
+							<span className="muted" style={{ fontSize: 12 }}>
+								Synced {data.sync.syncedRepoCount}/{data.sync.repos.length} repos (partial coverage)
+							</span>
+						) : null}
+						<button type="button" className="btn" disabled={isSyncing} onClick={handleSync}>
+							{isSyncing ? "Syncing PRs…" : "Sync PRs"}
 						</button>
 					</div>
 				}
 			/>
 
-			{syncNotice && (
+			{(syncNotice || syncErrors.length > 0) && (
 				<Card>
-					<p className="muted" style={{ margin: 0, fontSize: 13 }}>
-						{syncNotice}
-					</p>
+					{syncNotice && (
+						<p className="muted" style={{ margin: 0, fontSize: 13 }}>
+							{syncNotice}
+						</p>
+					)}
+					{syncErrors.length > 0 && (
+						<p className="muted" style={{ margin: syncNotice ? "6px 0 0" : 0, fontSize: 13 }}>
+							PR sync warnings ({syncErrors.length}): {syncErrors.slice(0, 3).join(" · ")}
+							{syncErrors.length > 3 ? ` (+${syncErrors.length - 3} more)` : ""}
+						</p>
+					)}
 				</Card>
 			)}
 
@@ -197,8 +273,9 @@ export function EfficiencyRoute({ active, range }: EfficiencyRouteProps) {
 							stale={eff.stale}
 						>
 							<Chart
-								slots={series.buckets.length}
-								tickLabel={i => DAY_LABEL.format(series.buckets[i])}
+								slots={series.days.length}
+								tickLabel={i => DAY_LABEL.format(series.days[i].timestamp)}
+								tooltipTitle={i => `${series.days[i].date} UTC`}
 								series={chartSeries}
 								height={260}
 								formatTooltip={v => v.toFixed(2)}

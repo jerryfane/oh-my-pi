@@ -474,6 +474,29 @@ function initializeStatsDatabase(database: Database): void {
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_tool_requested ON tool_approvals(tool_name, requested_at);
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_call ON tool_approvals(tool_call_id);
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_requested ON tool_approvals(requested_at);
+		CREATE INDEX IF NOT EXISTS idx_tool_calls_wait_lookup ON tool_calls(session_file, entry_id) WHERE tool_name = 'wait';
+
+		CREATE TABLE IF NOT EXISTS factory_prs (
+			repo TEXT NOT NULL,
+			number INTEGER NOT NULL,
+			title TEXT NOT NULL,
+			merged_at INTEGER NOT NULL,
+			merged_date TEXT NOT NULL,
+			additions INTEGER NOT NULL DEFAULT 0,
+			deletions INTEGER NOT NULL DEFAULT 0,
+			author TEXT,
+			url TEXT,
+			synced_at INTEGER NOT NULL,
+			PRIMARY KEY (repo, number)
+		);
+		CREATE INDEX IF NOT EXISTS idx_factory_prs_merged_at ON factory_prs(merged_at);
+
+		CREATE TABLE IF NOT EXISTS factory_pr_repos (
+			repo TEXT PRIMARY KEY,
+			last_synced_at INTEGER,
+			last_error TEXT,
+			backfilled INTEGER NOT NULL DEFAULT 0
+		);
 	`);
 
 	const offsetColumns = database.query("PRAGMA table_info(file_offsets)").all() as { name: string }[];

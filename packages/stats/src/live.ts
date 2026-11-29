@@ -16,6 +16,7 @@ import { getSessionsDir, hasFsCode, isEacces, logger } from "@oh-my-pi/pi-utils"
 import { syncAllSessions } from "./aggregator";
 import { getAgyBrainDir, isAgyTranscriptPath } from "./agy-parser";
 import { getDataVersion, initDb } from "./db";
+import { startFactoryPrAutoSync, stopFactoryPrAutoSync } from "./efficiency-aggregator";
 import { isCompressScratchPath } from "./parser";
 import { getRollupStatus, refreshRollups } from "./rollup";
 import type { LiveStatus, LiveSyncStatus } from "./shared-types";
@@ -84,12 +85,14 @@ export class StatsLive {
 		if (this.#started) return;
 		this.#started = true;
 		this.#watch();
+		startFactoryPrAutoSync(() => this.#advanceVersion());
 		// Each full sync schedules the next when it ends (see #runSync).
 		this.requestSync();
 	}
 
 	stop(): void {
 		this.#started = false;
+		stopFactoryPrAutoSync();
 		this.#watcher?.close();
 		this.#watcher = null;
 		this.#agyWatcher?.close();
