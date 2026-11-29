@@ -1173,3 +1173,102 @@ export interface SessionTrace {
 	tracks: TraceTrack[];
 	summary: TraceSummary;
 }
+
+// ============================================================================
+// Factory Efficiency Dashboard (/api/stats/efficiency)
+// ============================================================================
+
+export type EfficiencyBucketId = "subagent" | "main" | "wait_polling" | "silent_bg";
+
+/** One mutually-exclusive slice of token and API-equivalent cost in the range. */
+export interface EfficiencyBucketRow {
+	id: EfficiencyBucketId;
+	label: string;
+	requests: number;
+	tokens: number;
+	tokensPerPr: number | null;
+	/** Share of total tokens in the selected window (0-1). */
+	tokenShare: number;
+	totalCost: number;
+	costPerPr: number | null;
+	/** Share of total API-equivalent cost in the selected window (0-1). */
+	costShare: number;
+	claudeCost: number;
+	claudeCostPerPr: number | null;
+	avgContextTokens: number;
+}
+
+/** One UTC calendar day of merged PR output vs factory token/cost consumption. */
+export interface EfficiencyDailyPoint {
+	/** UTC date (`YYYY-MM-DD`). */
+	date: string;
+	mergedPrs: number;
+	loc: number;
+	totalTokens: number;
+	claudeTokens: number;
+	agyTokens: number;
+	totalCost: number;
+	claudeCost: number;
+	prsPer100MTokens: number | null;
+	tokensPerPr: number | null;
+	totalCostPerPr: number | null;
+	claudeCostPerPr: number | null;
+	klocPer100MTokens: number | null;
+}
+
+/** Per-repository merged PR summary in the selected window. */
+export interface EfficiencyRepoRow {
+	repo: string;
+	mergedPrs: number;
+	additions: number;
+	deletions: number;
+	loc: number;
+	avgLocPerPr: number;
+	lastMergedAt: number;
+}
+
+/** Headline software-factory KPI totals across the selected window. */
+export interface EfficiencyOverall {
+	mergedPrs: number;
+	totalLoc: number;
+	avgLocPerPr: number | null;
+	totalTokens: number;
+	claudeTokens: number;
+	agyTokens: number;
+	agyTokenShare: number;
+	totalCost: number;
+	claudeCost: number;
+	agyCost: number;
+	prsPer100MTokens: number | null;
+	tokensPerPr: number | null;
+	totalCostPerPr: number | null;
+	claudeCostPerPr: number | null;
+	klocPer100MTokens: number | null;
+}
+
+export interface EfficiencyRepoSyncStatus {
+	repo: string;
+	lastSyncedAt: number | null;
+	lastError: string | null;
+	backfilled: boolean;
+}
+
+export interface EfficiencySyncStatus {
+	syncing: boolean;
+	/** Oldest successful sync timestamp across all configured repos, or null when any configured repo has not synced cleanly. */
+	lastSyncedAt: number | null;
+	repos: string[];
+	syncedRepoCount: number;
+	repoStatus: EfficiencyRepoSyncStatus[];
+	prCount: number;
+	errors: string[];
+}
+
+export interface EfficiencyDashboardStats {
+	range: string;
+	overall: EfficiencyOverall;
+	timeSeries: EfficiencyDailyPoint[];
+	buckets: EfficiencyBucketRow[];
+	byRepo: EfficiencyRepoRow[];
+	sync: EfficiencySyncStatus;
+}

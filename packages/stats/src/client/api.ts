@@ -1,5 +1,7 @@
 import type {
 	CostDashboardStats,
+	EfficiencyDashboardStats,
+	EfficiencySyncStatus,
 	FolderStats,
 	FrustrationDashboardStats,
 	FrustrationEstimate,
@@ -265,4 +267,21 @@ export async function getSessionEntryDetail(
 		`${API_BASE}/session/entry?file=${encodeURIComponent(file)}&id=${encodeURIComponent(id)}`,
 		{ signal },
 	);
+}
+
+export async function getEfficiencyDashboardStats(
+	range: TimeRange = "7d",
+	signal?: AbortSignal,
+): Promise<EfficiencyDashboardStats> {
+	return fetchJson<EfficiencyDashboardStats>(`${API_BASE}/stats/efficiency?range=${encodeURIComponent(range)}`, {
+		signal,
+	});
+}
+
+export async function triggerEfficiencySync(signal?: AbortSignal): Promise<EfficiencySyncStatus> {
+	return fetchJson<EfficiencySyncStatus>(`${API_BASE}/efficiency/sync`, {
+		method: "POST",
+		headers: ACTION_HEADERS,
+		signal,
+	});
 }

@@ -28,6 +28,12 @@ import {
 	setStatsJudgeProvider,
 	startFrustrationRun,
 } from "./frustration";
+import {
+	getEfficiencyDashboardStats,
+	startFactoryPrAutoSync,
+	startFactoryPrSync,
+	stopFactoryPrAutoSync,
+} from "./efficiency-aggregator";
 import { getGainDashboardStats } from "./gain-aggregator";
 import { statsLive } from "./live";
 import {
@@ -340,6 +346,16 @@ export async function handleApi(req: Request): Promise<Response> {
 		const project = url.searchParams.get("project");
 		const stats = await getGainDashboardStats(range, project);
 		return Response.json(stats);
+	}
+	if (path === "/api/stats/efficiency") {
+		return Response.json(await getEfficiencyDashboardStats(range));
+	}
+	if (path === "/api/efficiency/sync") {
+		if (req.method !== "POST") return Response.json({ error: "POST required" }, { status: 405 });
+		if (req.headers.get(STATS_ACTION_HEADER) !== "1") {
+			return Response.json({ error: `${STATS_ACTION_HEADER}: 1 header required` }, { status: 403 });
+		}
+		return Response.json(await startFactoryPrSync(), { status: 202 });
 	}
 	if (path === "/api/stats/spotlight") {
 		return new Response(await spotlightView(range, url.searchParams.get("agent")), {
@@ -662,7 +678,9 @@ export async function startServer(
 	}
 	await ensureClientBuild();
 	const register = (server: Server<undefined>): StatsServerHandle => {
-		liveServers++;
+		if (++liveServers === 1) {
+			startFactoryPrAutoSync(() => statsLive().notifyExternalChange());
+		}
 		let stopped = false;
 		const boundPort = server.port ?? port;
 		const keys = port === 0 ? [`${hostname}:${boundPort}`] : [requestedKey, `${hostname}:${boundPort}`];
@@ -675,8 +693,9 @@ export async function startServer(
 				server.stop(true);
 				if (stopped) return;
 				stopped = true;
-				// The last dashboard in this process takes background ingest and Spotlight builds down with it.
+				// The last dashboard in this process takes background ingest, auto PR sync, and Spotlight builds down with it.
 				if (--liveServers === 0) {
+					stopFactoryPrAutoSync();
 					statsLive().stop();
 					spotlightBuilds.abort(new Error("Stats dashboard stopped"));
 					spotlightBuilds = new AbortController();
