@@ -28,6 +28,7 @@ import {
 	setStatsJudgeProvider,
 	startFrustrationRun,
 } from "./frustration";
+import { getEfficiencyDashboardStats, startFactoryPrSync } from "./efficiency-aggregator";
 import { getGainDashboardStats } from "./gain-aggregator";
 import { statsLive } from "./live";
 import {
@@ -340,6 +341,16 @@ export async function handleApi(req: Request): Promise<Response> {
 		const project = url.searchParams.get("project");
 		const stats = await getGainDashboardStats(range, project);
 		return Response.json(stats);
+	}
+	if (path === "/api/stats/efficiency") {
+		return Response.json(await getEfficiencyDashboardStats(range));
+	}
+	if (path === "/api/efficiency/sync") {
+		if (req.method !== "POST") return Response.json({ error: "POST required" }, { status: 405 });
+		if (req.headers.get(STATS_ACTION_HEADER) !== "1") {
+			return Response.json({ error: `${STATS_ACTION_HEADER}: 1 header required` }, { status: 403 });
+		}
+		return Response.json(await startFactoryPrSync(), { status: 202 });
 	}
 	if (path === "/api/stats/spotlight") {
 		return new Response(await spotlightView(range, url.searchParams.get("agent")), {
