@@ -88,6 +88,11 @@ export class StatsLive {
 		this.requestSync();
 	}
 
+	/** Notify subscribed dashboard pages that out-of-band data (such as synced PRs) changed. */
+	notifyExternalChange(): void {
+		if (this.#started) this.#advanceVersion();
+	}
+
 	stop(): void {
 		this.#started = false;
 		this.#watcher?.close();
