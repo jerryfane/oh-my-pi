@@ -331,8 +331,8 @@ describe("tool-less policy rules", () => {
 			expect(checkBashInterception(blocked, [], sleepPolicyRules).block).toBe(true);
 		}
 		for (const allowed of [
-			"sleep 2",
 			"sleep 5",
+			"sleep 9.9s",
 			'echo "sleep 30"',
 			"echo ok # sleep 60",
 			"printf 'while true; do sleep 5; done'",
@@ -371,14 +371,37 @@ describe("tool-less policy rules", () => {
 		expect(bashInterception(settings, "sleep 30", "sleep 30", "svc", ["bash"], new Set())).toContain("No sleep.");
 	});
 
-	it("checks later shell segments after a mounted tool command without blocking pure tool calls", () => {
+	it("checks later shell segments and cross-segment loops after mounted tool calls while exempting mounted tool dispatches", () => {
 		const settings = Settings.isolated({
 			"bashInterceptor.enabled": true,
-			"bashInterceptor.patterns": sleepPolicyRules,
+			"bashInterceptor.patterns": [
+				...sleepPolicyRules,
+				{ pattern: "^\\s*fake\\b", message: "Do not call raw fake binary." },
+			],
 		});
 		const toolCommands = new Set(["fake"]);
 		expect(
 			bashInterception(settings, 'fake --arg "sleep 30"', 'fake --arg "sleep 30"', undefined, [], toolCommands),
+		).toBeUndefined();
+		expect(
+			bashInterception(
+				settings,
+				"printf hi | fake --flag v",
+				"printf hi | fake --flag v",
+				undefined,
+				[],
+				toolCommands,
+			),
+		).toBeUndefined();
+		expect(
+			bashInterception(
+				settings,
+				"fake --flag v; FOO=1 fake --flag w",
+				"fake --flag v; FOO=1 fake --flag w",
+				undefined,
+				[],
+				toolCommands,
+			),
 		).toBeUndefined();
 		expect(
 			bashInterception(settings, "fake --flag v; sleep 30", "fake --flag v; sleep 30", undefined, [], toolCommands),
@@ -393,6 +416,16 @@ describe("tool-less policy rules", () => {
 				toolCommands,
 			),
 		).toContain("Do not poll with sleep");
+		expect(
+			bashInterception(
+				settings,
+				"fake --flag v; while true; do true; sleep 2; done",
+				"fake --flag v; while true; do true; sleep 2; done",
+				undefined,
+				[],
+				toolCommands,
+			),
+		).toContain("Do not run shell polling loops");
 	});
 
 	it("skips malformed rules without throwing or reinterpreting non-string tool/flags on named or unnamed calls", () => {
