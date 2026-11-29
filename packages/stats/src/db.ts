@@ -199,12 +199,28 @@ export async function initDb(): Promise<Database> {
 
 	// Ensure directory exists
 	await fs.mkdir(getConfigRootDir(), { recursive: true });
+	if (db) return db;
 
-	db = new Database(getStatsDbPath());
+	const database = new Database(getStatsDbPath());
+	try {
+		initializeStatsDatabase(database);
+		db = database;
+		return database;
+	} catch (error) {
+		try {
+			database.close();
+		} catch {
+			// Ignore close errors after a failed initialization attempt.
+		}
+		throw error;
+	}
+}
+
+function initializeStatsDatabase(database: Database): void {
 	// Install the busy handler BEFORE any lock-taking statement. See
 	// https://github.com/can1357/oh-my-pi/issues/2421.
-	db.run(busyTimeoutPragma());
-	db.run("PRAGMA journal_mode = WAL");
+	database.run(busyTimeoutPragma());
+	database.run("PRAGMA journal_mode = WAL");
 	// The database is a derived cache of the transcripts, so WAL's NORMAL sync
 	// (fsync only at checkpoints) is safe: a crash can drop the newest batches,
 	// which the next sync re-ingests from their unchanged cursors. Rarer, larger
@@ -212,18 +228,18 @@ export async function initDb(): Promise<Database> {
 	// statement journal and temp b-tree every trigger-carrying insert opens stay
 	// in memory instead of a temp file, and a 64 MiB page cache (default 8 MiB)
 	// keeps more index pages of a multi-GB database resident between batches.
-	db.run("PRAGMA synchronous = NORMAL");
-	db.run("PRAGMA temp_store = MEMORY");
-	db.run("PRAGMA cache_size = -65536");
-	db.run("PRAGMA wal_autocheckpoint = 16384");
+	database.run("PRAGMA synchronous = NORMAL");
+	database.run("PRAGMA temp_store = MEMORY");
+	database.run("PRAGMA cache_size = -65536");
+	database.run("PRAGMA wal_autocheckpoint = 16384");
 
 	// Whether `messages` predates this init — drives the one-time agent_type
 	// backfill below, so it must be sampled before CREATE TABLE adds the table.
 	const messagesTableExisted =
-		db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").get() !== undefined;
+		database.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").get() !== undefined;
 
 	// Create tables
-	db.run(`
+	database.run(`
 		CREATE TABLE IF NOT EXISTS messages (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			session_file TEXT NOT NULL,
@@ -460,15 +476,15 @@ export async function initDb(): Promise<Database> {
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_requested ON tool_approvals(requested_at);
 	`);
 
-	const offsetColumns = db.query("PRAGMA table_info(file_offsets)").all() as { name: string }[];
+	const offsetColumns = database.query("PRAGMA table_info(file_offsets)").all() as { name: string }[];
 	if (!offsetColumns.some(column => column.name === "parser_state")) {
-		db.run("ALTER TABLE file_offsets ADD COLUMN parser_state TEXT");
+		database.run("ALTER TABLE file_offsets ADD COLUMN parser_state TEXT");
 	}
-	dropSpotlightArms(db);
+	dropSpotlightArms(database);
 	// No result was held out before this column existed, so the default is exact for old rows.
-	const spotlightResultColumns = db.query<{ name: string }, []>("PRAGMA table_info(spotlight_results)").all();
+	const spotlightResultColumns = database.query<{ name: string }, []>("PRAGMA table_info(spotlight_results)").all();
 	if (!spotlightResultColumns.some(column => column.name === "holdout")) {
-		db.run("ALTER TABLE spotlight_results ADD COLUMN holdout INTEGER NOT NULL DEFAULT 0");
+		database.run("ALTER TABLE spotlight_results ADD COLUMN holdout INTEGER NOT NULL DEFAULT 0");
 	}
 	// Filled for existing rows by the `spotlight_v4_needs` re-parse; until then plain sizes are estimated.
 	for (const [column, type] of [
@@ -486,43 +502,43 @@ export async function initDb(): Promise<Database> {
 		["windows", "TEXT"],
 	] as const) {
 		if (!spotlightResultColumns.some(existing => existing.name === column)) {
-			db.run(`ALTER TABLE spotlight_results ADD COLUMN ${column} ${type}`);
+			database.run(`ALTER TABLE spotlight_results ADD COLUMN ${column} ${type}`);
 		}
 	}
 	// pi's read mark went with its former edit gate.
 	if (spotlightResultColumns.some(column => column.name === "edit_likely")) {
-		db.run("ALTER TABLE spotlight_results DROP COLUMN edit_likely");
+		database.run("ALTER TABLE spotlight_results DROP COLUMN edit_likely");
 	}
-	const spotlightCallColumns = db.query<{ name: string }, []>("PRAGMA table_info(spotlight_calls)").all();
+	const spotlightCallColumns = database.query<{ name: string }, []>("PRAGMA table_info(spotlight_calls)").all();
 	if (!spotlightCallColumns.some(column => column.name === "edits")) {
-		db.run("ALTER TABLE spotlight_calls ADD COLUMN edits TEXT");
+		database.run("ALTER TABLE spotlight_calls ADD COLUMN edits TEXT");
 	}
 	// Filled for existing rows by the `spotlight_v5_arg_tokens` re-parse; until then no generic rerun is detected.
 	if (!spotlightCallColumns.some(column => column.name === "arg_tokens")) {
-		db.run("ALTER TABLE spotlight_calls ADD COLUMN arg_tokens TEXT");
+		database.run("ALTER TABLE spotlight_calls ADD COLUMN arg_tokens TEXT");
 	}
-	const messageColumns = db.query("PRAGMA table_info(messages)").all() as { name: string }[];
+	const messageColumns = database.query("PRAGMA table_info(messages)").all() as { name: string }[];
 	if (!messageColumns.some(column => column.name === "premium_requests")) {
-		db.run("ALTER TABLE messages ADD COLUMN premium_requests REAL NOT NULL DEFAULT 0");
+		database.run("ALTER TABLE messages ADD COLUMN premium_requests REAL NOT NULL DEFAULT 0");
 	}
 	if (!messageColumns.some(column => column.name === "cost_no_cache_input")) {
-		db.run("ALTER TABLE messages ADD COLUMN cost_no_cache_input REAL");
+		database.run("ALTER TABLE messages ADD COLUMN cost_no_cache_input REAL");
 	}
 	// Rows ingested before this column existed carry no served tier; a re-parse
 	// fills them from the session's assistant messages.
 	if (!messageColumns.some(column => column.name === "service_tier")) {
-		db.run("ALTER TABLE messages ADD COLUMN service_tier TEXT");
+		database.run("ALTER TABLE messages ADD COLUMN service_tier TEXT");
 	}
 	// Rows ingested before this column existed default to 0 (not unpriced), so
 	// their epoch-sentinel zeros read as free until a re-parse rewrites them.
 	if (!messageColumns.some(column => column.name === "cost_unpriced")) {
-		db.run("ALTER TABLE messages ADD COLUMN cost_unpriced INTEGER NOT NULL DEFAULT 0");
+		database.run("ALTER TABLE messages ADD COLUMN cost_unpriced INTEGER NOT NULL DEFAULT 0");
 	}
 	// Off-transcript model calls (`model_usage` entries) keep their raw purpose;
 	// assistant messages stay NULL. Rows ingested before this column existed are
 	// all NULL until the `model_usage_purpose_v1` re-parse below rewrites them.
 	if (!messageColumns.some(column => column.name === "purpose")) {
-		db.run("ALTER TABLE messages ADD COLUMN purpose TEXT");
+		database.run("ALTER TABLE messages ADD COLUMN purpose TEXT");
 	}
 	// Token-usage-by-agent: each message is classified main / subagent / advisor
 	// from its transcript path. A brand-new table gets the column from CREATE
@@ -531,7 +547,7 @@ export async function initDb(): Promise<Database> {
 	// one-time path-based reclassification, gated by a meta sentinel.
 	const hasAgentTypeColumn = messageColumns.some(column => column.name === "agent_type");
 	if (!hasAgentTypeColumn) {
-		db.run("ALTER TABLE messages ADD COLUMN agent_type TEXT NOT NULL DEFAULT 'main'");
+		database.run("ALTER TABLE messages ADD COLUMN agent_type TEXT NOT NULL DEFAULT 'main'");
 	}
 	// For any pre-existing table, enroll the backfill PENDING unless a prior run
 	// already settled the sentinel — `OR IGNORE` leaves an existing
@@ -540,13 +556,12 @@ export async function initDb(): Promise<Database> {
 	// init instead of silently leaving every row as the 'main' default. A
 	// brand-new empty table has nothing to reclassify, so it settles COMPLETE.
 	// Checked before writing: an open of a settled database takes no write lock.
-	if (!db.query("SELECT 1 FROM meta WHERE key = ?").get(AGENT_TYPE_BACKFILL_KEY)) {
-		db.query("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)").run(
-			AGENT_TYPE_BACKFILL_KEY,
-			messagesTableExisted ? BACKFILL_PENDING : BACKFILL_COMPLETE,
-		);
+	if (!database.query("SELECT 1 FROM meta WHERE key = ?").get(AGENT_TYPE_BACKFILL_KEY)) {
+		database
+			.query("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)")
+			.run(AGENT_TYPE_BACKFILL_KEY, messagesTableExisted ? BACKFILL_PENDING : BACKFILL_COMPLETE);
 	}
-	db.run("CREATE INDEX IF NOT EXISTS idx_messages_timestamp_agent_type ON messages(timestamp, agent_type)");
+	database.run("CREATE INDEX IF NOT EXISTS idx_messages_timestamp_agent_type ON messages(timestamp, agent_type)");
 	// Each behavior-metric bump invalidates previously-ingested rows. We detect
 	// the stale schema by column name and drop the table; `IF NOT EXISTS` above
 	// already produced the new schema, but we want a clean wipe + re-ingest.
@@ -567,7 +582,7 @@ export async function initDb(): Promise<Database> {
 	//   v7 -> v8: `no-op` compounds no longer count as negation; recovered
 	//             measured false negatives: `:(` emoticons -> anguish,
 	//             `why (would|did) you` -> blame, `makes no sense` -> negation.
-	const userMessageColumns = db.query("PRAGMA table_info(user_messages)").all() as {
+	const userMessageColumns = database.query("PRAGMA table_info(user_messages)").all() as {
 		name: string;
 	}[];
 	const hasStaleColumn =
@@ -578,8 +593,8 @@ export async function initDb(): Promise<Database> {
 	const hasV4Columns = userMessageColumns.some(column => column.name === "negation");
 	const hasOldUserMessages = userMessageColumns.length > 0;
 	if (hasStaleColumn || (hasOldUserMessages && !hasV4Columns)) {
-		db.run("DROP TABLE user_messages");
-		db.run(`
+		database.run("DROP TABLE user_messages");
+		database.run(`
 			CREATE TABLE user_messages (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				session_file TEXT NOT NULL,
@@ -606,31 +621,30 @@ export async function initDb(): Promise<Database> {
 	} else if (!userMessageColumns.some(column => column.name === "prose")) {
 		// v9 judge prose: the backfill below clears the rows, so defaults are
 		// only placeholders until the re-parse repopulates them.
-		db.run("ALTER TABLE user_messages ADD COLUMN prose TEXT NOT NULL DEFAULT ''");
-		db.run("ALTER TABLE user_messages ADD COLUMN prose_hash TEXT NOT NULL DEFAULT ''");
+		database.run("ALTER TABLE user_messages ADD COLUMN prose TEXT NOT NULL DEFAULT ''");
+		database.run("ALTER TABLE user_messages ADD COLUMN prose_hash TEXT NOT NULL DEFAULT ''");
 	}
-	db.run("CREATE INDEX IF NOT EXISTS idx_user_messages_prose_hash ON user_messages(prose_hash)");
-	backfillUserMessages(db);
-	backfillToolCalls(db);
-	backfillReingestCosts(db);
-	backfillUnpricedCosts(db);
-	repairUserMessageLinks(db);
-	backfillPriorityPremiumRequests(db);
-	backfillAgentType(db);
-	backfillMissingCatalogCosts(db);
-	backfillNoCacheInputCosts(db);
-	backfillForkDuplicates(db);
-	reparseModifiedSince(db, SPOTLIGHT_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
-	reparseSpotlightSessions(db, SPOTLIGHT_EDITS_BACKFILL_KEY);
-	reparseSpotlightSessions(db, SPOTLIGHT_NEEDS_BACKFILL_KEY);
-	reparseSpotlightSessions(db, SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY);
-	reparseModifiedSince(db, SPOTLIGHT_TOGGLE_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
-	reparseModifiedSince(db, SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY, SNAPCOMPACT_COMPACTIONS_SINCE_MS);
-	reparseModifiedSince(db, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
-	reparseModifiedSince(db, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
-	ensureRollupSchema(db);
-	backfillAgyCliCatalogCosts(db);
-	return db;
+	database.run("CREATE INDEX IF NOT EXISTS idx_user_messages_prose_hash ON user_messages(prose_hash)");
+	backfillUserMessages(database);
+	backfillToolCalls(database);
+	backfillReingestCosts(database);
+	backfillUnpricedCosts(database);
+	repairUserMessageLinks(database);
+	backfillPriorityPremiumRequests(database);
+	backfillAgentType(database);
+	backfillNoCacheInputCosts(database);
+	backfillForkDuplicates(database);
+	reparseModifiedSince(database, SPOTLIGHT_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
+	reparseSpotlightSessions(database, SPOTLIGHT_EDITS_BACKFILL_KEY);
+	reparseSpotlightSessions(database, SPOTLIGHT_NEEDS_BACKFILL_KEY);
+	reparseSpotlightSessions(database, SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY);
+	reparseModifiedSince(database, SPOTLIGHT_TOGGLE_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
+	reparseModifiedSince(database, SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY, SNAPCOMPACT_COMPACTIONS_SINCE_MS);
+	reparseModifiedSince(database, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
+	reparseModifiedSince(database, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
+	ensureRollupSchema(database);
+	backfillMissingCatalogCosts(database);
+	backfillAgyCliCatalogCosts(database);
 }
 
 const AGY_EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh)$/;
@@ -807,6 +821,36 @@ function calculateNoCacheInputCost(
 	return calculateUncachedInputCost(cost, promptInputTokens, timestamp);
 }
 
+function repriceCatalogCostRows(database: Database, rows: readonly CostBackfillRow[]): void {
+	const update = database.query(`
+		UPDATE messages
+		SET cost_input = ?, cost_output = ?, cost_cache_read = ?, cost_cache_write = ?,
+			cost_total = ?, cost_no_cache_input = ?, cost_unpriced = 0
+		WHERE id = ?
+	`);
+	for (const row of rows) {
+		// A stored zero cannot distinguish missing historical prices from an
+		// explicitly free request. Never reprice recorded recurring-tariff
+		// usage: a zero ingested for such a card is permanent, because this
+		// backfill skips those rows. Re-parsing the session file is the only
+		// repair, and it works only once the entry's absent `cost` reaches
+		// `resolveStoredCost` as absence rather than as a synthesized zero.
+		// Dated rate cards need the row's timestamp to pick their card.
+		const schedule = getCatalogCost(row.provider, row.model)?.timeBased;
+		if (schedule && (hasRecurringTariff(schedule) || !hasRequestTimestamp(row.timestamp))) continue;
+		const tokens: CostTokens = {
+			input: row.input_tokens,
+			output: row.output_tokens,
+			cacheRead: row.cache_read_tokens,
+			cacheWrite: row.cache_write_tokens,
+		};
+		const cost = calculateCatalogCost(row.provider, row.model, tokens, row.timestamp);
+		if (!cost || cost.total === 0) continue;
+		const noCacheInputCost = calculateNoCacheInputCost(row.provider, row.model, tokens, row.timestamp) ?? 0;
+		update.run(cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total, noCacheInputCost, row.id);
+	}
+}
+
 function backfillMissingCatalogCosts(database: Database): void {
 	const ran = database.query("SELECT value FROM meta WHERE key = ?").get(CATALOG_COST_BACKFILL_KEY) as
 		| { value: string }
@@ -817,47 +861,14 @@ function backfillMissingCatalogCosts(database: Database): void {
 		.query(`
 			SELECT id, provider, model, timestamp, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
 			FROM messages
-			WHERE cost_total = 0 AND total_tokens > 0
+			WHERE total_tokens > 0 AND (cost_total = 0 OR (provider = ? AND cost_unpriced = 1))
 		`)
-		.all() as CostBackfillRow[];
+		.all(AGY_CLI_PROVIDER) as CostBackfillRow[];
 
-	const update = database.query(`
-		UPDATE messages
-		SET cost_input = ?, cost_output = ?, cost_cache_read = ?, cost_cache_write = ?, cost_total = ?
-		WHERE id = ?
-	`);
-
-	const applyBackfill = database.transaction(() => {
-		for (const row of rows) {
-			// A stored zero cannot distinguish missing historical prices from an
-			// explicitly free request. Never reprice recorded recurring-tariff
-			// usage: a zero ingested for such a card is permanent, because this
-			// backfill skips those rows. Re-parsing the session file is the only
-			// repair, and it works only once the entry's absent `cost` reaches
-			// `resolveStoredCost` as absence rather than as a synthesized zero.
-			// Dated rate cards need the row's timestamp to pick their card.
-			const schedule = getCatalogCost(row.provider, row.model)?.timeBased;
-			if (schedule && (hasRecurringTariff(schedule) || !hasRequestTimestamp(row.timestamp))) continue;
-			const cost = calculateCatalogCost(
-				row.provider,
-				row.model,
-				{
-					input: row.input_tokens,
-					output: row.output_tokens,
-					cacheRead: row.cache_read_tokens,
-					cacheWrite: row.cache_write_tokens,
-				},
-				row.timestamp,
-			);
-
-			if (!cost || cost.total === 0) continue;
-
-			update.run(cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total, row.id);
-		}
+	database.transaction(() => {
+		repriceCatalogCostRows(database, rows);
 		markRan.run(CATALOG_COST_BACKFILL_KEY, VERSION);
-	});
-
-	applyBackfill();
+	})();
 }
 
 function backfillAgyCliCatalogCosts(database: Database): void {
@@ -874,29 +885,10 @@ function backfillAgyCliCatalogCosts(database: Database): void {
 		`)
 		.all(AGY_CLI_PROVIDER) as CostBackfillRow[];
 
-	const update = database.query(`
-		UPDATE messages
-		SET cost_input = ?, cost_output = ?, cost_cache_read = ?, cost_cache_write = ?,
-			cost_total = ?, cost_no_cache_input = ?, cost_unpriced = 0
-		WHERE id = ?
-	`);
 	const markComplete = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
 
 	database.transaction(() => {
-		for (const item of rows) {
-			const schedule = getCatalogCost(item.provider, item.model)?.timeBased;
-			if (schedule && !hasRequestTimestamp(item.timestamp)) continue;
-			const tokens: CostTokens = {
-				input: item.input_tokens,
-				output: item.output_tokens,
-				cacheRead: item.cache_read_tokens,
-				cacheWrite: item.cache_write_tokens,
-			};
-			const cost = calculateCatalogCost(item.provider, item.model, tokens, item.timestamp);
-			if (!cost || cost.total === 0) continue;
-			const noCacheInputCost = calculateNoCacheInputCost(item.provider, item.model, tokens, item.timestamp) ?? 0;
-			update.run(cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total, noCacheInputCost, item.id);
-		}
+		repriceCatalogCostRows(database, rows);
 		markComplete.run(AGY_CLI_COST_BACKFILL_KEY, BACKFILL_COMPLETE);
 	})();
 }
@@ -1049,6 +1041,34 @@ export function getFileOffsets(sessionFiles: string[]): Map<string, FileOffset> 
 		.all(...sessionFiles);
 	for (const row of rows) offsets.set(row.session_file, decodeFileOffset(row));
 	return offsets;
+}
+
+/**
+ * Find tracked OMP mirror transcripts whose `parser_state.agyMirror` references
+ * any of `conversationIds` so a targeted sync of canonical `agy` transcripts
+ * reconciles previously-ingested mirror rows immediately.
+ */
+export function getAgyMirrorFilesForConversations(conversationIds: readonly string[]): string[] {
+	if (!db || conversationIds.length === 0) return [];
+	const wanted = new Set(conversationIds);
+	const rows = db
+		.query<{ session_file: string; parser_state: string | null }, []>(
+			`SELECT session_file, parser_state FROM file_offsets WHERE parser_state LIKE '%"agyMirror"%'`,
+		)
+		.all();
+	const matched: string[] = [];
+	for (const row of rows) {
+		if (!row.parser_state) continue;
+		try {
+			const state = JSON.parse(row.parser_state) as SessionParserState;
+			if (state.agyMirror?.conversationIds?.some(cid => wanted.has(cid))) {
+				matched.push(row.session_file);
+			}
+		} catch {
+			// Ignore malformed cursor JSON.
+		}
+	}
+	return matched;
 }
 
 /**

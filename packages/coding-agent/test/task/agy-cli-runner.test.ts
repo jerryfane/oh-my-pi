@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1424,7 +1425,7 @@ exit 0
 		expect(readResult?.toolCallId).toBe(startByName.get("read"));
 		expect(JSON.stringify(readResult?.content)).toContain("read-out");
 
-		// Assistant messages carry api="agy-cli", provider="agy-cli", bare model, and exact non-overlapping usage totals.
+		// Assistant messages carry api="agy-cli", provider="agy-cli", bare model, and reconciled usage totals.
 		const assistantUsageMsgs = entries
 			.filter(
 				e =>
@@ -1433,7 +1434,7 @@ exit 0
 					(e.message as Record<string, unknown>).usage !== undefined,
 			)
 			.map(e => e.message as Record<string, unknown>);
-		expect(assistantUsageMsgs).toHaveLength(2);
+		expect(assistantUsageMsgs).toHaveLength(1);
 		for (const msg of assistantUsageMsgs) {
 			expect(msg.api).toBe("agy-cli");
 			expect(msg.provider).toBe("agy-cli");
@@ -3035,5 +3036,248 @@ if (first !== null) {
 		const crashRes = await runTwoTurnCase("SuccessorCrashContextAgy", activeCrashBin);
 		expect(crashRes.exitCode).toBe(7);
 		expect(crashRes.contextTokens).toBeUndefined();
+	}, 30_000);
+
+	it("omits terminal lifecycle sessionFile when the transcript path is unlinked in onRelease or replaced with another file", async () => {
+		const dir = await makeTempDir("omp-agy-p2-transcript-stat-");
+		const parentSession = path.join(dir, "parent.jsonl");
+		const artifactsDir = path.join(dir, "parent");
+		await fs.writeFile(parentSession, `${JSON.stringify({ type: "session", version: 3, id: "p-stat" })}\n`);
+		await fs.mkdir(artifactsDir, { recursive: true });
+
+		const simpleBin = await createFakeAgyShell(
+			dir,
+			`printf '%s\\n' '{"event":"init","conversation_id":"conv-stat","init":{"model":"gemini-4-neon-medium"}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_type":"tool","step_index":1,"state":"ACTIVE","tool_name":"read","tool_info":{"parameters":{"path":"x.ts"}}}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_type":"tool","step_index":1,"state":"DONE","tool_name":"read","tool_info":{"parameters":{"path":"x.ts"},"output":"ok"}}}'
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"conv-stat","status":"SUCCESS","response":"Done.","num_turns":1}}'
+exit 0
+`,
+			"fake-agy-stat-check",
+		);
+
+		// 1. Unlinking the transcript path in `onRelease` omits `sessionFile` on terminal lifecycle & progress.
+		const unlinkPath = path.join(artifactsDir, "UnlinkOnRelease.jsonl");
+		const unlinkBus = new EventBus();
+		const unlinkLifecycles: SubagentLifecyclePayload[] = [];
+		const unlinkProgressFiles: Array<string | undefined> = [];
+		unlinkBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, p => unlinkLifecycles.push(p as SubagentLifecyclePayload));
+		unlinkBus.on(TASK_SUBAGENT_PROGRESS_CHANNEL, p => {
+			const payload = p as SubagentProgressPayload & { sessionFile?: string };
+			if (payload.progress.status === "completed") unlinkProgressFiles.push(payload.sessionFile);
+		});
+		const unlinkRes = await runSubprocess({
+			cwd: dir,
+			agent: makeAgent(),
+			task: "unlink transcript in onRelease",
+			index: 0,
+			id: "UnlinkOnRelease",
+			artifactsDir,
+			sessionFile: parentSession,
+			eventBus: unlinkBus,
+			keepAlive: false,
+			onRelease: async () => {
+				await fs.unlink(unlinkPath);
+			},
+			settings: makeSettings(simpleBin, { task: "default" }),
+		});
+		expect(unlinkRes.exitCode).toBe(0);
+		expect(unlinkLifecycles.map(l => [l.status, l.sessionFile])).toEqual([
+			["started", unlinkPath],
+			["completed", undefined],
+		]);
+		expect(unlinkProgressFiles).toEqual([undefined]);
+
+		// 2. Replacing the transcript path with an unrelated file omits `sessionFile` on terminal lifecycle
+		// and does not overwrite the replacement file.
+		const replacePath = path.join(artifactsDir, "ReplaceOnRelease.jsonl");
+		const replaceBus = new EventBus();
+		const replaceLifecycles: SubagentLifecyclePayload[] = [];
+		replaceBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, p => replaceLifecycles.push(p as SubagentLifecyclePayload));
+		const replaceRes = await runSubprocess({
+			cwd: dir,
+			agent: makeAgent(),
+			task: "replace transcript in onRelease",
+			index: 0,
+			id: "ReplaceOnRelease",
+			artifactsDir,
+			sessionFile: parentSession,
+			eventBus: replaceBus,
+			keepAlive: false,
+			onRelease: async () => {
+				await fs.unlink(replacePath);
+				await fs.writeFile(replacePath, '{"type":"session","id":"unrelated-file"}\n');
+			},
+			settings: makeSettings(simpleBin, { task: "default" }),
+		});
+		expect(replaceRes.exitCode).toBe(0);
+		expect(replaceLifecycles.map(l => [l.status, l.sessionFile])).toEqual([
+			["started", replacePath],
+			["completed", undefined],
+		]);
+		expect(await fs.readFile(replacePath, "utf8")).toBe('{"type":"session","id":"unrelated-file"}\n');
+
+		// 3. Replacing the transcript path mid-run (before finish) also omits `sessionFile` on completion.
+		const midReplacePath = path.join(artifactsDir, "ReplaceMidRun.jsonl");
+		const midBus = new EventBus();
+		const midLifecycles: SubagentLifecyclePayload[] = [];
+		midBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, p => midLifecycles.push(p as SubagentLifecyclePayload));
+		const midRes = await runSubprocess({
+			cwd: dir,
+			agent: makeAgent(),
+			task: "replace transcript mid-run",
+			index: 0,
+			id: "ReplaceMidRun",
+			artifactsDir,
+			sessionFile: parentSession,
+			eventBus: midBus,
+			keepAlive: false,
+			onToolResult: () => {
+				fsSync.unlinkSync(midReplacePath);
+				fsSync.writeFileSync(midReplacePath, '{"type":"session","id":"mid-replacement"}\n');
+			},
+			settings: makeSettings(simpleBin, { task: "default" }),
+		});
+		expect(midRes.exitCode).toBe(0);
+		expect(midLifecycles.map(l => [l.status, l.sessionFile])).toEqual([
+			["started", midReplacePath],
+			["completed", undefined],
+		]);
+		expect(await fs.readFile(midReplacePath, "utf8")).toBe('{"type":"session","id":"mid-replacement"}\n');
+	}, 30_000);
+
+	it("correlates reverse-ordered distinguishable unindexed tool calls by canonical args and matches nameless ACTIVE to named DONE", async () => {
+		const dir = await makeTempDir("omp-agy-p2-tool-corr-");
+		const parentSession = path.join(dir, "parent.jsonl");
+		const artifactsDir = path.join(dir, "parent");
+		await fs.writeFile(parentSession, `${JSON.stringify({ type: "session", version: 3, id: "p-corr" })}\n`);
+		await fs.mkdir(artifactsDir, { recursive: true });
+
+		const corrBin = await createFakeAgyShell(
+			dir,
+			`printf '%s\\n' '{"event":"init","conversation_id":"conv-corr","init":{"model":"gemini-4-neon-medium"}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE","tool_name":"read","tool_info":{"parameters":{"path":"a.ts","lines":10}}}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE","tool_name":"read","tool_info":{"parameters":{"path":"b.ts","lines":20}}}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"read","tool_info":{"parameters":{"lines":20,"path":"b.ts"},"output":"out-for-b"}}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"read","tool_info":{"parameters":{"lines":10,"path":"a.ts"},"output":"out-for-a"}}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE","tool_info":{"parameters":{"path":"c.ts"}}}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"read","tool_info":{"parameters":{"path":"c.ts"},"output":"out-for-c"}}}'
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"conv-corr","status":"SUCCESS","response":"Correlated.","num_turns":1}}'
+exit 0
+`,
+			"fake-agy-tool-corr",
+		);
+
+		const res = await runSubprocess({
+			cwd: dir,
+			agent: makeAgent(),
+			task: "correlate tools accurately",
+			index: 0,
+			id: "ToolCorrelationP2",
+			artifactsDir,
+			sessionFile: parentSession,
+			keepAlive: false,
+			settings: makeSettings(corrBin, { task: "default" }),
+		});
+		expect(res.exitCode).toBe(0);
+
+		const entries = (await fs.readFile(path.join(artifactsDir, "ToolCorrelationP2.jsonl"), "utf8"))
+			.trim()
+			.split("\n")
+			.map(l => JSON.parse(l) as Record<string, unknown>);
+
+		const toolStarts = entries.filter(e => e.type === "custom" && e.customType === "tool_execution_start");
+		// Exactly 3 starts total (a.ts, b.ts, c.ts) — nameless ACTIVE + named DONE for c.ts must NOT mint a phantom 4th start.
+		expect(toolStarts).toHaveLength(3);
+
+		const callIdByPath = new Map<string, string>();
+		for (const entry of entries) {
+			if (entry.type !== "message") continue;
+			const msg = entry.message as Record<string, unknown>;
+			if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
+			for (const block of msg.content as Array<Record<string, unknown>>) {
+				if (block.type === "toolCall") {
+					const argPath = (block.arguments as Record<string, unknown> | undefined)?.path;
+					if (typeof argPath === "string" && typeof block.id === "string") {
+						callIdByPath.set(argPath, block.id);
+					}
+				}
+			}
+		}
+
+		const resultByCallId = new Map<string, string>();
+		for (const entry of entries) {
+			if (entry.type !== "message") continue;
+			const msg = entry.message as Record<string, unknown>;
+			if (msg.role !== "toolResult" || typeof msg.toolCallId !== "string") continue;
+			const text = Array.isArray(msg.content)
+				? (msg.content as Array<{ text?: string }>).map(c => c.text ?? "").join("")
+				: "";
+			resultByCallId.set(msg.toolCallId, text);
+		}
+
+		expect(resultByCallId.get(callIdByPath.get("a.ts")!)).toBe("out-for-a");
+		expect(resultByCallId.get(callIdByPath.get("b.ts")!)).toBe("out-for-b");
+		expect(resultByCallId.get(callIdByPath.get("c.ts")!)).toBe("out-for-c");
+	}, 30_000);
+
+	it("reconciles persisted transcript usage with authoritative zero terminal counters after streamed non-zero step usage", async () => {
+		const dir = await makeTempDir("omp-agy-p2-zero-usage-");
+		const parentSession = path.join(dir, "parent.jsonl");
+		const artifactsDir = path.join(dir, "parent");
+		await fs.writeFile(parentSession, `${JSON.stringify({ type: "session", version: 3, id: "p-zero" })}\n`);
+		await fs.mkdir(artifactsDir, { recursive: true });
+
+		const zeroUsageBin = await createFakeAgyShell(
+			dir,
+			`printf '%s\\n' '{"event":"init","conversation_id":"conv-zero","init":{"model":"gemini-4-neon-medium"}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"Checking..."}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":50},"duration_seconds":0.2}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_type":"tool","step_index":1,"state":"ACTIVE","tool_name":"read","tool_info":{"parameters":{"path":"a.ts"}}}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_type":"tool","step_index":1,"state":"DONE","tool_name":"read","tool_info":{"parameters":{"path":"a.ts"},"output":"ok"}}}'
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"conv-zero","status":"SUCCESS","response":"Final zero-usage answer.","num_turns":1,"usage":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0}}}'
+exit 0
+`,
+			"fake-agy-zero-usage",
+		);
+
+		const res = await runSubprocess({
+			cwd: dir,
+			agent: makeAgent(),
+			task: "verify authoritative zero usage persistence",
+			index: 0,
+			id: "ZeroUsageReconcile",
+			artifactsDir,
+			sessionFile: parentSession,
+			keepAlive: false,
+			settings: makeSettings(zeroUsageBin, { task: "default" }),
+		});
+		expect(res.exitCode).toBe(0);
+		expect(res.usage).toMatchObject({ input: 0, output: 0, cacheRead: 0, totalTokens: 0 });
+
+		const entries = (await fs.readFile(path.join(artifactsDir, "ZeroUsageReconcile.jsonl"), "utf8"))
+			.trim()
+			.split("\n")
+			.map(l => JSON.parse(l) as Record<string, unknown>);
+
+		const assistantUsageMsgs = entries
+			.filter(
+				e =>
+					e.type === "message" &&
+					(e.message as Record<string, unknown>).role === "assistant" &&
+					(e.message as Record<string, unknown>).usage !== undefined,
+			)
+			.map(e => (e.message as Record<string, unknown>).usage as Record<string, number>);
+
+		const persistedTotals = assistantUsageMsgs.reduce(
+			(acc, u) => ({
+				input: acc.input + (u.input ?? 0),
+				output: acc.output + (u.output ?? 0),
+				cacheRead: acc.cacheRead + (u.cacheRead ?? 0),
+				totalTokens: acc.totalTokens + (u.totalTokens ?? 0),
+			}),
+			{ input: 0, output: 0, cacheRead: 0, totalTokens: 0 },
+		);
+		expect(persistedTotals).toEqual({ input: 0, output: 0, cacheRead: 0, totalTokens: 0 });
 	}, 30_000);
 });

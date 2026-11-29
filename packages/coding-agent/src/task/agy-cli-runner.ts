@@ -1244,6 +1244,8 @@ function buildTranscriptUsage(input: number, output: number, cacheRead: number):
 class AgyTranscriptWriter {
 	readonly filePath: string;
 	readonly #agentId: string;
+	readonly #dev: bigint;
+	readonly #ino: bigint;
 	#handle: fs.FileHandle | null;
 	#queue: Promise<void> = Promise.resolve();
 	#disabled = false;
@@ -1256,6 +1258,8 @@ class AgyTranscriptWriter {
 	private constructor(params: {
 		filePath: string;
 		handle: fs.FileHandle;
+		dev: bigint;
+		ino: bigint;
 		agentId: string;
 		initialModel: string;
 		initialSeq: number;
@@ -1264,6 +1268,8 @@ class AgyTranscriptWriter {
 	}) {
 		this.filePath = params.filePath;
 		this.#handle = params.handle;
+		this.#dev = params.dev;
+		this.#ino = params.ino;
 		this.#agentId = params.agentId;
 		this.#lastModel = params.initialModel;
 		this.#entrySeq = params.initialSeq;
@@ -1327,9 +1333,12 @@ class AgyTranscriptWriter {
 		let handle: fs.FileHandle | null = null;
 		try {
 			handle = await fs.open(params.filePath, "a", 0o600);
+			const handleStat = await handle.stat({ bigint: true });
 			return new AgyTranscriptWriter({
 				filePath: params.filePath,
 				handle,
+				dev: handleStat.dev,
+				ino: handleStat.ino,
 				agentId: params.agentId,
 				initialModel: lastModel,
 				initialSeq,
@@ -1389,9 +1398,12 @@ class AgyTranscriptWriter {
 		try {
 			handle = await fs.open(filePath, "wx", 0o600);
 			await handle.write(initialPayload, undefined, "utf8");
+			const handleStat = await handle.stat({ bigint: true });
 			return new AgyTranscriptWriter({
 				filePath,
 				handle,
+				dev: handleStat.dev,
+				ino: handleStat.ino,
 				agentId: params.id,
 				initialModel: params.initialModel,
 				initialSeq: 1,
@@ -1412,6 +1424,29 @@ class AgyTranscriptWriter {
 
 	get activePath(): string | undefined {
 		return this.#disabled ? undefined : this.filePath;
+	}
+
+	/**
+	 * Verify via `fs.stat` vs the open handle's `fstat` (`dev` + `ino`) that `this.filePath`
+	 * still names the writer's exact file. Disables and returns `undefined` if the path was
+	 * unlinked or replaced with a different file.
+	 */
+	async verifyLivePath(): Promise<string | undefined> {
+		if (this.#disabled) return undefined;
+		try {
+			const expected = this.#handle ? await this.#handle.stat({ bigint: true }) : null;
+			const expectedDev = expected ? expected.dev : this.#dev;
+			const expectedIno = expected ? expected.ino : this.#ino;
+			const pathStat = await fs.stat(this.filePath, { bigint: true });
+			if (pathStat.dev !== expectedDev || pathStat.ino !== expectedIno) {
+				this.#disabled = true;
+				return undefined;
+			}
+			return this.filePath;
+		} catch {
+			this.#disabled = true;
+			return undefined;
+		}
 	}
 
 	#buildEntry(type: string, timestamp: string, extra: Record<string, unknown>): Record<string, unknown> {
@@ -1594,6 +1629,7 @@ class AgyTranscriptWriter {
 		modelDisplay?: string;
 		usage?: AgyTranscriptUsage;
 		durationMs?: number;
+		keepOpen?: boolean;
 	}): Promise<void> {
 		if (!this.#closed) {
 			if (params.modelDisplay) {
@@ -1624,7 +1660,17 @@ class AgyTranscriptWriter {
 			);
 			this.#closed = true;
 		}
-		await this.close();
+		if (params.keepOpen) {
+			await this.#queue;
+			await this.verifyLivePath();
+			return;
+		}
+		try {
+			await this.#queue;
+			await this.verifyLivePath();
+		} finally {
+			await this.close();
+		}
 	}
 
 	async close(): Promise<void> {
@@ -1833,6 +1879,108 @@ function createAgyProgressReporter(params: {
 		},
 		clearTimer,
 	};
+}
+
+interface PendingToolEntry {
+	callId: string;
+	tool: string;
+	hasExplicitName: boolean;
+	args: string;
+	argsKey?: string;
+	canonicalArgs?: string;
+	startMs: number;
+}
+
+function canonicalizeToolParams(value: unknown): string | undefined {
+	if (value === undefined) return undefined;
+	const normalize = (v: unknown): unknown => {
+		if (v === null || typeof v !== "object") return v;
+		if (Array.isArray(v)) return v.map(normalize);
+		const sorted: Record<string, unknown> = {};
+		for (const key of Object.keys(v as Record<string, unknown>).sort()) {
+			const child = (v as Record<string, unknown>)[key];
+			if (child !== undefined) sorted[key] = normalize(child);
+		}
+		return sorted;
+	};
+	try {
+		const serialized = JSON.stringify(normalize(value));
+		return serialized && serialized !== "{}" ? serialized : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function argsCompatible(pendingArgs: string | undefined, doneArgs: string | undefined): boolean {
+	return pendingArgs === undefined || doneArgs === undefined || pendingArgs === doneArgs;
+}
+
+function takePendingToolCall(
+	activeToolsByStep: Map<number, PendingToolEntry>,
+	unindexedToolQueue: PendingToolEntry[],
+	stepKey: number | undefined,
+	frameToolName: string | undefined,
+	doneCanonicalArgs: string | undefined,
+): PendingToolEntry | undefined {
+	// (1) Exact index match if present.
+	if (stepKey !== undefined) {
+		const byStep = activeToolsByStep.get(stepKey);
+		if (byStep) {
+			activeToolsByStep.delete(stepKey);
+			return byStep;
+		}
+	}
+	if (unindexedToolQueue.length === 0) return undefined;
+	const take = (idx: number): PendingToolEntry => unindexedToolQueue.splice(idx, 1)[0]!;
+
+	// (2) Exact name + canonical arguments match.
+	if (frameToolName && doneCanonicalArgs !== undefined) {
+		const exactIdx = unindexedToolQueue.findIndex(
+			entry => entry.hasExplicitName && entry.tool === frameToolName && entry.canonicalArgs === doneCanonicalArgs,
+		);
+		if (exactIdx !== -1) return take(exactIdx);
+	}
+
+	// (3a) Nameless pending call whose arguments match.
+	if (doneCanonicalArgs !== undefined) {
+		const namelessArgsIdx = unindexedToolQueue.findIndex(
+			entry => !entry.hasExplicitName && entry.canonicalArgs === doneCanonicalArgs,
+		);
+		if (namelessArgsIdx !== -1) return take(namelessArgsIdx);
+	}
+
+	// (4) FIFO same-name compatible fallback, then (3b) single compatible nameless pending call.
+	if (frameToolName) {
+		const sameNameIdx = unindexedToolQueue.findIndex(
+			entry =>
+				entry.hasExplicitName &&
+				entry.tool === frameToolName &&
+				argsCompatible(entry.canonicalArgs, doneCanonicalArgs),
+		);
+		if (sameNameIdx !== -1) return take(sameNameIdx);
+
+		const namelessIndices: number[] = [];
+		for (let idx = 0; idx < unindexedToolQueue.length; idx++) {
+			const entry = unindexedToolQueue[idx]!;
+			if (!entry.hasExplicitName && argsCompatible(entry.canonicalArgs, doneCanonicalArgs)) {
+				namelessIndices.push(idx);
+			}
+		}
+		if (namelessIndices.length === 1) {
+			return take(namelessIndices[0]!);
+		}
+		return undefined;
+	}
+
+	// Nameless DONE: prefer exact canonical arguments, then first compatible pending call.
+	if (doneCanonicalArgs !== undefined) {
+		const argsIdx = unindexedToolQueue.findIndex(entry => entry.canonicalArgs === doneCanonicalArgs);
+		if (argsIdx !== -1) return take(argsIdx);
+		const compatIdx = unindexedToolQueue.findIndex(entry => argsCompatible(entry.canonicalArgs, doneCanonicalArgs));
+		if (compatIdx !== -1) return take(compatIdx);
+		return undefined;
+	}
+	return unindexedToolQueue.shift();
 }
 
 interface TurnSequenceInput {
@@ -2376,35 +2524,20 @@ class AgySessionController {
 				let recordedStepInput = 0;
 				let recordedStepOutput = 0;
 				let recordedStepCacheRead = 0;
-				let pendingTurnUsage: { input: number; output: number; cacheRead: number; durationMs?: number } | undefined;
+				let pendingTurnDurationMs: number | undefined;
+				let sawCompletedAgentResponse = false;
 				let toolCallSeq = 0;
 				let pendingAssistantText = "";
 				const stepNumber = ++this.#turnStepSeq;
 				const stepCallPrefix =
 					steerAttempt === 0 ? `${input.callIdNamespace}-${i}` : `${input.callIdNamespace}-${i}-s${steerAttempt}`;
-				const activeToolsByStep = new Map<
-					number,
-					{ callId: string; tool: string; args: string; argsKey?: string; startMs: number }
-				>();
-				const unindexedToolQueue: Array<{
-					callId: string;
-					tool: string;
-					args: string;
-					argsKey?: string;
-					startMs: number;
-				}> = [];
+				const activeToolsByStep = new Map<number, PendingToolEntry>();
+				const unindexedToolQueue: PendingToolEntry[] = [];
 
-				const consumePendingTurnUsage = (): { usage?: AgyTranscriptUsage; durationMs?: number } => {
-					if (!pendingTurnUsage) return {};
-					const current = pendingTurnUsage;
-					pendingTurnUsage = undefined;
-					recordedStepInput += current.input;
-					recordedStepOutput += current.output;
-					recordedStepCacheRead += current.cacheRead;
-					return {
-						usage: buildTranscriptUsage(current.input, current.output, current.cacheRead),
-						durationMs: current.durationMs,
-					};
+				const consumePendingTurnDurationMs = (): number | undefined => {
+					const duration = pendingTurnDurationMs;
+					pendingTurnDurationMs = undefined;
+					return duration;
 				};
 
 				const stepPromise = runSingleAgyStep({
@@ -2429,20 +2562,25 @@ class AgySessionController {
 					onIntermediateTurnComplete: ({ prevResult, prevUsage, nextPrompt }) => {
 						const prevReply =
 							typeof prevResult?.response === "string" ? prevResult.response : pendingAssistantText;
-						const flushed = consumePendingTurnUsage();
-						let turnUsage = flushed.usage;
-						let turnDurationMs = flushed.durationMs;
+						let turnDurationMs = consumePendingTurnDurationMs();
+						sawCompletedAgentResponse = false;
 						const deltaIn = Math.max(0, prevUsage.inputTokens - recordedStepInput);
 						const deltaOut = Math.max(0, prevUsage.outputTokens - recordedStepOutput);
 						const deltaCache = Math.max(0, prevUsage.cacheReadTokens - recordedStepCacheRead);
-						if (deltaIn > 0 || deltaOut > 0 || deltaCache > 0) {
+						const hasTurnUsage =
+							deltaIn > 0 ||
+							deltaOut > 0 ||
+							deltaCache > 0 ||
+							(recordedStepInput === 0 &&
+								recordedStepOutput === 0 &&
+								recordedStepCacheRead === 0 &&
+								prevUsage.requests > 0);
+						let turnUsage: AgyTranscriptUsage | undefined;
+						if (hasTurnUsage) {
 							recordedStepInput += deltaIn;
 							recordedStepOutput += deltaOut;
 							recordedStepCacheRead += deltaCache;
-							const prevIn = turnUsage?.input ?? 0;
-							const prevOut = turnUsage?.output ?? 0;
-							const prevCache = turnUsage?.cacheRead ?? 0;
-							turnUsage = buildTranscriptUsage(prevIn + deltaIn, prevOut + deltaOut, prevCache + deltaCache);
+							turnUsage = buildTranscriptUsage(deltaIn, deltaOut, deltaCache);
 						}
 						if (turnDurationMs === undefined && prevResult?.duration_seconds !== undefined) {
 							turnDurationMs = Math.max(0, Math.round(prevResult.duration_seconds * 1000));
@@ -2485,12 +2623,19 @@ class AgySessionController {
 								if (su.state === "ACTIVE") {
 									const toolName = frameToolName || "tool";
 									const summarized = summarizeToolArgs(su.tool_info?.parameters, this.cwd);
+									const canonicalArgs = canonicalizeToolParams(su.tool_info?.parameters);
 									const existing = stepKey !== undefined ? activeToolsByStep.get(stepKey) : undefined;
 									if (existing) {
-										if (frameToolName) existing.tool = frameToolName;
+										if (frameToolName) {
+											existing.tool = frameToolName;
+											existing.hasExplicitName = true;
+										}
 										if (summarized.args) {
 											existing.args = summarized.args;
 											existing.argsKey = summarized.argsKey;
+										}
+										if (canonicalArgs !== undefined) {
+											existing.canonicalArgs = canonicalArgs;
 										}
 										if (input.progress) {
 											input.progress.currentTool = existing.tool;
@@ -2511,11 +2656,13 @@ class AgySessionController {
 									}
 									const startedAt = Date.now();
 									const callId = `${stepCallPrefix}-${++toolCallSeq}`;
-									const activeEntry = {
+									const activeEntry: PendingToolEntry = {
 										callId,
 										tool: toolName,
+										hasExplicitName: Boolean(frameToolName),
 										args: summarized.args,
 										argsKey: summarized.argsKey,
+										canonicalArgs,
 										startMs: startedAt,
 									};
 									if (stepKey !== undefined) {
@@ -2524,19 +2671,21 @@ class AgySessionController {
 										unindexedToolQueue.push(activeEntry);
 									}
 									const intent = summarized.args ? `${toolName}: ${summarized.args}` : toolName;
-									const attached = consumePendingTurnUsage();
+									const durationMs = consumePendingTurnDurationMs();
+									sawCompletedAgentResponse = false;
 									this.noteToolStart(callId);
 									if (input.activityRef) {
 										registry.setActivity(this.id, intent, input.activityRef);
 									}
+									// Defer writing usage until turn/result reconciliation so authoritative terminal
+									// counters (including explicit zeros) never disagree with persisted usage.
 									input.transcript?.recordToolStart({
 										callId,
 										toolName,
 										toolArgs: sanitizeTranscriptToolArgs(su.tool_info?.parameters, summarized.args),
 										intent,
 										precedingText: pendingAssistantText,
-										usage: attached.usage,
-										durationMs: attached.durationMs,
+										durationMs,
 									});
 									pendingAssistantText = "";
 									if (input.progress) {
@@ -2548,20 +2697,14 @@ class AgySessionController {
 									}
 									input.onScheduleProgress?.();
 								} else if (su.state === "DONE") {
-									let prior:
-										| { callId: string; tool: string; args: string; argsKey?: string; startMs: number }
-										| undefined;
-									if (stepKey !== undefined) {
-										prior = activeToolsByStep.get(stepKey);
-										activeToolsByStep.delete(stepKey);
-									} else if (frameToolName) {
-										const matchIdx = unindexedToolQueue.findIndex(entry => entry.tool === frameToolName);
-										if (matchIdx !== -1) {
-											prior = unindexedToolQueue.splice(matchIdx, 1)[0];
-										}
-									} else {
-										prior = unindexedToolQueue.shift();
-									}
+									const doneCanonicalArgs = canonicalizeToolParams(su.tool_info?.parameters);
+									const prior = takePendingToolCall(
+										activeToolsByStep,
+										unindexedToolQueue,
+										stepKey,
+										frameToolName,
+										doneCanonicalArgs,
+									);
 									const resolvedName = frameToolName || prior?.tool || "tool";
 									const summarized = summarizeToolArgs(su.tool_info?.parameters, this.cwd);
 									const resolvedArgs = summarized.args || prior?.args || "";
@@ -2570,7 +2713,8 @@ class AgySessionController {
 									if (!callId) {
 										callId = `${stepCallPrefix}-${++toolCallSeq}`;
 										const intent = resolvedArgs ? `${resolvedName}: ${resolvedArgs}` : resolvedName;
-										const attached = consumePendingTurnUsage();
+										const durationMs = consumePendingTurnDurationMs();
+										sawCompletedAgentResponse = false;
 										this.noteToolStart(callId);
 										input.transcript?.recordToolStart({
 											callId,
@@ -2578,8 +2722,7 @@ class AgySessionController {
 											toolArgs: sanitizeTranscriptToolArgs(su.tool_info?.parameters, resolvedArgs),
 											intent,
 											precedingText: pendingAssistantText,
-											usage: attached.usage,
-											durationMs: attached.durationMs,
+											durationMs,
 										});
 										pendingAssistantText = "";
 									}
@@ -2628,14 +2771,19 @@ class AgySessionController {
 									input.onScheduleProgress?.();
 								}
 							} else if (su.step_type === "agent_response") {
-								if (pendingTurnUsage && (su.state === "ACTIVE" || su.text_delta || su.state === "DONE")) {
-									const flushed = consumePendingTurnUsage();
-									input.transcript?.recordAssistantTurn({
-										text: pendingAssistantText.trim(),
-										stopReason: "stop",
-										usage: flushed.usage,
-										durationMs: flushed.durationMs,
-									});
+								if (
+									sawCompletedAgentResponse &&
+									(su.state === "ACTIVE" || su.text_delta || su.state === "DONE")
+								) {
+									sawCompletedAgentResponse = false;
+									const durationMs = consumePendingTurnDurationMs();
+									if (pendingAssistantText.trim()) {
+										input.transcript?.recordAssistantTurn({
+											text: pendingAssistantText.trim(),
+											stopReason: "stop",
+											durationMs,
+										});
+									}
 									pendingAssistantText = "";
 								}
 								if (su.text_delta) {
@@ -2648,6 +2796,10 @@ class AgySessionController {
 								} else if (su.state === "DONE") {
 									if (input.progress) input.progress.streaming = undefined;
 									liveStepRequests += 1;
+									sawCompletedAgentResponse = true;
+									if (su.duration_seconds !== undefined) {
+										pendingTurnDurationMs = Math.max(0, Math.round(su.duration_seconds * 1000));
+									}
 									if (su.usage) {
 										const inp = su.usage.input_tokens ?? 0;
 										const out = su.usage.output_tokens ?? 0;
@@ -2655,15 +2807,6 @@ class AgySessionController {
 										liveStepTokens += inp + out;
 										const ctx = inp + cacheRead;
 										if (ctx > 0 && input.progress) input.progress.contextTokens = ctx;
-										pendingTurnUsage = {
-											input: inp,
-											output: out,
-											cacheRead,
-											durationMs:
-												su.duration_seconds !== undefined
-													? Math.max(0, Math.round(su.duration_seconds * 1000))
-													: undefined,
-										};
 									}
 									if (input.progress) {
 										input.progress.requests = completedRequests + liveStepRequests;
@@ -2721,7 +2864,7 @@ class AgySessionController {
 				const stepResidualUsage = hasResidualUsage
 					? buildTranscriptUsage(remInput, remOutput, remCacheRead)
 					: undefined;
-				const stepDurationMs = pendingTurnUsage?.durationMs ?? lastOutcome.durationMs;
+				const stepDurationMs = pendingTurnDurationMs ?? lastOutcome.durationMs;
 
 				if (lastOutcome.aborted || runtimeExceeded || input.abortSignal.aborted || this.#disposed) {
 					finalStepUnrecordedText = lastOutcome.responseIsAuthoritative
@@ -2767,6 +2910,13 @@ class AgySessionController {
 							});
 							this.recordAssistantMessage(prevReply);
 						}
+					} else if (lastOutcome.interruptedForSteer && stepResidualUsage && stepResidualUsage.totalTokens > 0) {
+						input.transcript?.recordAssistantTurn({
+							text: pendingAssistantText.trim(),
+							stopReason: "aborted",
+							usage: stepResidualUsage,
+							durationMs: stepDurationMs,
+						});
 					}
 					if (pendingNext.length > 0) {
 						const unrecordedPrompts = pendingNext
@@ -3124,6 +3274,8 @@ class AgySessionController {
 						usage: summary.finalStepResidualUsage,
 						durationMs: summary.finalStepDurationMs,
 					});
+					const finalFollowUpSessionFile = transcript ? await transcript.verifyLivePath() : undefined;
+					this.setTranscriptPath(finalFollowUpSessionFile);
 
 					if (outputPath) {
 						invokeObserverSafely("agy follow-up setHistory failed", { id: this.id }, () => {
@@ -3348,6 +3500,9 @@ class AgySessionController {
 						usage: summary.finalStepResidualUsage,
 						durationMs: summary.finalStepDurationMs,
 					});
+					if (wakeTranscript) {
+						this.setTranscriptPath(await wakeTranscript.verifyLivePath());
+					}
 
 					// Stop accepting in-turn input BEFORE emitting `agent_end` or relaying so any
 					// synchronous reply/message delivered inside `agent_end` enters `#wakeQueue`
@@ -3601,14 +3756,16 @@ function createAgyReviver(params: {
 	cwd: string;
 	additionalDirectories?: string[];
 	artifactsDir?: string;
-	transcriptPath?: string;
+	getTranscriptPath: () => string | undefined;
 	parentId?: string;
 	maxRuntimeMs: number;
 	conversationId: string;
 }): AgentReviver {
 	return async (_expected: AgentRef): Promise<AgentSessionHandle> => {
+		const { getTranscriptPath, ...rest } = params;
 		const controller = new AgySessionController({
-			...params,
+			...rest,
+			transcriptPath: getTranscriptPath(),
 			initialRunning: false,
 		});
 		return new AgySessionHandle(controller);
@@ -3919,7 +4076,7 @@ export async function runAgySubagent(options: ExecutorOptions, config: AgySubage
 							cwd: runCwd,
 							additionalDirectories: additionalDirs,
 							artifactsDir: options.artifactsDir,
-							transcriptPath: transcript?.activePath,
+							getTranscriptPath: () => controller.transcriptPath,
 							parentId: options.parentAgentId,
 							maxRuntimeMs,
 							conversationId: adoptConversationId,
@@ -4020,17 +4177,41 @@ export async function runAgySubagent(options: ExecutorOptions, config: AgySubage
 			modelDisplay: progress.resolvedModel,
 			usage: finalStepResidualUsage,
 			durationMs: finalStepDurationMs,
+			// Keep the open descriptor pinned across one-shot `onRelease` so `fs.stat` vs
+			// `fstat` (`dev` + `ino`) stays immune to inode reuse if `onRelease` unlinks or
+			// replaces the transcript path before terminal publication.
+			keepOpen: !onReleaseTransferred,
 		});
 
-		const finalSessionFile = transcript?.activePath;
-		controller.setTranscriptPath(finalSessionFile);
+		const settledSessionFile = await transcript?.verifyLivePath();
+		controller.setTranscriptPath(settledSessionFile);
 		if (truncatedOutput) {
 			controller.recordAssistantMessage(truncatedOutput);
 		}
 	});
 
+	let finalSessionFile: string | undefined;
+	try {
+		if (!onReleaseTransferred) {
+			await sessionHandle.dispose();
+			if (registry.get(id) === registeredRef && registeredRef.status !== "aborted") {
+				registry.unregister(id, registeredRef);
+			}
+			if (options.onRelease) {
+				try {
+					await options.onRelease();
+				} catch (err) {
+					logger.warn("agy onRelease callback failed", { id, error: formatErrorMessage(err) });
+				}
+			}
+		}
+		finalSessionFile = await transcript?.verifyLivePath();
+	} finally {
+		await transcript?.close().catch(() => {});
+	}
+
 	const { lastOutcome, completedInputTokens, completedOutputTokens, completedCacheReadTokens } = summary;
-	const finalSessionFile = transcript?.activePath;
+	controller.setTranscriptPath(finalSessionFile);
 	progressReporter.schedule(true);
 	emitSubagentFrameSafely(
 		options.eventBus,
@@ -4060,20 +4241,6 @@ export async function runAgySubagent(options: ExecutorOptions, config: AgySubage
 	});
 
 	releaseWakeHold?.();
-
-	if (!onReleaseTransferred) {
-		await sessionHandle.dispose();
-		if (registry.get(id) === registeredRef && registeredRef.status !== "aborted") {
-			registry.unregister(id, registeredRef);
-		}
-		if (options.onRelease) {
-			try {
-				await options.onRelease();
-			} catch (err) {
-				logger.warn("agy onRelease callback failed", { id, error: formatErrorMessage(err) });
-			}
-		}
-	}
 
 	const durationMs = Date.now() - startTime;
 	return {
