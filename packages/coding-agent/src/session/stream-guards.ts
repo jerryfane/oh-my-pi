@@ -15,21 +15,14 @@ import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-reco
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 import {
+	readToolCallLoopGuardConfig,
 	renderToolCallLoopRedirect,
 	TOOL_CALL_LOOP_REDIRECT_TYPE,
 	toolCallLoopRedirectDetails,
 } from "./tool-call-loop-redirect";
 
 import { cfgEditStreamingAbort } from "../edit/settings";
-import { toolCommandCallName } from "../tools/tool-commands";
-import {
-	cfgModelLoopGuardEnabled,
-	cfgModelLoopGuardToolCallReminder,
-	cfgModelToolCallLoopGuardEnabled,
-	cfgModelToolCallLoopGuardExemptTools,
-	cfgModelToolCallLoopGuardMaxCycleLength,
-	cfgModelToolCallLoopGuardThreshold,
-} from "./settings";
+import { cfgModelLoopGuardEnabled, cfgModelLoopGuardToolCallReminder } from "./settings";
 
 const GEMINI_HEADER_INTERRUPT_REASON = "Interrupted: emit a tool call instead of more planning";
 const GEMINI_TOOL_REMINDER_TYPE = "gemini-tool-call-reminder";
@@ -245,25 +238,15 @@ export class LoopGuards {
 	}
 
 	#activeToolCallLoopGuard(): ToolCallLoopGuard | undefined {
-		if (cfgModelToolCallLoopGuardEnabled.get(this.#host.settings) !== true) {
+		const config = readToolCallLoopGuardConfig(this.#host.settings);
+		if (!config) {
 			this.#toolCallLoopGuard = undefined;
 			this.#toolCallLoopGuardSettingsKey = undefined;
 			return undefined;
 		}
-		const threshold = cfgModelToolCallLoopGuardThreshold.get(this.#host.settings);
-		const maxCycleLength = cfgModelToolCallLoopGuardMaxCycleLength.get(this.#host.settings);
-		const exemptTools = cfgModelToolCallLoopGuardExemptTools
-			.get(this.#host.settings)
-			.filter((tool): tool is string => typeof tool === "string" && tool.length > 0);
-		const settingsKey = `${threshold}:${maxCycleLength}:${JSON.stringify(exemptTools)}`;
-		if (!this.#toolCallLoopGuard || this.#toolCallLoopGuardSettingsKey !== settingsKey) {
-			this.#toolCallLoopGuard = new ToolCallLoopGuard({
-				threshold,
-				maxCycleLength,
-				exemptTools,
-				exemptionAlias: toolCommandCallName,
-			});
-			this.#toolCallLoopGuardSettingsKey = settingsKey;
+		if (!this.#toolCallLoopGuard || this.#toolCallLoopGuardSettingsKey !== config.key) {
+			this.#toolCallLoopGuard = new ToolCallLoopGuard(config.options);
+			this.#toolCallLoopGuardSettingsKey = config.key;
 		}
 		return this.#toolCallLoopGuard;
 	}
@@ -273,7 +256,7 @@ export class LoopGuards {
 			kind: detection.kind,
 			toolName: detection.toolName,
 			count: detection.count,
-			...(detection.cycleLength !== undefined ? { cycleLength: detection.cycleLength } : {}),
+			...(detection.cycle ? { cycleLength: detection.cycle.length } : {}),
 		});
 		const content = renderToolCallLoopRedirect(detection);
 		const details = toolCallLoopRedirectDetails(detection);
