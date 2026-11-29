@@ -214,7 +214,11 @@ export async function initDb(): Promise<Database> {
 		db = database;
 		return database;
 	} catch (error) {
-		database.close();
+		try {
+			database.close();
+		} catch {
+			// Ignore close errors after a failed initialization attempt.
+		}
 		throw error;
 	}
 }
@@ -640,7 +644,6 @@ function initializeStatsDatabase(database: Database): void {
 	repairUserMessageLinks(database);
 	backfillPriorityPremiumRequests(database);
 	backfillAgentType(database);
-	backfillMissingCatalogCosts(database);
 	backfillNoCacheInputCosts(database);
 	backfillForkDuplicates(database);
 	reparseModifiedSince(database, SPOTLIGHT_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
@@ -652,6 +655,7 @@ function initializeStatsDatabase(database: Database): void {
 	reparseModifiedSince(database, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
 	reparseModifiedSince(database, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
 	ensureRollupSchema(database);
+	backfillMissingCatalogCosts(database);
 	backfillAgyCliCatalogCosts(database);
 }
 
@@ -829,6 +833,36 @@ function calculateNoCacheInputCost(
 	return calculateUncachedInputCost(cost, promptInputTokens, timestamp);
 }
 
+function repriceCatalogCostRows(database: Database, rows: readonly CostBackfillRow[]): void {
+	const update = database.query(`
+		UPDATE messages
+		SET cost_input = ?, cost_output = ?, cost_cache_read = ?, cost_cache_write = ?,
+			cost_total = ?, cost_no_cache_input = ?, cost_unpriced = 0
+		WHERE id = ?
+	`);
+	for (const row of rows) {
+		// A stored zero cannot distinguish missing historical prices from an
+		// explicitly free request. Never reprice recorded recurring-tariff
+		// usage: a zero ingested for such a card is permanent, because this
+		// backfill skips those rows. Re-parsing the session file is the only
+		// repair, and it works only once the entry's absent `cost` reaches
+		// `resolveStoredCost` as absence rather than as a synthesized zero.
+		// Dated rate cards need the row's timestamp to pick their card.
+		const schedule = getCatalogCost(row.provider, row.model)?.timeBased;
+		if (schedule && (hasRecurringTariff(schedule) || !hasRequestTimestamp(row.timestamp))) continue;
+		const tokens: CostTokens = {
+			input: row.input_tokens,
+			output: row.output_tokens,
+			cacheRead: row.cache_read_tokens,
+			cacheWrite: row.cache_write_tokens,
+		};
+		const cost = calculateCatalogCost(row.provider, row.model, tokens, row.timestamp);
+		if (!cost || cost.total === 0) continue;
+		const noCacheInputCost = calculateNoCacheInputCost(row.provider, row.model, tokens, row.timestamp) ?? 0;
+		update.run(cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total, noCacheInputCost, row.id);
+	}
+}
+
 function backfillMissingCatalogCosts(database: Database): void {
 	const ran = database.query("SELECT value FROM meta WHERE key = ?").get(CATALOG_COST_BACKFILL_KEY) as
 		| { value: string }
@@ -839,47 +873,14 @@ function backfillMissingCatalogCosts(database: Database): void {
 		.query(`
 			SELECT id, provider, model, timestamp, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
 			FROM messages
-			WHERE cost_total = 0 AND total_tokens > 0
+			WHERE total_tokens > 0 AND (cost_total = 0 OR (provider = ? AND cost_unpriced = 1))
 		`)
-		.all() as CostBackfillRow[];
+		.all(AGY_CLI_PROVIDER) as CostBackfillRow[];
 
-	const update = database.query(`
-		UPDATE messages
-		SET cost_input = ?, cost_output = ?, cost_cache_read = ?, cost_cache_write = ?, cost_total = ?
-		WHERE id = ?
-	`);
-
-	const applyBackfill = database.transaction(() => {
-		for (const row of rows) {
-			// A stored zero cannot distinguish missing historical prices from an
-			// explicitly free request. Never reprice recorded recurring-tariff
-			// usage: a zero ingested for such a card is permanent, because this
-			// backfill skips those rows. Re-parsing the session file is the only
-			// repair, and it works only once the entry's absent `cost` reaches
-			// `resolveStoredCost` as absence rather than as a synthesized zero.
-			// Dated rate cards need the row's timestamp to pick their card.
-			const schedule = getCatalogCost(row.provider, row.model)?.timeBased;
-			if (schedule && (hasRecurringTariff(schedule) || !hasRequestTimestamp(row.timestamp))) continue;
-			const cost = calculateCatalogCost(
-				row.provider,
-				row.model,
-				{
-					input: row.input_tokens,
-					output: row.output_tokens,
-					cacheRead: row.cache_read_tokens,
-					cacheWrite: row.cache_write_tokens,
-				},
-				row.timestamp,
-			);
-
-			if (!cost || cost.total === 0) continue;
-
-			update.run(cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total, row.id);
-		}
+	database.transaction(() => {
+		repriceCatalogCostRows(database, rows);
 		markRan.run(CATALOG_COST_BACKFILL_KEY, VERSION);
-	});
-
-	applyBackfill();
+	})();
 }
 
 function backfillAgyCliCatalogCosts(database: Database): void {
@@ -896,29 +897,10 @@ function backfillAgyCliCatalogCosts(database: Database): void {
 		`)
 		.all(AGY_CLI_PROVIDER) as CostBackfillRow[];
 
-	const update = database.query(`
-		UPDATE messages
-		SET cost_input = ?, cost_output = ?, cost_cache_read = ?, cost_cache_write = ?,
-			cost_total = ?, cost_no_cache_input = ?, cost_unpriced = 0
-		WHERE id = ?
-	`);
 	const markComplete = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
 
 	database.transaction(() => {
-		for (const item of rows) {
-			const schedule = getCatalogCost(item.provider, item.model)?.timeBased;
-			if (schedule && !hasRequestTimestamp(item.timestamp)) continue;
-			const tokens: CostTokens = {
-				input: item.input_tokens,
-				output: item.output_tokens,
-				cacheRead: item.cache_read_tokens,
-				cacheWrite: item.cache_write_tokens,
-			};
-			const cost = calculateCatalogCost(item.provider, item.model, tokens, item.timestamp);
-			if (!cost || cost.total === 0) continue;
-			const noCacheInputCost = calculateNoCacheInputCost(item.provider, item.model, tokens, item.timestamp) ?? 0;
-			update.run(cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total, noCacheInputCost, item.id);
-		}
+		repriceCatalogCostRows(database, rows);
 		markComplete.run(AGY_CLI_COST_BACKFILL_KEY, BACKFILL_COMPLETE);
 	})();
 }
@@ -1114,6 +1096,34 @@ export function getFileOffsets(sessionFiles: string[]): Map<string, FileOffset> 
 		.all(...sessionFiles);
 	for (const row of rows) offsets.set(row.session_file, decodeFileOffset(row));
 	return offsets;
+}
+
+/**
+ * Find tracked OMP mirror transcripts whose `parser_state.agyMirror` references
+ * any of `conversationIds` so a targeted sync of canonical `agy` transcripts
+ * reconciles previously-ingested mirror rows immediately.
+ */
+export function getAgyMirrorFilesForConversations(conversationIds: readonly string[]): string[] {
+	if (!db || conversationIds.length === 0) return [];
+	const wanted = new Set(conversationIds);
+	const rows = db
+		.query<{ session_file: string; parser_state: string | null }, []>(
+			`SELECT session_file, parser_state FROM file_offsets WHERE parser_state LIKE '%"agyMirror"%'`,
+		)
+		.all();
+	const matched: string[] = [];
+	for (const row of rows) {
+		if (!row.parser_state) continue;
+		try {
+			const state = JSON.parse(row.parser_state) as SessionParserState;
+			if (state.agyMirror?.conversationIds?.some(cid => wanted.has(cid))) {
+				matched.push(row.session_file);
+			}
+		} catch {
+			// Ignore malformed cursor JSON.
+		}
+	}
+	return matched;
 }
 
 /**

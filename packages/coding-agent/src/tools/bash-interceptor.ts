@@ -53,9 +53,10 @@ function compileRules(rules: BashInterceptorRule[]): CompiledRule[] {
 	return compiled;
 }
 
-/** Whether the first simple command of `command` is a session tool command. */
-function startsWithToolCommand(command: string, names: ReadonlySet<string>): boolean {
-	const first = tokenizeShellSegments(command)[0]?.[0];
+/** Whether the normalized command head (after any leading env assignments) is a mounted session tool command. */
+function isMountedToolCommand(command: string, names: ReadonlySet<string>): boolean {
+	const normalized = withoutLeadingEnvironmentAssignments(command) ?? command;
+	const first = tokenizeShellSegments(normalized)[0]?.[0];
 	return first !== undefined && names.has(first);
 }
 
@@ -66,19 +67,43 @@ function interceptionCandidates(
 	const { includePipedStdin, skipToolCommands } = options;
 	const candidates: string[] = [];
 	const hasToolCommands = skipToolCommands !== undefined && skipToolCommands.size > 0;
-	if (!hasToolCommands || !startsWithToolCommand(command, skipToolCommands)) {
+	const segments = extractFlatShellCommandSegments(command);
+	const hasMountedTool =
+		hasToolCommands &&
+		(segments.length > 0
+			? segments.some(segment => isMountedToolCommand(segment.text, skipToolCommands))
+			: isMountedToolCommand(command, skipToolCommands));
+
+	if (!hasMountedTool) {
 		candidates.push(command.trim());
 	}
-	for (const segment of extractFlatShellCommandSegments(command)) {
+
+	let nonToolRun: string[] = [];
+	const flushNonToolRun = () => {
+		if (hasMountedTool && nonToolRun.length > 1) {
+			candidates.push(nonToolRun.join("; "));
+		}
+		nonToolRun = [];
+	};
+
+	for (const segment of segments) {
+		if (hasToolCommands && isMountedToolCommand(segment.text, skipToolCommands)) {
+			flushNonToolRun();
+			continue;
+		}
 		// Dedicated-tool redirects cannot replace a downstream pipe stage reading
 		// piped stdin, so redirect rules skip `pipedStdin` segments. Unconditional
 		// tool-less policy rules still inspect piped stages.
-		if (!includePipedStdin && segment.pipedStdin) continue;
-		if (hasToolCommands && startsWithToolCommand(segment.text, skipToolCommands)) continue;
+		if (!includePipedStdin && segment.pipedStdin) {
+			flushNonToolRun();
+			continue;
+		}
 		candidates.push(segment.text);
+		nonToolRun.push(segment.text);
 		const withoutAssignments = withoutLeadingEnvironmentAssignments(segment.text);
 		if (withoutAssignments) candidates.push(withoutAssignments);
 	}
+	flushNonToolRun();
 	return candidates;
 }
 
@@ -151,7 +176,7 @@ export function bashInterception(
 		? configured.filter(rule => !rule || typeof rule.tool !== "string" || rule.tool.trim() !== "bash")
 		: configured;
 	for (const commandToCheck of rawCommand === command ? [command] : [rawCommand, command]) {
-		const leadIsToolCommand = startsWithToolCommand(commandToCheck, toolCommands);
+		const leadIsToolCommand = isMountedToolCommand(commandToCheck, toolCommands);
 		const activeRules = leadIsToolCommand
 			? rules.filter(
 					rule =>
@@ -164,7 +189,7 @@ export function bashInterception(
 			toolNames,
 			activeRules,
 			rawCommand,
-			leadIsToolCommand ? toolCommands : undefined,
+			toolCommands.size > 0 ? toolCommands : undefined,
 		);
 		if (interception.block) return interception.message ?? "Command blocked";
 	}
