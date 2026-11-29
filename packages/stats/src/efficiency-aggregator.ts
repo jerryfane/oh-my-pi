@@ -262,7 +262,7 @@ export function getEfficiencySyncStatus(database: Database): EfficiencySyncStatu
 			repo,
 			lastSyncedAt: row?.last_synced_at ?? null,
 			lastError: row?.last_error ?? null,
-			backfilled: row?.backfilled === 1,
+			backfilled: row?.backfilled === 1 && row?.checkpoint_at !== null,
 		};
 	});
 
@@ -414,7 +414,13 @@ async function fetchMergedPrPageGraphQl(
 			});
 		}
 		const hasNext = prConn.pageInfo?.hasNextPage === true;
-		const endCursor = typeof prConn.pageInfo?.endCursor === "string" ? prConn.pageInfo.endCursor : null;
+		const endCursor =
+			typeof prConn.pageInfo?.endCursor === "string" && prConn.pageInfo.endCursor.length > 0
+				? prConn.pageInfo.endCursor
+				: null;
+		if (hasNext && !endCursor) {
+			throw new Error(`GraphQL pagination for ${repo} reported hasNextPage=true without a usable endCursor`);
+		}
 		return { prs, nextCursor: hasNext ? endCursor : null };
 	} finally {
 		clearTimeout(timer);
@@ -433,7 +439,8 @@ async function syncSingleRepo(
 	// Capture the coverage checkpoint BEFORE paging so PRs merged while a long sync
 	// is still paging are never skipped by the next incremental run.
 	const coverageStartMs = Date.now();
-	const priorCheckpoint = prior?.checkpoint_at ?? prior?.last_synced_at ?? null;
+	// Only trust an explicit pre-paging checkpoint_at (never a legacy completion-time last_synced_at).
+	const priorCheckpoint = prior?.checkpoint_at ?? null;
 	// Preserve a valid checkpoint across transient failures so retries remain incremental.
 	const isIncremental = prior?.backfilled === 1 && priorCheckpoint !== null;
 	const stopBeforeMs = isIncremental ? priorCheckpoint - INCREMENTAL_OVERLAP_MS : null;
@@ -453,7 +460,8 @@ async function syncSingleRepo(
 			}
 		}
 
-		if (!res.nextCursor || res.prs.length === 0) {
+		// Follow any valid continuation cursor even if this page yielded zero rows.
+		if (!res.nextCursor) {
 			break;
 		}
 		if (seenCursors.has(res.nextCursor)) {

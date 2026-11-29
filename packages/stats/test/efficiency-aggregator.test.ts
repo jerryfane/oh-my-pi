@@ -295,6 +295,83 @@ describe("factory efficiency aggregator", () => {
 		expect(status.syncedRepoCount).toBe(1);
 		expect(status.lastSyncedAt).not.toBeNull();
 
+		// Empty page with valid continuation cursor must continue to page 2 rather than stopping early.
+		const emptyPageCursors: Array<string | null> = [];
+		const emptyPageStatus = await syncFactoryPrs({
+			repos: ["owner/empty-page"],
+			pageFetcher: async (repo, cursor) => {
+				emptyPageCursors.push(cursor);
+				if (cursor === null) {
+					return { prs: [], nextCursor: "page-2" };
+				}
+				return {
+					prs: [
+						{
+							repo,
+							number: 77,
+							title: "PR on page 2 after empty page 1",
+							mergedAt: baseTs,
+							updatedAt: baseTs,
+							additions: 12,
+							deletions: 3,
+						},
+					],
+					nextCursor: null,
+				};
+			},
+		});
+		expect(emptyPageCursors).toEqual([null, "page-2"]);
+		expect(emptyPageStatus.prCount).toBe(1);
+		expect(emptyPageStatus.syncedRepoCount).toBe(1);
+		expect(emptyPageStatus.lastSyncedAt).not.toBeNull();
+
+		// A legacy repo row without checkpoint_at must NOT be trusted for incremental cutoffs:
+		// it must force a full recovery backfill before advancing checkpoint_at.
+		db.prepare(
+			"INSERT OR REPLACE INTO factory_pr_repos (repo, last_synced_at, checkpoint_at, last_error, backfilled) VALUES (?, ?, NULL, NULL, 1)",
+		).run("owner/legacy-upgrade", Date.parse("2026-11-29T12:30:00Z"));
+		const legacyCursors: Array<string | null> = [];
+		await syncFactoryPrs({
+			repos: ["owner/legacy-upgrade"],
+			pageFetcher: async (repo, cursor) => {
+				legacyCursors.push(cursor);
+				if (cursor === null) {
+					return {
+						prs: [
+							{
+								repo,
+								number: 2,
+								title: "Merged at 12:19",
+								mergedAt: Date.parse("2026-11-29T12:19:00Z"),
+								updatedAt: Date.parse("2026-11-29T12:19:00Z"),
+								additions: 4,
+								deletions: 2,
+							},
+						],
+						nextCursor: "p2",
+					};
+				}
+				return {
+					prs: [
+						{
+							repo,
+							number: 1,
+							title: "Missed 12:16 merge on page 2",
+							mergedAt: Date.parse("2026-11-29T12:16:00Z"),
+							updatedAt: Date.parse("2026-11-29T12:16:00Z"),
+							additions: 8,
+							deletions: 1,
+						},
+					],
+					nextCursor: null,
+				};
+			},
+		});
+		expect(legacyCursors).toEqual([null, "p2"]);
+		expect(
+			db.prepare("SELECT number FROM factory_prs WHERE repo = 'owner/legacy-upgrade' AND number = 1").get(),
+		).toEqual({ number: 1 });
+
 		// Verify checkpoint_at is captured BEFORE paging (so a long sync that finishes 15m later
 		// does not skip PRs merged after page 1 was read).
 		const realNow = Date.now;

@@ -503,9 +503,9 @@ function initializeStatsDatabase(database: Database): void {
 	const factoryRepoColumns = database.query("PRAGMA table_info(factory_pr_repos)").all() as { name: string }[];
 	if (!factoryRepoColumns.some(column => column.name === "checkpoint_at")) {
 		database.run("ALTER TABLE factory_pr_repos ADD COLUMN checkpoint_at INTEGER");
-		database.run(
-			"UPDATE factory_pr_repos SET checkpoint_at = last_synced_at WHERE backfilled = 1 AND checkpoint_at IS NULL",
-		);
+		// Legacy completion timestamps cannot prove coverage of merges that landed during paging;
+		// require one recovery backfill before trusting incremental checkpoints.
+		database.run("UPDATE factory_pr_repos SET backfilled = 0 WHERE checkpoint_at IS NULL");
 	}
 	// Canonicalize any legacy mixed-case repository keys in place so SQLite primary keys stay lowercase.
 	if (database.query("SELECT 1 FROM factory_prs WHERE repo != LOWER(repo) LIMIT 1").get()) {

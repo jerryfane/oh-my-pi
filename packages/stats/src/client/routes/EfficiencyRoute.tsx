@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getEfficiencyDashboardStats, triggerEfficiencySync } from "../api";
 import { Chart, type ChartSeries, Legend } from "../charts";
 import { formatCompact, formatCost, formatInteger, formatPercent, formatRelativeTime } from "../data/formatters";
@@ -96,19 +96,29 @@ function formatKloc(loc: number): string {
 
 export function EfficiencyRoute({ active, range }: EfficiencyRouteProps) {
 	const [syncingClick, setSyncingClick] = useState(false);
-	const [syncStartedAt, setSyncStartedAt] = useState<number | null>(null);
+	const [minSyncSeq, setMinSyncSeq] = useState<number | null>(null);
 	const [syncNotice, setSyncNotice] = useState<string | null>(null);
+	const requestSeqRef = useRef(0);
 
 	// Keep the query key constant across refreshes so single-flight polling via
-	// `eff.refetch()` never aborts an in-flight slow response.
-	const eff = useQuery(["efficiency", range], ({ signal }) => getEfficiencyDashboardStats(range, signal), {
-		enabled: active,
-	});
+	// `eff.refetch()` never aborts an in-flight slow response. Stamp each GET
+	// with a monotonic sequence number at request start so a pre-POST GET that
+	// finishes after POST acknowledgement cannot settle manual sync polling early.
+	const eff = useQuery(
+		["efficiency", range],
+		async ({ signal }) => {
+			const seq = ++requestSeqRef.current;
+			const stats = await getEfficiencyDashboardStats(range, signal);
+			return { stats, seq };
+		},
+		{ enabled: active },
+	);
 	const { refetch } = eff;
 
 	const meta = rangeMeta(range);
-	const data = eff.data;
-	const waitingForSync = syncStartedAt !== null;
+	const data = eff.data?.stats ?? null;
+	const dataSeq = eff.data?.seq ?? 0;
+	const waitingForSync = minSyncSeq !== null;
 	const isSyncing = syncingClick || waitingForSync || Boolean(data?.sync.syncing);
 
 	const handleSync = useCallback(async () => {
@@ -117,15 +127,16 @@ export function EfficiencyRoute({ active, range }: EfficiencyRouteProps) {
 		try {
 			const status = await triggerEfficiencySync();
 			if (status.syncing) {
-				setSyncStartedAt(Date.now());
+				// Require a GET initiated strictly AFTER this POST acknowledgement to settle the wait.
+				setMinSyncSeq(requestSeqRef.current + 1);
 				setSyncNotice(`Syncing merged PRs for ${status.repos.length} repo(s)…`);
 			} else {
-				setSyncStartedAt(null);
+				setMinSyncSeq(null);
 				setSyncNotice(status.errors.length > 0 ? status.errors.join(" · ") : null);
 			}
 			refetch();
 		} catch (err) {
-			setSyncStartedAt(null);
+			setMinSyncSeq(null);
 			setSyncNotice(err instanceof Error ? err.message : String(err));
 		} finally {
 			setSyncingClick(false);
@@ -140,13 +151,19 @@ export function EfficiencyRoute({ active, range }: EfficiencyRouteProps) {
 		return () => clearInterval(id);
 	}, [active, waitingForSync, data?.sync.syncing, refetch]);
 
-	// Once a post-click response arrives with syncing=false, clear the wait state.
+	// If a pre-POST GET finished while waiting for a post-POST snapshot, immediately launch
+	// the post-POST GET instead of waiting for the next poll tick; only settle once a
+	// post-POST GET (`dataSeq >= minSyncSeq`) observes `syncing === false`.
 	useEffect(() => {
-		if (syncStartedAt === null || !data || data.sync.syncing || eff.refreshing) return;
-		if (eff.updatedAt === null || eff.updatedAt < syncStartedAt) return;
-		setSyncStartedAt(null);
+		if (minSyncSeq === null || eff.refreshing) return;
+		if (dataSeq < minSyncSeq) {
+			if (active && !eff.error) refetch();
+			return;
+		}
+		if (!data || data.sync.syncing) return;
+		setMinSyncSeq(null);
 		setSyncNotice(null);
-	}, [syncStartedAt, data, eff.refreshing, eff.updatedAt]);
+	}, [active, minSyncSeq, dataSeq, data, eff.refreshing, refetch]);
 
 	const series = useMemo(() => buildUtcEfficiencySeries(range, data?.timeSeries ?? []), [data, range]);
 
@@ -208,7 +225,7 @@ export function EfficiencyRoute({ active, range }: EfficiencyRouteProps) {
 			<QueryView
 				query={eff}
 				skeleton={<ChartSkeleton height={96} />}
-				isEmpty={stats => stats.overall.totalTokens === 0 && stats.overall.mergedPrs === 0}
+				isEmpty={({ stats }) => stats.overall.totalTokens === 0 && stats.overall.mergedPrs === 0}
 				empty={
 					<Card>
 						<EmptyState
@@ -218,7 +235,7 @@ export function EfficiencyRoute({ active, range }: EfficiencyRouteProps) {
 					</Card>
 				}
 			>
-				{({ overall, buckets, byRepo, sync }) => (
+				{({ stats: { overall, buckets, byRepo, sync } }) => (
 					<>
 						<div data-stale={eff.stale}>
 							<StatGrid min={175}>
