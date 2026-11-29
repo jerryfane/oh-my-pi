@@ -482,7 +482,112 @@ function initializeStatsDatabase(database: Database): void {
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_tool_requested ON tool_approvals(tool_name, requested_at);
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_call ON tool_approvals(tool_call_id);
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_requested ON tool_approvals(requested_at);
+		CREATE INDEX IF NOT EXISTS idx_tool_calls_wait_lookup ON tool_calls(session_file, entry_id) WHERE tool_name = 'wait';
+
+		CREATE TABLE IF NOT EXISTS factory_prs (
+			repo TEXT NOT NULL,
+			number INTEGER NOT NULL,
+			title TEXT NOT NULL,
+			merged_at INTEGER NOT NULL,
+			merged_date TEXT NOT NULL,
+			additions INTEGER NOT NULL DEFAULT 0,
+			deletions INTEGER NOT NULL DEFAULT 0,
+			author TEXT,
+			url TEXT,
+			synced_at INTEGER NOT NULL,
+			PRIMARY KEY (repo, number)
+		);
+		CREATE INDEX IF NOT EXISTS idx_factory_prs_merged_at ON factory_prs(merged_at);
+
+		CREATE TABLE IF NOT EXISTS factory_pr_repos (
+			repo TEXT PRIMARY KEY,
+			last_synced_at INTEGER,
+			checkpoint_at INTEGER,
+			last_error TEXT,
+			backfilled INTEGER NOT NULL DEFAULT 0
+		);
 	`);
+
+	const factoryRepoColumns = database.query("PRAGMA table_info(factory_pr_repos)").all() as { name: string }[];
+	if (!factoryRepoColumns.some(column => column.name === "checkpoint_at")) {
+		database.run("ALTER TABLE factory_pr_repos ADD COLUMN checkpoint_at INTEGER");
+	}
+	// One-time invalidation of any pre-migration checkpoints (both missing checkpoint_at
+	// and completion-time timestamps copied by earlier builds) so upgraded DBs perform
+	// one recovery backfill before trusting incremental checkpoints.
+	const checkpointMigrated = database.query("SELECT 1 FROM meta WHERE key = 'factory_pr_checkpoint_v1'").get();
+	if (!checkpointMigrated) {
+		database.transaction(() => {
+			database.run("UPDATE factory_pr_repos SET checkpoint_at = NULL, backfilled = 0");
+			database.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('factory_pr_checkpoint_v1', '1')");
+		})();
+	}
+	// Canonicalize any legacy mixed-case repository keys in place so SQLite primary keys stay lowercase.
+	if (database.query("SELECT 1 FROM factory_prs WHERE repo != LOWER(repo) LIMIT 1").get()) {
+		database.transaction(() => {
+			database.run(`
+				CREATE TEMP TABLE _factory_prs_canon AS
+				WITH ranked AS (
+					SELECT
+						LOWER(repo) AS repo,
+						number,
+						title,
+						merged_at,
+						merged_date,
+						additions,
+						deletions,
+						author,
+						url,
+						synced_at,
+						ROW_NUMBER() OVER (
+							PARTITION BY LOWER(repo), number
+							ORDER BY synced_at DESC, merged_at DESC, rowid DESC
+						) AS rn
+					FROM factory_prs
+				)
+				SELECT repo, number, title, merged_at, merged_date, additions, deletions, author, url, synced_at
+				FROM ranked
+				WHERE rn = 1
+			`);
+			database.run("DELETE FROM factory_prs");
+			database.run(`
+				INSERT INTO factory_prs (repo, number, title, merged_at, merged_date, additions, deletions, author, url, synced_at)
+				SELECT repo, number, title, merged_at, merged_date, additions, deletions, author, url, synced_at
+				FROM _factory_prs_canon
+			`);
+			database.run("DROP TABLE _factory_prs_canon");
+		})();
+	}
+	if (database.query("SELECT 1 FROM factory_pr_repos WHERE repo != LOWER(repo) LIMIT 1").get()) {
+		database.transaction(() => {
+			database.run(`
+				CREATE TEMP TABLE _factory_pr_repos_canon AS
+				WITH ranked AS (
+					SELECT
+						LOWER(repo) AS repo,
+						last_synced_at,
+						checkpoint_at,
+						last_error,
+						backfilled,
+						ROW_NUMBER() OVER (
+							PARTITION BY LOWER(repo)
+							ORDER BY COALESCE(last_synced_at, -1) DESC, rowid DESC
+						) AS rn
+					FROM factory_pr_repos
+				)
+				SELECT repo, last_synced_at, checkpoint_at, last_error, backfilled
+				FROM ranked
+				WHERE rn = 1
+			`);
+			database.run("DELETE FROM factory_pr_repos");
+			database.run(`
+				INSERT INTO factory_pr_repos (repo, last_synced_at, checkpoint_at, last_error, backfilled)
+				SELECT repo, last_synced_at, checkpoint_at, last_error, backfilled
+				FROM _factory_pr_repos_canon
+			`);
+			database.run("DROP TABLE _factory_pr_repos_canon");
+		})();
+	}
 
 	const offsetColumns = database.query("PRAGMA table_info(file_offsets)").all() as { name: string }[];
 	if (!offsetColumns.some(column => column.name === "parser_state")) {
