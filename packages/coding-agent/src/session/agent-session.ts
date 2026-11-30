@@ -275,7 +275,7 @@ import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { SessionSecrets } from "../secrets/session-secrets";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
@@ -291,6 +291,8 @@ import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text"
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { topicBoardForTurn } from "../topics/board";
 import { SessionTopics, type TopicsHost } from "../topics/host";
+import { topicsRegistry } from "../topics/workers";
+import type { VibeOwnerScope } from "../vibe/runtime";
 import { resolveApproval } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
@@ -4270,15 +4272,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * The transition also abandons an open run: nothing left can resume it, and the
 	 * transcript it belonged to is being replaced, so it closes without `agent_end`.
 	 */
-	#cancelOwnAsyncJobs(reason?: unknown): void {
+	/** Owner scope of this top-level session's topics in {@link topicsRegistry}, or `undefined` for subagents. */
+	#topicsScope(sessionId?: string | null, sessionFile?: string | null): VibeOwnerScope | undefined {
+		if (this.#agentKind !== "main") return undefined;
+		const parentSessionId = sessionId ?? this.sessionManager.getSessionId();
+		if (!parentSessionId) return undefined;
+		const resolvedFile = sessionFile === undefined ? (this.sessionFile ?? null) : sessionFile;
+		return {
+			ownerId: this.#agentId ?? MAIN_AGENT_ID,
+			parentSessionId,
+			parentSessionFile: resolvedFile ? path.resolve(resolvedFile) : null,
+		};
+	}
+
+	/**
+	 * Detach the outgoing session's live topics from {@link topicsRegistry} and `AgentRegistry`
+	 * without tombstoning their persisted transcripts, and clear the cached restore marker so
+	 * switching back rehydrates cleanly without `blockedByCollision`.
+	 */
+	async #suspendTopicsScope(sessionId?: string | null, sessionFile?: string | null): Promise<void> {
+		this.#topics?.resetRestored();
+		const scope = this.#topicsScope(sessionId, sessionFile);
+		if (!scope) return;
+		await topicsRegistry().suspendScope(scope, this.#asyncJobManager);
+	}
+
+	#cancelOwnAsyncJobs(reason?: unknown, options?: { preserveTopics?: boolean }): void {
 		if (this.#runActive) this.#closeRun();
 		if (!this.#agentId) return;
 		releaseCompletionHandles(this.#agentId);
 		releaseJudgmentBatches(this.#agentId);
 		WorkPoolRegistry.global().releaseOwner(this.#agentId);
 		const manager = this.#asyncJobManager;
-		manager?.cancelAll({ ownerId: this.#agentId }, reason);
-		manager?.evictCompletedJobs({ ownerId: this.#agentId });
+		const topicScope = options?.preserveTopics ? this.#topicsScope() : undefined;
+		const excludeJobIds = topicScope ? topicsRegistry().jobIds(topicScope) : undefined;
+		const filter = excludeJobIds?.length ? { ownerId: this.#agentId, excludeJobIds } : { ownerId: this.#agentId };
+		manager?.cancelAll(filter, reason);
+		manager?.evictCompletedJobs(filter);
 		// Invalidate this owner's in-flight/drained deliveries and open notify
 		// channels against the new generation, then drop any follow-up already
 		// queued, so a prior session's background job cannot inject into the next
@@ -7704,6 +7734,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// subagent session dispose (e.g. `release({ tombstone: true })` during an
 		// explicit hard kill) leaves `#ownedAsyncJobManager` undefined and must
 		// propagate a generic cancellation so its nested children stay terminal.
+		await this.#suspendTopicsScope();
 		this.#cancelOwnAsyncJobs(manager ? ASYNC_JOB_MANAGER_SHUTDOWN_REASON : undefined);
 		if (!manager) return;
 
@@ -8154,7 +8185,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		//     (mirrors newSession()).
 		this.#promptGeneration++;
 		await this.#cancelPostPromptTasks();
-		this.#cancelOwnAsyncJobs();
+		// Topics belong to the session rather than the cleared Inbox conversation (their
+		// results never deliver into Inbox; unadmitted seeded launches are already aborted
+		// by `this.#epochs.end()`). Keep live background topic turns running across `/clear`.
+		this.#cancelOwnAsyncJobs(undefined, { preserveTopics: true });
 
 		// Drop the conversation: messages, queued steers/follow-ups, pending tool
 		// calls, and error state. agent.reset() keeps the model and system prompt.
@@ -13799,7 +13833,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async abortForRewind(): Promise<void> {
 		await this.withQueueDrainPaused(async () => {
 			await this.abort({ reason: USER_INTERRUPT_LABEL });
-			this.#cancelOwnAsyncJobs();
+			this.#cancelOwnAsyncJobs(undefined, { preserveTopics: true });
 			await Promise.all([
 				this.waitForIdle(),
 				this.waitForAdmittedSubmissions(),
@@ -13982,6 +14016,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.sessionId !== undefined) {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
+		const previousSessionId = this.sessionManager.getSessionId();
 		const previousSessionFile = this.sessionFile;
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
@@ -13999,6 +14034,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
 		await this.abort();
+		await this.#suspendTopicsScope(previousSessionId, previousSessionFile);
 		this.#cancelOwnAsyncJobs();
 		this.#closeAllProviderSessions("new session");
 		await this.#bash.flushPending();
@@ -14223,6 +14259,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#bash.markSessionTransition(bashTransition);
 			this.#bash.finishSessionTransition(bashTransition, true);
+			await this.#suspendTopicsScope(previousSessionId, previousSessionFile);
 			// The fork clones the transcript and keeps this recovery state running
 			// under a fresh id, so the work already produced is still this session's.
 			this.#recovery.reanchorServedAttribution(previousSessionId);
@@ -16047,7 +16084,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// results would otherwise land in the resumed transcript. Cancelled after the cwd and
 			// model checks, so a rejected switch keeps them, and before hooks hear of the switch,
 			// so jobs they start belong to the resumed session. Deliveries are held until now.
-			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
+			if (switchingToDifferentSession) {
+				await this.#suspendTopicsScope(previousSessionState.sessionId, previousSessionFile);
+				this.#cancelOwnAsyncJobs();
+			}
 
 			this.#reseedCostGate();
 			await this.#secrets.load(
@@ -16376,6 +16416,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		leafId: string | null,
 		options: { trigger: SessionForkTrigger; copyArtifacts?: boolean; requireIdleFor?: string },
 	): Promise<boolean> {
+		const previousSessionId = this.sessionManager.getSessionId();
 		const previousSessionFile = this.sessionFile;
 		const requireIdleFor = options.requireIdleFor;
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
@@ -16414,6 +16455,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#usagePreflightReadyForNextModelCall = false;
 
 		const bashTransition = this.#bash.beginSessionTransition();
+		await this.#suspendTopicsScope(previousSessionId, previousSessionFile);
 		this.#cancelOwnAsyncJobs();
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();
@@ -16565,6 +16607,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#bash.flushPending();
 		await this.sessionManager.flush();
 		const bashTransition = this.#bash.beginSessionTransition();
+		await this.#suspendTopicsScope(sessionId, previousSessionFile);
 		this.#cancelOwnAsyncJobs();
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();
