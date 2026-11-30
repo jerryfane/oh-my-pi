@@ -518,6 +518,12 @@ export interface ExecutorOptions {
 	/** Topic board sent ahead of the first prompt (topic workers; see {@link PromptOptions.topicBoard}). */
 	topicBoard?: string;
 	/**
+	 * Keep this spawn on OMP's native in-process executor (never route to external `agy -p`).
+	 * Set for persistent registry workers (`VibeSessionRegistry` / Topics) whose transcripts
+	 * require native `session_init` rehydration and follow-up turn features (`topicBoard`, etc.).
+	 */
+	disableAgySubagent?: boolean;
+	/**
 	 * Told once how the first prompt's request went ({@link watchFirstTurn}): started once the provider answers it,
 	 * else why it did not start.
 	 */

@@ -485,6 +485,7 @@ import { cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import { topicsHostFactory } from "./topics/host";
 import { TopicSuggestTool } from "./topics/suggest-tool";
+import { topicsRegistry } from "./topics/workers";
 import {
 	cfgImagesNoAutoResize,
 	cfgImagesBlockImages,
@@ -6603,6 +6604,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							getActiveModelString,
 						};
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
+						const topics = topicsRegistry();
+						await topics.suspendScope(topics.ownerScope(vibeParentSession), scopedAsyncJobManager);
 						await AgentLifecycleManager.global().dispose();
 					}
 					await originalDispose(disposeOptions);

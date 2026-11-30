@@ -226,8 +226,8 @@ function serveManager(
 		availableSlots: manager => manager.availableSlots,
 		latestGeneration: manager => manager.latestGeneration,
 		retireShellJob: (manager, id, generation) => manager.retireShellJob(id, generation),
-		closeOwnerJobs: (manager, ownerId, lifecycle, reason) =>
-			manager.closeOwnerJobs(ownerId, lifecycle, fromWireReason(reason)),
+		closeOwnerJobs: (manager, ownerId, lifecycle, reason, excludeJobIds) =>
+			manager.closeOwnerJobs(ownerId, lifecycle, fromWireReason(reason), excludeJobIds),
 		notifyJob: (manager, batch) => manager.notifyJob(batch),
 		listOutputs: (manager, id, generation) => {
 			const job = manager.getJob(id);

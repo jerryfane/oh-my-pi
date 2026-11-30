@@ -155,7 +155,10 @@ export type AsyncJobManagerProtocol = {
 	latestGeneration: RpcMethod<[], number>;
 	retireShellJob: RpcMethod<[id: string, generation: number], boolean>;
 	notifyJob: RpcMethod<[batch: JobNotify], void>;
-	closeOwnerJobs: RpcMethod<[ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown], void>;
+	closeOwnerJobs: RpcMethod<
+		[ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown, excludeJobIds?: readonly string[]],
+		void
+	>;
 	listOutputs: RpcMethod<[id: string, generation: number], readonly JobOutputStreamInfo[] | undefined>;
 	readOutputLines: RpcMethod<
 		[id: string, stream: number, request: JobOutputReadRequest, generation: number],
