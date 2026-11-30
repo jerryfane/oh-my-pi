@@ -72,12 +72,18 @@ let globalTopics: VibeSessionRegistry | undefined;
 
 /** The process-global registry of owner-facing topic workers, run under {@link TOPICS_POLICY}. */
 export function topicsRegistry(): VibeSessionRegistry {
-	globalTopics ??= new VibeSessionRegistry(TOPICS_POLICY);
+	if (!globalTopics) {
+		globalTopics = new VibeSessionRegistry(TOPICS_POLICY);
+		if (TOPICS_POLICY.scope) VibeSessionRegistry.registerScoped(TOPICS_POLICY.scope, globalTopics);
+	}
 	return globalTopics;
 }
 
 /** Drop the topics registry, as a process restart would. Test-only. */
 export function resetTopicsRegistryForTests(): void {
+	if (globalTopics && TOPICS_POLICY.scope) {
+		VibeSessionRegistry.unregisterScoped(TOPICS_POLICY.scope, globalTopics);
+	}
 	globalTopics = undefined;
 }
 

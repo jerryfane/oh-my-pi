@@ -349,6 +349,7 @@ export function resolveAgySubagentConfig(options: ExecutorOptions): AgySubagentC
 	if (options.restrictToolNames === true) return undefined;
 	if (options.customTools !== undefined && options.customTools.length > 0) return undefined;
 	if (options.workPoolYieldItems !== undefined && options.workPoolYieldItems.length > 0) return undefined;
+	if (options.disableAgySubagent === true) return undefined;
 	if (options.topicBoard !== undefined) return undefined;
 	if (options.launchPreamble !== undefined) return undefined;
 	if (options.launchSignal !== undefined) return undefined;

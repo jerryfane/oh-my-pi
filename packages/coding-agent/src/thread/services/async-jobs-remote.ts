@@ -401,8 +401,13 @@ export class RemoteAsyncJobManager
 		this.#remote.callSync("cancelAll", filter, toWireReason(reason));
 	}
 
-	closeOwnerJobs(ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown): void {
-		this.#remote.callSync("closeOwnerJobs", ownerId, lifecycle, toWireReason(reason));
+	closeOwnerJobs(
+		ownerId: string,
+		lifecycle: "interactive" | "externalHost",
+		reason?: unknown,
+		excludeJobIds?: readonly string[],
+	): void {
+		this.#remote.callSync("closeOwnerJobs", ownerId, lifecycle, toWireReason(reason), excludeJobIds);
 	}
 
 	outputsFor(id: string, generation: number): JobOutputSet {
