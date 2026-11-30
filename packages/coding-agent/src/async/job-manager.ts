@@ -359,6 +359,8 @@ export interface AsyncJobRegisterOptions {
  */
 export interface AsyncJobFilter {
 	ownerId: string | undefined;
+	/** Job ids to exclude from matching (e.g. independent topic turns preserved across Inbox `/clear`). */
+	excludeJobIds?: readonly string[];
 }
 
 /** What a job body receives from {@link AsyncJobManagerApi.register}. */
@@ -544,9 +546,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	#filterJobs(jobs: Iterable<AsyncJob>, filter?: AsyncJobFilter): AsyncJob[] {
 		if (!filter) return Array.from(jobs);
+		const excluded = filter.excludeJobIds?.length ? new Set(filter.excludeJobIds) : undefined;
 		const out: AsyncJob[] = [];
 		for (const job of jobs) {
-			if (job.ownerId === filter.ownerId) out.push(job);
+			if (job.ownerId !== filter.ownerId) continue;
+			if (excluded?.has(job.id)) continue;
+			out.push(job);
 		}
 		return out;
 	}
@@ -791,7 +796,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	cancel(id: string, filter?: AsyncJobFilter): boolean {
 		const job = this.#jobs.get(id);
 		if (!job) return false;
-		if (filter && job.ownerId !== filter.ownerId) return false;
+		if (filter && (job.ownerId !== filter.ownerId || filter.excludeJobIds?.includes(id))) return false;
 		if (job.status !== "running") return false;
 		job.status = "cancelled";
 		job.abortController.abort();
@@ -995,13 +1000,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	getEvictedJob(id: string, filter?: AsyncJobFilter): EvictedJob | undefined {
 		const record = this.#evicted.get(id);
-		if (!record || (filter?.ownerId !== undefined && record.ownerId !== filter.ownerId)) return undefined;
+		if (!record) return undefined;
+		if (filter?.ownerId !== undefined && record.ownerId !== filter.ownerId) return undefined;
+		if (filter?.excludeJobIds?.includes(id)) return undefined;
 		return record;
 	}
 
 	getEvictedJobs(filter?: AsyncJobFilter): EvictedJob[] {
 		const records = [...this.#evicted.values()].reverse();
-		return filter?.ownerId === undefined ? records : records.filter(record => record.ownerId === filter.ownerId);
+		const excluded = filter?.excludeJobIds?.length ? new Set(filter.excludeJobIds) : undefined;
+		return records.filter(
+			record => (filter?.ownerId === undefined || record.ownerId === filter.ownerId) && !excluded?.has(record.id),
+		);
 	}
 
 	async waitForAll(): Promise<void> {

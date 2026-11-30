@@ -221,7 +221,10 @@ export function createTopicsHost(session: ToolSession, options: TopicsHostOption
 		}
 	};
 	const notInThisInbox = (suggestionId: string): TopicsError =>
-		new TopicsError("suggestion_not_found", `Suggestion ${suggestionId} belongs to an Inbox session that is no longer open.`);
+		new TopicsError(
+			"suggestion_not_found",
+			`Suggestion ${suggestionId} belongs to an Inbox session that is no longer open.`,
+		);
 	/** The in-flight operation on `suggestionId` in this epoch; one of an aborted epoch is dead and ignored. */
 	const inFlight = <T>(map: Map<string, InFlight<T>>, { epoch }: Admission, suggestionId: string) => {
 		const running = map.get(suggestionId);
@@ -239,7 +242,11 @@ export function createTopicsHost(session: ToolSession, options: TopicsHostOption
 			unsaved.filter(entry => entry.epochId === epochId).map(entry => entry.suggestion),
 		);
 	/** Whether `suggestion` is offered for acceptance: open, not being accepted here, and all its messages eligible. */
-	const offered = (suggestion: FoldedSuggestion, eligible: ReadonlySet<string>, epochId: number | undefined): boolean =>
+	const offered = (
+		suggestion: FoldedSuggestion,
+		eligible: ReadonlySet<string>,
+		epochId: number | undefined,
+	): boolean =>
 		suggestion.state === "open" &&
 		accepting.get(suggestion.id)?.epochId !== epochId &&
 		suggestion.messageIds.every(id => eligible.has(id));
@@ -692,6 +699,11 @@ export class SessionTopics {
 	constructor(create: () => TopicsHost, addDisposer: (dispose: () => void) => void) {
 		this.#create = create;
 		this.#addDisposer = addDisposer;
+	}
+
+	/** Forget the last restored parent session so the next {@link host} call rehydrates from disk. */
+	resetRestored(): void {
+		this.#restoredFor = undefined;
 	}
 
 	/** The host, with the topics of `sessionFile` restored. */
