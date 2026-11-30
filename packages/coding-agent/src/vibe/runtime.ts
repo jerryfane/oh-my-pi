@@ -300,12 +300,33 @@ export class VibeTurnError extends Error {}
  */
 export class VibeSessionRegistry {
 	static #global: VibeSessionRegistry | undefined;
+	static readonly #scoped = new Map<string, VibeSessionRegistry>();
 
 	static global(): VibeSessionRegistry {
 		if (!VibeSessionRegistry.#global) {
 			VibeSessionRegistry.#global = new VibeSessionRegistry();
 		}
 		return VibeSessionRegistry.#global;
+	}
+
+	/** Register a process-global scoped worker registry (e.g. topics) so shared telemetry sees its workers. */
+	static registerScoped(scope: string, registry: VibeSessionRegistry): void {
+		VibeSessionRegistry.#scoped.set(scope, registry);
+	}
+
+	/** Unregister a scoped worker registry (test resets). */
+	static unregisterScoped(scope: string, registry?: VibeSessionRegistry): void {
+		if (registry === undefined || VibeSessionRegistry.#scoped.get(scope) === registry) {
+			VibeSessionRegistry.#scoped.delete(scope);
+		}
+	}
+
+	/** Every currently instantiated process-global worker registry (default Vibe + registered scopes). */
+	static activeRegistries(): VibeSessionRegistry[] {
+		const registries: VibeSessionRegistry[] = [];
+		if (VibeSessionRegistry.#global) registries.push(VibeSessionRegistry.#global);
+		for (const registry of VibeSessionRegistry.#scoped.values()) registries.push(registry);
+		return registries;
 	}
 
 	/** Reset the global registry. Test-only. */
@@ -663,6 +684,17 @@ export class VibeSessionRegistry {
 		const ids: string[] = [];
 		for (const record of this.#records.values()) {
 			if (record.ownerId === ownerId && record.state !== "dead") ids.push(record.id);
+		}
+		return ids;
+	}
+
+	/** Async job ids of active or latest-settled turns belonging to `scope`. */
+	jobIds(scope: VibeOwnerScope): string[] {
+		const ids: string[] = [];
+		for (const record of this.#records.values()) {
+			if (!matchesScope(record, scope)) continue;
+			if (record.turn?.jobId) ids.push(record.turn.jobId);
+			if (record.lastJobId) ids.push(record.lastJobId);
 		}
 		return ids;
 	}
@@ -1733,6 +1765,7 @@ export class VibeSessionRegistry {
 				? agentAccountPools[record.agent.name]
 				: undefined,
 			keepAlive: true,
+			disableAgySubagent: true,
 		};
 	}
 
@@ -2038,8 +2071,13 @@ export class VibeSessionRegistry {
  * computed identically to the main session's rate.
  */
 export function aggregateVibeWorkerTokensPerSecond(ownerId: string): number | null {
-	const ids = VibeSessionRegistry.global().listIdsByOwner(ownerId);
-	if (ids.length === 0) return null;
+	const ids = new Set<string>();
+	for (const workerRegistry of VibeSessionRegistry.activeRegistries()) {
+		for (const id of workerRegistry.listIdsByOwner(ownerId)) {
+			ids.add(id);
+		}
+	}
+	if (ids.size === 0) return null;
 	let total = 0;
 	let any = false;
 	const registry = AgentRegistry.global();
