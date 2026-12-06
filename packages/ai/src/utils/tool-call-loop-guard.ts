@@ -314,7 +314,6 @@ export class ToolCallLoopGuard {
 			return this.#detection("unresolved_tool_call", last.call, last.canonicalArgs, this.#unresolvedCount, turn);
 		}
 		if (this.#count >= this.#threshold) {
-			this.#activeCycle = undefined;
 			const report = serializedCalls.find(entry => !this.#isExemptCall(entry.call, turn.toolResults)) ?? serializedCalls[0]!;
 			return this.#detection("repeated_tool_call", report.call, report.canonicalArgs, this.#count, turn);
 		}
