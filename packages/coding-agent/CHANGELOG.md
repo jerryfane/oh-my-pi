@@ -510,6 +510,10 @@
 
 ## [19.4.0] - 2026-11-30
 
+### Added
+
+- Added an SDK and task-executor spawn depth (createAgentSession spawnDepth, ExecutorOptions spawnDepth/parentSpawnDepth) that limits subagent nesting separately from task depth; a subagent started with a reset spawn depth keeps the full task.maxRecursionDepth budget, including after it is parked and revived.
+- Added topic suggestions for the Inbox with topics enabled: the topic_suggest tool, RPC/control commands topics_accept_suggestion, topics_dismiss_suggestion and topics_organise, topics_new seedMessageIds, open suggestions in topics_list, and a machine-readable code on topics refusals.
 ### Breaking Changes
 
 - System prompt overrides and command templates now use Jinja-style syntax. Plain `{{ variable }}` placeholders and `$1` arguments still work. To migrate Handlebars blocks and helpers, see the system prompt customization guide.
@@ -1070,6 +1074,7 @@
 
 ### Fixed
 
+- Fixed the topics host control socket silently failing when `$XDG_RUNTIME_DIR` (or the temp dir) is too long for a Unix socket path: omp now creates nothing, shows one startup notice with the path size and limit, and keeps topics working without host control. Every other control-socket startup failure shows the same notice instead of aborting interactive startup, and a relative runtime dir is resolved to an absolute path.
 - Fixed MCP resource links and binary resources so they remain accessible as readable files or inline content rather than being dropped or shown only as placeholders.
 - Fixed commit drafts after pre-commit hooks and partial prior commits so the index, diff, selected blocks, amended parent, review files, and generated summaries remain accurate.
 - Fixed automatic Hindsight and Mnemopi retention during runs with async work, subagents, or peer messages, preventing duplicate or overlapping retention.

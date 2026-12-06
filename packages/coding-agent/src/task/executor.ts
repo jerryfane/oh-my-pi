@@ -46,7 +46,6 @@ import {
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
 	resolveModelOverride,
-	resolveModelOverrideWithAuthFallback,
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import {
@@ -99,6 +98,7 @@ import type { AgentSessionDisposeOptions } from "../session/agent-session-types"
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import type { AuthStorage } from "../session/auth-storage";
+import { type FirstTurnOutcome, type TranscriptPreamble, watchFirstTurn } from "../session/inbox-epoch";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
@@ -142,11 +142,13 @@ import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
+import { resolveSubagentStartModel } from "./subagent-start-model";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
 import {
 	type AgentDefinition,
+	canSpawnAtDepth,
 	MAX_OUTPUT_BYTES,
 	MAX_OUTPUT_LINES,
 	TASK_SUBAGENT_EVENT_CHANNEL,
@@ -316,7 +318,7 @@ const monitoredEventTypes = new Set<MonitoredEvent["type"]>([
 const isMonitoredEvent = (event: AgentSessionEvent): event is MonitoredEvent =>
 	monitoredEventTypes.has(event.type as MonitoredEvent["type"]);
 
-function normalizeModelPatterns(value: string | string[] | undefined): string[] {
+export function normalizeModelPatterns(value: string | string[] | undefined): string[] {
 	if (!value) return [];
 	if (Array.isArray(value)) {
 		return value.map(entry => entry.trim()).filter(Boolean);
@@ -497,6 +499,25 @@ export interface ExecutorOptions {
 	 * the previous one was delivered. Absent for a single-prompt assignment.
 	 */
 	steps?: string[];
+	/** Topic board sent ahead of the first prompt (topic workers; see {@link PromptOptions.topicBoard}). */
+	topicBoard?: string;
+	/**
+	 * Told once how the first prompt's request went ({@link watchFirstTurn}): started once the provider answers it,
+	 * else why it did not start.
+	 */
+	onFirstTurn?: (outcome: FirstTurnOutcome) => void;
+	/**
+	 * The parent transcript this launch is bound to (its epoch signal): until the child admits its first prompt,
+	 * its abort cancels the run, and nothing of the launch (`session_init`, the prompt) is saved or sent after it.
+	 */
+	launchSignal?: AbortSignal;
+	/**
+	 * Text put ahead of {@link task} in the first prompt only (a topic's seed), and only when that prompt is admitted
+	 * (with {@link launchSignal}; see {@link PromptOptions.transcriptPreamble}): never in the run's metadata
+	 * (`session_init`, its task, progress) nor in what prompt setup reads (auto-thinking, hooks, mentions), so a
+	 * launch refused before its first prompt is admitted keeps none of it.
+	 */
+	launchPreamble?: TranscriptPreamble;
 	assignment?: string;
 	/** Shared background from the task call (`task.batch`), rendered into the subagent's system prompt. */
 	context?: string;
@@ -567,6 +588,13 @@ export interface ExecutorOptions {
 	outputSchemaOverridesAgent?: boolean;
 	/** Parent task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
+	/** Parent spawn depth (see {@link ToolSession.spawnDepth}); defaults to {@link taskDepth}. */
+	parentSpawnDepth?: number;
+	/**
+	 * Spawn depth the child runs at; it gates the child's spawn capacity (`task.maxRecursionDepth`)
+	 * and its descendants count up from it. Defaults to the parent's spawn depth + 1.
+	 */
+	spawnDepth?: number;
 	/**
 	 * Override the `task.maxRuntimeMs` wall-clock cap for this run. When provided
 	 * it wins over the settings value; `0` disables the per-subagent wall-clock
@@ -3042,9 +3070,20 @@ async function driveSessionToResult(
 		steps?: StepProgress;
 		/** Where what each prompt before the last delivered goes; unset, the reports go nowhere. */
 		stepReports?: StepReportRoute;
+		/** Topic board for the initial prompt; see {@link PromptOptions.topicBoard}. */
+		topicBoard?: string;
+		/** Called once the session admits the initial prompt. */
+		onFirstPromptAdmitted?: () => void;
+		/** Told how the initial prompt's request went (see {@link ExecutorOptions.onFirstTurn}). */
+		onFirstTurn?: (outcome: FirstTurnOutcome) => void;
+		/** The initial prompt's transcript signal (see {@link PromptOptions.transcriptSignal}). */
+		launchSignal?: AbortSignal;
+		/** Put ahead of `task` in the initial prompt only (see {@link ExecutorOptions.launchPreamble}). */
+		launchPreamble?: TranscriptPreamble;
 	} = {},
 ): Promise<DriveOutcome> {
-	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports } = options;
+	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports, topicBoard, onFirstPromptAdmitted, launchSignal } =
+		options;
 	const structured = options.structured !== false;
 	const abortSignal = monitor.abortSignal;
 	let exitCode = 0;
@@ -3132,7 +3171,8 @@ async function driveSessionToResult(
 	try {
 		if (steps && !restore) recordStepsSent(session.sessionManager, steps.sent, steps.prompts);
 		monitor.holdForSteps(steps !== undefined && steps.sent < steps.prompts.length);
-		await runTurn(async () => {
+		const firstTurn = watchFirstTurn(session, abortSignal, options.onFirstTurn);
+		const initialTurn = runTurn(async () => {
 			// An IRC wake may own the session when this turn dispatches. Its prompt
 			// wins the race and this prompt throws AgentBusyError; back off through
 			// the caller hook and retry. Bounded so a wedged worker still resolves
@@ -3141,7 +3181,19 @@ async function driveSessionToResult(
 			for (;;) {
 				try {
 					if (restore) await awaitAbortable(session.restoreInterruptedTurn(continuing));
-					else await dispatchPrompt(task, { attribution: "agent", solutionSpace }, "initial prompt");
+					else
+						await dispatchPrompt(
+							task,
+							{
+								attribution: "agent",
+								solutionSpace,
+								topicBoard,
+								onPromptAdmitted: onFirstPromptAdmitted,
+								transcriptSignal: launchSignal,
+								transcriptPreamble: options.launchPreamble,
+							},
+							"initial prompt",
+						);
 					return;
 				} catch (error) {
 					promptAttempts++;
@@ -3150,6 +3202,7 @@ async function driveSessionToResult(
 				}
 			}
 		});
+		await firstTurn(initialTurn);
 
 		// The forced final turn must answer through `yield`, or with no tools at all.
 		const reminderToolChoice = structured ? buildNamedToolChoice("yield", session.model) : "none";
@@ -4474,6 +4527,8 @@ export interface FollowUpTurnOptions {
 	agent: AgentDefinition;
 	/** The follow-up message; sent as the turn's user prompt (with {@link restore}, only the run's label). */
 	message: string;
+	/** Topic board sent ahead of the follow-up prompt (topic workers; see {@link PromptOptions.topicBoard}). */
+	topicBoard?: string;
 	/**
 	 * Go on with the turn the previous process left unfinished instead of sending
 	 * `message` (`omp --restore`: {@link AgentSession.restoreInterruptedTurn}).
@@ -4694,6 +4749,7 @@ async function driveFollowUpTurn(
 				continuing: options.continuing,
 				steps: options.steps,
 				stepReports: parentId ? { from: id, to: parentId } : undefined,
+				topicBoard: options.topicBoard,
 				onPromptBusy: async () => {
 					attemptUnsubscribe();
 					logger.debug("Subagent follow-up lost the prompt race to an IRC wake; backing off", { id });
@@ -5213,7 +5269,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	let firstChatDispatchAt: number | undefined;
 
 	// Check if already aborted
-	if (signal?.aborted) {
+	if (signal?.aborted || options.launchSignal?.aborted) {
 		return {
 			index,
 			id,
@@ -5283,8 +5339,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
 	const parentDepth = options.taskDepth ?? 0;
 	const childDepth = parentDepth + 1;
+	const childSpawnDepth = options.spawnDepth ?? (options.parentSpawnDepth ?? parentDepth) + 1;
 	const restrictToolNames = options.restrictToolNames === true;
-	const atMaxDepth = maxRecursionDepth >= 0 && childDepth >= maxRecursionDepth;
+	const atMaxDepth = !canSpawnAtDepth(maxRecursionDepth, childSpawnDepth);
 
 	// Add tools if specified. Unstructured runs never get `yield`, even when
 	// the frontmatter lists it.
@@ -5366,6 +5423,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		softRequestBudgetNotice,
 		maxRuntimeMs,
 		completionProbe,
+	});
+	// Bound to the parent's transcript until the child admits its first prompt: its replacement cancels the launch.
+	const launchBound = new AbortController();
+	options.launchSignal?.addEventListener("abort", () => monitor.requestAbort("signal"), {
+		once: true,
+		signal: launchBound.signal,
 	});
 	const progress = monitor.progress;
 	let unsubscribe: (() => void) | null = null;
@@ -5452,13 +5515,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (options.perCallModelGrants) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 			}
-			const allowedProvider = cfgOffline.get(settings)
-				? (options.parentActiveProvider ??
-					(options.parentActiveModelPattern
-						? resolveModelOverride([options.parentActiveModelPattern], modelRegistry, settings).model?.provider
-						: undefined) ??
-					null)
-				: undefined;
 			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
 			const inheritedRetryFallbackChain =
 				configuredModelPatterns.length === 1
@@ -5469,20 +5525,24 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						)
 					: undefined;
 			const {
-				model,
-				thinkingLevel: resolvedThinkingLevel,
-				explicitThinkingLevel,
-				authFallbackUsed,
-				warning: modelResolutionWarning,
+				allowedProvider,
+				resolution: {
+					model,
+					thinkingLevel: resolvedThinkingLevel,
+					explicitThinkingLevel,
+					authFallbackUsed,
+					warning: modelResolutionWarning,
+				},
 			} = await awaitAbortable(
-				resolveModelOverrideWithAuthFallback(
+				resolveSubagentStartModel({
 					modelPatterns,
-					options.parentActiveModelPattern,
+					parentActiveModelPattern: options.parentActiveModelPattern,
+					parentActiveProvider: options.parentActiveProvider,
+					exactOnly: !!options.perCallModelGrants,
 					modelRegistry,
 					settings,
 					id,
-					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
-				),
+				}),
 			);
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
@@ -5795,6 +5855,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					prewalk,
 					spawns: spawnsEnv,
 					taskDepth: childDepth,
+					spawnDepth: childSpawnDepth,
 					// The whole spawn tree shares the root session's observability bus,
 					// so nested lifecycle/progress/event frames reach its surfaces
 					// without leaking into another root session's traffic.
@@ -6003,6 +6064,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					? enabledSubagentTools.filter(name => name !== "write")
 					: enabledSubagentTools;
 
+			checkAbort();
 			session.sessionManager.appendSessionInit({
 				// Blocks as sent; the session appends a newer session_init whenever a model call's base changes.
 				systemPrompt: session.agent.state.systemPrompt,
@@ -6037,6 +6099,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// even when the workspace was retained for recovery.
 				isolated: worktree !== undefined || undefined,
 				parentToolCallId: options.parentToolCallId,
+				// Recorded only when reset away from the task depth, so revival restores the
+				// spawn budget; absent = the task depth revival derives from the parent chain.
+				...(childSpawnDepth !== childDepth ? { spawnDepth: childSpawnDepth } : undefined),
 			});
 
 			abortSignal.addEventListener(
@@ -6101,6 +6166,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				structured,
 				steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
 				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
+				topicBoard: options.topicBoard,
+				onFirstPromptAdmitted: () => launchBound.abort(),
+				onFirstTurn: options.onFirstTurn,
+				launchSignal: options.launchSignal,
+				launchPreamble: options.launchPreamble,
 			});
 			// Acceptance boundary (#11079): the run's final result is settled, so
 			// stamp the lifecycle and terminalize a ref the run-state mirror left
@@ -6308,6 +6378,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		return result;
 	} finally {
+		launchBound.abort();
 		// The result is published: messages held during the run get their own
 		// turns, unless the caller still has work to finish first.
 		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);

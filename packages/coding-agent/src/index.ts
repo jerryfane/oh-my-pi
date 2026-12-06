@@ -88,3 +88,11 @@ export * from "./utils/github";
 // Helpers and setting handles for extensions, so they need not import internal paths
 export { ansiSpans } from "./ui/transcript/messages/spans";
 export { cfgExtensionTranscriptPresenters, type SkillsSettings } from "./extensibility/settings";
+// Topics control endpoint for host extensions (the event bus only signals changes)
+export {
+	currentTopicsControl,
+	TOPICS_CONTROL_CHANNEL,
+	TOPICS_CONTROL_REQUEST_CHANNEL,
+	type TopicsControlChanged,
+	type TopicsControlEndpoint,
+} from "./topics/control";
