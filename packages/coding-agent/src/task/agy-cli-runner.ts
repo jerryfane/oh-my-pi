@@ -2326,6 +2326,8 @@ class AgySessionController {
 			orchestrationOutput: 0,
 			orchestrationCacheRead: 0,
 			premiumRequests: 0,
+			aiuNano: 0,
+			aiuUnknownCalls: 0,
 			cost: 0,
 			subagentCost: 0,
 		};
@@ -3596,6 +3598,7 @@ class AgySessionHandle implements AgentSessionHandle {
 			getSessionFile: () => controller.transcriptPath,
 			getArtifactsDir: () => controller.artifactsDir ?? null,
 			getUsageStatistics: () => controller.getUsageStatistics(),
+			getForkBaseline: () => undefined,
 		};
 	}
 
