@@ -557,6 +557,29 @@ describe("persisted subagent revival", () => {
 		expect([none.options?.mcpManager, none.options?.mcpTools]).toEqual([undefined, undefined]);
 	});
 
+	it("restores a persisted spawn depth and otherwise uses the derived task depth", async () => {
+		const cwd = makeTempDir("@pi-spawn-depth-revive-");
+		const reset = await createPersistedSession(cwd, { spawnDepth: 0 });
+		const legacy = await createPersistedSession(cwd);
+		const captured: Array<CreateAgentSessionOptions | undefined> = [];
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			captured.push(options);
+			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+		});
+
+		for (const sessionFile of [reset, legacy]) {
+			const ref = createRef(sessionFile);
+			const reviver = await createFactory(cwd)(ref);
+			if (!reviver) throw new Error("Expected a persisted reviver");
+			await reviver(ref);
+		}
+
+		expect(captured.map(options => [options?.taskDepth, options?.spawnDepth])).toEqual([
+			[1, 0],
+			[1, 1],
+		]);
+	});
+
 	it("leaves isolated sessions transcript-only even when the workspace still exists", async () => {
 		// A retained isolation workspace still passes the cwd probe, so the stamped contract (not
 		// directory existence) must gate revival, or a Hub message revives it outside isolation.
