@@ -7,6 +7,7 @@ import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
+import { offerSessionTopicsControl } from "./topics/control";
 import {
 	APP_NAME,
 	directoryIsMissing,
@@ -2445,6 +2446,11 @@ export async function runRootCommand(
 		// Long-lived hosts join the agent mesh; an RPC client (e.g. a web UI) stands in for the user.
 		if (isInteractive || isRpcMode(mode)) {
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
+		}
+		if (isInteractive) {
+			await offerSessionTopicsControl(session, createdSession.eventBus, settingsInstance, message =>
+				notifs.push({ kind: "error", message }),
+			);
 		}
 		if (!isInteractive) session.validateRetryFallbackChains();
 		// The preset's thinking level seeds only a fresh session; explicit levels already set `thinkingLevel`.

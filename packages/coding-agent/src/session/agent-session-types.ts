@@ -39,6 +39,7 @@ import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
 import type { MCPLoadResult } from "../mcp";
+import type { TopicsHost } from "../topics/host";
 import type { CacheWarmer } from "./cache-warmer";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
@@ -55,6 +56,7 @@ import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
+import type { TranscriptPreamble } from "./inbox-epoch";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
@@ -343,6 +345,8 @@ export interface AgentSessionConfig {
 	toolRegistry?: Map<string, AgentTool>;
 	/** Creates tools registered only while vibe mode is active. */
 	createVibeTools?: () => AgentTool[];
+	/** Owner-facing topics of this top-level session; absent when topics are disabled or for subagents. */
+	createTopicsHost?: () => TopicsHost;
 	/** Names whose current registry entry is the built-in implementation. */
 	builtInToolNames?: Iterable<string>;
 	/**
@@ -497,6 +501,19 @@ export interface AgentSessionConfig {
 }
 
 /** Options for AgentSession.prompt(). */
+/** What prompt setup (`#promptWithMessage`) reads of {@link PromptOptions}. */
+export type PromptSetupOptions = Pick<
+	PromptOptions,
+	| "toolChoice"
+	| "images"
+	| "skipCompactionCheck"
+	| "solutionSpace"
+	| "onPromptAdmitted"
+	| "topicBoard"
+	| "transcriptSignal"
+	| "transcriptPreamble"
+>;
+
 export interface PromptOptions {
 	/** The submitted document. The string input is only its routing projection. */
 	richText?: readonly RichTextPart[];
@@ -533,6 +550,8 @@ export interface PromptOptions {
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
 	solutionSpace?: string;
+	/** A topic worker's board of its siblings for this turn (see `topicBoardForTurn` in `topics/board`). */
+	topicBoard?: string;
 	/**
 	 * Called synchronously once this prompt is admitted: idle, at the start of
 	 * #promptWithMessage's own turn setup (before preflight, image
@@ -544,6 +563,20 @@ export interface PromptOptions {
 	 * failed before admission still only settles through the returned promise.
 	 */
 	onPromptAdmitted?: () => void;
+	/**
+	 * Binds the prompt to a transcript (an Inbox epoch's signal, possibly another session's): aborted, the
+	 * prompt is refused before its setup and dropped at its last check before dispatch, so nothing of it is saved or
+	 * sent. Only for a prompt that starts its own turn (no `streamingBehavior`); it is admitted
+	 * ({@link onPromptAdmitted}) only at that last check.
+	 */
+	transcriptSignal?: AbortSignal;
+	/**
+	 * Text put ahead of a {@link transcriptSignal}-bound prompt, in the same message, only when it is admitted (its
+	 * last transcript check, right before dispatch). Nothing that runs before that sees it: command and template
+	 * expansion, mentions, keyword notices, preludes, file mentions, `before_agent_start` hooks, auto-thinking,
+	 * chillax, prewalk and auto-parallel all read the prompt without it. Shortened to fit the request when needed.
+	 */
+	transcriptPreamble?: TranscriptPreamble;
 	/**
 	 * Called synchronously when this prompt is pushed onto the steer or
 	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it

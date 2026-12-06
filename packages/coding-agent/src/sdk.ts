@@ -483,6 +483,8 @@ import { cfgTtsr } from "./export/ttsr-settings";
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelRoles } from "./config/model-settings";
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
+import { topicsHostFactory } from "./topics/host";
+import { TopicSuggestTool } from "./topics/suggest-tool";
 import {
 	cfgImagesNoAutoResize,
 	cfgImagesBlockImages,
@@ -1033,6 +1035,11 @@ export interface CreateAgentSessionOptions {
 	bindProcessState?: boolean;
 	/** Task recursion depth (for subagent sessions). Default: 0 */
 	taskDepth?: number;
+	/**
+	 * Depth that gates spawn capacity (`task.maxRecursionDepth`) for this session. Default: `taskDepth`.
+	 * Only spawn gating reads it; every other depth-dependent behaviour keys on `taskDepth`.
+	 */
+	spawnDepth?: number;
 	/**
 	 * Mark the session as a `/tan` fork: an idle wait then steers the fork to
 	 * wait again while its assignment is blocked.
@@ -2969,6 +2976,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return session ? session.prewalkOwnsTodo : prewalk !== undefined || deferredPrewalk !== undefined;
 			},
 			taskDepth: options.taskDepth ?? 0,
+			spawnDepth: options.spawnDepth ?? options.taskDepth ?? 0,
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,
@@ -4384,6 +4392,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				builtInRegistryToolNames.add(goalTool.name);
 				nativeToolsByName.set(goalTool.name, wrapped);
 			}
+		}
+		// Topics: the host factory (top-level, topics enabled) and the Inbox's `topic_suggest`.
+		const createTopicsHost = topicsHostFactory(
+			toolSession,
+			(options.taskDepth ?? 0) === 0 && !options.parentTaskPrefix,
+			() => session,
+		);
+		if (createTopicsHost && !restrictToolNames) {
+			const suggestTool = wrapToolWithMetaNotice(new TopicSuggestTool(() => session.getTopicsHost()));
+			toolRegistry.set(suggestTool.name, suggestTool);
+			builtInRegistryToolNames.add(suggestTool.name);
+			nativeToolsByName.set(suggestTool.name, suggestTool);
 		}
 		for (const tool of wrappedExtensionTools) {
 			toolRegistry.set(tool.name, tool);
@@ -6022,6 +6042,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							return createVibeTools(toolSession);
 						}
 					: undefined,
+			createTopicsHost,
 			builtInToolNames: builtInRegistryToolNames,
 			hasNativeTool: name => extensionRunner.hasNativeTool(name),
 			mcpManagerToolNames: initialMcpManagerToolNames,

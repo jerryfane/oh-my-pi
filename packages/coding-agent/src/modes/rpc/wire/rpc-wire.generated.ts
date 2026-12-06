@@ -824,6 +824,33 @@ export interface SubagentSnapshot {
 	parentToolCallId?: string;
 }
 
+export interface TopicSummary {
+	id: string;
+	title: string;
+	state: "starting" | "running" | "idle" | "dead" | "closed";
+	turns: number;
+	queued: number;
+	createdAt: number;
+	lastActivityAt: number;
+	lastActivity?: string;
+	/** First line of the owner's latest message to the topic, when this process saw one. */
+	ownerLine?: string;
+	sessionFile?: string;
+	/** When the turn in flight started; absent while no turn runs. */
+	turnStartedAt?: number;
+}
+
+/** An open topic suggestion of the Inbox model. */
+export interface TopicSuggestion {
+	/** Suggestion id (`sg_…`). */
+	id: string;
+	title: string;
+	reason: string;
+	/** Session entry ids of the Inbox messages the suggestion covers. */
+	messageIds: string[];
+	createdMs: number;
+}
+
 /** Incremental subagent transcript read. */
 export interface SubagentMessages {
 	sessionFile: string;
@@ -1851,6 +1878,81 @@ export interface SteerSubagentParams {
 	message: string;
 }
 
+export interface TopicsListResult {
+	topics: TopicSummary[];
+	suggestions: TopicSuggestion[];
+}
+
+export interface TopicsNewParams {
+	title: string;
+	message: string;
+	/** Inbox user/assistant message entry ids copied into the topic. */
+	seedMessageIds?: string[];
+}
+
+export interface TopicsNewResult {
+	topicId: string;
+}
+
+export interface TopicsSendParams {
+	topicId: string;
+	message: string;
+}
+
+export interface TopicsSendResult {
+	topicId: string;
+	mode: "steered" | "queued" | "turn";
+}
+
+export interface TopicsReadParams {
+	topicId: string;
+	fromByte?: number;
+}
+
+export interface TopicsCloseParams {
+	topicId: string;
+}
+
+export interface TopicsReopenParams {
+	topicId: string;
+}
+
+export interface TopicsRenameParams {
+	topicId: string;
+	title: string;
+}
+
+export interface TopicsAcceptSuggestionParams {
+	suggestionId: string;
+	/** Who accepted, as the host names them. */
+	by: string;
+}
+
+export interface TopicsAcceptSuggestionResult {
+	topicId: string;
+	alreadyAccepted: boolean;
+}
+
+export interface TopicsDismissSuggestionParams {
+	suggestionId: string;
+	/** Who dismissed, as the host names them. */
+	by: string;
+}
+
+export interface TopicsDismissSuggestionResult {
+	alreadyDismissed: boolean;
+}
+
+export interface TopicsOrganiseParams {
+	/** Who asked, as the host names them. */
+	by: string;
+}
+
+export interface TopicsOrganiseResult {
+	/** The Inbox was busy; the turn runs after the current one. */
+	queued: boolean;
+}
+
 export interface LiveStartParams {
 	voice?: string;
 	instructions?: string;
@@ -2125,6 +2227,16 @@ export interface RpcWireCommands {
 	get_subagent_messages: { params: GetSubagentMessagesParams; result: SubagentMessages };
 	cancel_subagent: { params: CancelSubagentParams; result: CancelSubagentResult };
 	steer_subagent: { params: SteerSubagentParams; result: undefined };
+	topics_list: { params: undefined; result: TopicsListResult };
+	topics_new: { params: TopicsNewParams; result: TopicsNewResult };
+	topics_send: { params: TopicsSendParams; result: TopicsSendResult };
+	topics_read: { params: TopicsReadParams; result: SubagentMessages };
+	topics_close: { params: TopicsCloseParams; result: undefined };
+	topics_reopen: { params: TopicsReopenParams; result: undefined };
+	topics_rename: { params: TopicsRenameParams; result: undefined };
+	topics_accept_suggestion: { params: TopicsAcceptSuggestionParams; result: TopicsAcceptSuggestionResult };
+	topics_dismiss_suggestion: { params: TopicsDismissSuggestionParams; result: TopicsDismissSuggestionResult };
+	topics_organise: { params: TopicsOrganiseParams; result: TopicsOrganiseResult };
 	live_start: { params: LiveStartParams; result: LiveStartResult };
 	live_connect: { params: LiveConnectParams; result: LiveConnectResult };
 	live_stop: { params: undefined; result: undefined };
