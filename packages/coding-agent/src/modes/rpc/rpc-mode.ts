@@ -118,6 +118,7 @@ import {
 	resolveOwnedLiveSubagent,
 	resolveOwnedRunningSubagent,
 } from "./rpc-subagents";
+import { isRpcTopicsCommand, respondRpcTopicsCommand } from "./rpc-topics";
 import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcCommand,
@@ -2390,6 +2391,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// Handle a single command
 	const handleCommandImpl = async (command: RpcCommand): Promise<RpcResponse> => {
 		const id = command.id;
+		if (isRpcTopicsCommand(command)) return respondRpcTopicsCommand(session.getTopicsHost(), command);
 
 		switch (command.type) {
 			case "negotiate_protocol": {
