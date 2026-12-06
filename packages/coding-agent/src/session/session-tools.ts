@@ -2523,8 +2523,9 @@ export class SessionTools {
 			this.takeEvalPreludeNotice(),
 			this.takeMcpInstructionsNotice(),
 		];
-		batch.commit();
-		return notices.filter(notice => notice !== undefined);
+		const delivered = notices.filter(notice => notice !== undefined);
+		batch.commit(delivered);
+		return delivered;
 	}
 
 	/** Preludes with a first-call guide that this conversation has called; cleared when the conversation changes. */

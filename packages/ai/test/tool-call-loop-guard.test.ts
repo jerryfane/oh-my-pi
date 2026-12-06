@@ -315,25 +315,18 @@ describe("ToolCallLoopGuard cyclic polling detection", () => {
 			name,
 			arguments: args,
 		}));
-		const message = {
-			role: "assistant",
-			content: toolCalls,
+		const message = assistantMessage(toolCalls, {
 			api: "openai-responses",
 			provider: "openai",
 			model: "test-model",
-			usage: zeroUsage,
-			stopReason: "toolUse",
-			timestamp: Date.now(),
-		} satisfies AssistantMessage;
-		const toolResults: ToolResultMessage[] = toolCalls.map(call => ({
-			role: "toolResult",
-			toolCallId: call.id,
-			toolName: call.name,
-			content: [{ type: "text", text: opts?.resultText ?? "ok" }],
-			isError: Boolean(opts?.unresolved),
-			...(opts?.useless ? { useless: true } : {}),
-			timestamp: Date.now(),
-		}));
+		});
+		const toolResults = toolCalls.map(call =>
+			toolResultMessage(call.id, opts?.resultText ?? "ok", {
+				toolName: call.name,
+				isError: Boolean(opts?.unresolved),
+				...(opts?.useless ? { useless: true } : {}),
+			}),
+		);
 		return {
 			message,
 			toolResults,
