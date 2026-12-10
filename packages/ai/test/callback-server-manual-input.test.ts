@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
+import { parseCallbackInput } from "@oh-my-pi/pi-ai/registry/oauth/callback-server";
 import type { OAuthController } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import { ProbeCallbackFlow } from "./helpers/uai2";
 
@@ -65,5 +66,13 @@ describe("OAuthCallbackFlow manual input retries", () => {
 		const error = await flow.login().catch((caught: unknown) => caught);
 		expect(error).toBeInstanceOf(OAuthError);
 		expect((error as OAuthError).code).toBe("access_denied");
+	});
+
+	it("parses scheme-less loopback redirect URLs pasted from a mobile browser address bar", () => {
+		expect(parseCallbackInput("127.0.0.1:54545/oauth2callback?code=4%2Fabc&state=flow-state#frag")).toEqual({
+			code: "4/abc",
+			state: "flow-state",
+			error: undefined,
+		});
 	});
 });

@@ -22,6 +22,13 @@ import type { OAuthController, OAuthCredentials } from "./types";
 const DEFAULT_TIMEOUT = 300_000;
 const DEFAULT_HOSTNAME = "localhost";
 const CALLBACK_PATH = "/callback";
+/**
+ * Default preferred loopback callback port for OAuth flows without a
+ * provider-registered fixed port. Matches the shared `/launch` reverse-proxy
+ * target (`54545`) when free and falls back to an OS-assigned port (`0`)
+ * when occupied.
+ */
+export const DEFAULT_CALLBACK_PORT = 54545;
 const IPV4_LOOPBACK = "127.0.0.1";
 const IPV6_LOOPBACK = "::1";
 /**
@@ -103,7 +110,11 @@ function ipv6LoopbackAvailable(): boolean {
 }
 
 export interface OAuthCallbackFlowOptions {
-	preferredPort: number;
+	/**
+	 * Preferred loopback port. Defaults to {@link DEFAULT_CALLBACK_PORT} (`54545`)
+	 * when omitted; pass `0` explicitly to request an ephemeral OS-assigned port.
+	 */
+	preferredPort?: number;
 	callbackPath?: string;
 	callbackHostname?: string;
 	/** Exact redirect URI advertised to the provider; disables port fallback. */
@@ -215,7 +226,7 @@ export abstract class OAuthCallbackFlow {
 			return;
 		}
 
-		this.preferredPort = preferredPortOrOptions.preferredPort;
+		this.preferredPort = preferredPortOrOptions.preferredPort ?? DEFAULT_CALLBACK_PORT;
 		this.callbackPath = preferredPortOrOptions.callbackPath ?? CALLBACK_PATH;
 		this.callbackHostname = preferredPortOrOptions.callbackHostname ?? DEFAULT_HOSTNAME;
 		this.redirectUri = preferredPortOrOptions.redirectUri;
@@ -768,7 +779,9 @@ export function parseCallbackInput(input: string): { code?: string; state?: stri
 	}
 
 	if (value.includes("code=") || value.includes("error=")) {
-		return fromParams(new URLSearchParams(value.replace(/^[?#]/, "")));
+		const queryStart = value.indexOf("?");
+		const query = (queryStart >= 0 ? value.slice(queryStart + 1) : value.replace(/^[?#]/, "")).split("#", 1)[0] ?? "";
+		return fromParams(new URLSearchParams(query));
 	}
 
 	// Assume raw code, possibly with state after #

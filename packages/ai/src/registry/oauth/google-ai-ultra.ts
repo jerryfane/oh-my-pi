@@ -3,7 +3,8 @@
  * (`login "custom" hook="google-ai-ultra"` in `rules/auth/google-ai-ultra.kdl`).
  *
  * Sign-in is a loopback PKCE flow (RFC 8252, RFC 7636) with omp's allowlisted
- * Desktop OAuth client on an OS-assigned `127.0.0.1` port. Each sign-in
+ * Desktop OAuth client on `127.0.0.1:54545` (falling back to an OS-assigned
+ * port when occupied). Each sign-in
  * generates a DPoP key (RFC 9449) that Google binds the refresh token to, so
  * the code exchange and every refresh carry a signed proof, and refreshes
  * answer Google's `use_dpop_nonce` challenge.
@@ -18,7 +19,7 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
-import { OAuthCallbackFlow } from "./callback-server";
+import { DEFAULT_CALLBACK_PORT, OAuthCallbackFlow } from "./callback-server";
 import {
 	clearGoogleAiUltraReconsent,
 	readGoogleAiUltraReconsent,
@@ -312,7 +313,7 @@ class GoogleAiUltraFlow extends OAuthCallbackFlow {
 
 	constructor(ctrl: OAuthController) {
 		super(ctrl, {
-			preferredPort: 0,
+			preferredPort: DEFAULT_CALLBACK_PORT,
 			callbackPath: "/oauth2callback",
 			callbackHostname: "127.0.0.1",
 			timeoutMs: CALLBACK_TIMEOUT_MS,
