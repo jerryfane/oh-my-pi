@@ -207,6 +207,203 @@ describe("extension input activity", () => {
 		expect(ui.getInputActivity()).toMatchObject({ editorFocused: true, dialogOpen: false });
 	});
 
+	it("reports OAuth login dialog and manual paste/code box as dialogOpen without composer hasDraft", async () => {
+		const { mode: created, session: createdSession, runner } = await createMode();
+		const ui = runner.getUIContext();
+
+		const manualReady = Promise.withResolvers<void>();
+		let manualPromise: Promise<string> | undefined;
+		const finishLogin = Promise.withResolvers<void>();
+		let receivedCode: string | undefined;
+
+		vi.spyOn(createdSession, "refreshAfterLogin").mockResolvedValue(undefined);
+		const loginSpy = vi
+			.spyOn(createdSession.modelRegistry.authStorage.oauth, "login")
+			.mockImplementation(async (_provider, ctrl) => {
+				// Browser-wait stage (onAuth fired, no paste box yet)
+				ctrl.onAuth?.({ url: "https://accounts.google.com/o/oauth2/v2/auth?state=test" });
+				expect(ui.getInputActivity()).toEqual({
+					editorFocused: false,
+					dialogOpen: true,
+					hasDraft: false,
+					submitting: false,
+				});
+				// Manual paste/code box stage
+				manualPromise = ctrl.onManualCodeInput?.(ctrl.signal);
+				manualReady.resolve();
+				receivedCode = await manualPromise;
+				await finishLogin.promise;
+				return undefined;
+			});
+
+		// Synchronously mounted before loadProviderAuthUi() resolves — no dialogOpen: false gap
+		const loginFlow = created.showOAuthSelector("login", "google-ai-ultra");
+		expect(ui.getInputActivity()).toEqual({
+			editorFocused: false,
+			dialogOpen: true,
+			hasDraft: false,
+			submitting: false,
+		});
+
+		await manualReady.promise;
+		await term!.settle();
+		expect(manualPromise).toBeDefined();
+		expect(ui.getInputActivity()).toEqual({
+			editorFocused: false,
+			dialogOpen: true,
+			hasDraft: false,
+			submitting: false,
+		});
+
+		// Typing and pasting into the OAuth login paste box must NOT report main-editor hasDraft
+		term!.type("code-");
+		term!.paste("http://127.0.0.1:54545/oauth2callback?code=abc123");
+		await term!.settle();
+		expect(created.composer.text()).toBe("");
+		expect(ui.getInputActivity()).toEqual({
+			editorFocused: false,
+			dialogOpen: true,
+			hasDraft: false,
+			submitting: false,
+		});
+
+		// Submitting completes the login and closes the dialog cleanly
+		term!.press("enter");
+		finishLogin.resolve();
+		await loginFlow;
+		expect(loginSpy).toHaveBeenCalledTimes(1);
+		expect(receivedCode).toBe("code-http://127.0.0.1:54545/oauth2callback?code=abc123");
+		expect(ui.getInputActivity()).toEqual({
+			editorFocused: true,
+			dialogOpen: false,
+			hasDraft: false,
+			submitting: false,
+		});
+
+		// Cancelling an open OAuth login dialog with typed paste-box text via Escape clears dialogOpen cleanly
+		const cancelReady = Promise.withResolvers<void>();
+		loginSpy.mockImplementationOnce(async (_provider, ctrl) => {
+			ctrl.onAuth?.({ url: "https://accounts.google.com/o/oauth2/v2/auth?state=cancel" });
+			const p = ctrl.onManualCodeInput?.(ctrl.signal);
+			cancelReady.resolve();
+			await p;
+			return undefined;
+		});
+		const cancelFlow = created.showOAuthSelector("login", "google-ai-ultra");
+		await cancelReady.promise;
+		await term!.settle();
+		term!.type("partial-code");
+		await term!.settle();
+		expect(ui.getInputActivity()).toEqual({
+			editorFocused: false,
+			dialogOpen: true,
+			hasDraft: false,
+			submitting: false,
+		});
+		term!.press("escape");
+		await cancelFlow;
+		expect(ui.getInputActivity()).toEqual({
+			editorFocused: true,
+			dialogOpen: false,
+			hasDraft: false,
+			submitting: false,
+		});
+	});
+
+	it("keeps dialogOpen true across OAuth provider selector to login handoff and during pending manual OAuth input", async () => {
+		const { mode: created, session: createdSession, runner } = await createMode();
+		const ui = runner.getUIContext();
+
+		const loginEntered = Promise.withResolvers<void>();
+		const loginSpy = vi
+			.spyOn(createdSession.modelRegistry.authStorage.oauth, "login")
+			.mockImplementation(async (_provider, ctrl) => {
+				loginEntered.resolve();
+				await new Promise<void>((_resolve, reject) => {
+					if (ctrl.signal?.aborted) reject(new Error("aborted"));
+					else ctrl.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+				});
+				return undefined;
+			});
+
+		// Open provider selector (/login with no provider)
+		await created.showOAuthSelector("login");
+		await term!.settle();
+		expect(ui.getInputActivity()).toEqual({
+			editorFocused: false,
+			dialogOpen: true,
+			hasDraft: false,
+			submitting: false,
+		});
+
+		// Selecting a provider from the picker hands off synchronously to LoginDialog with no dialogOpen=false flicker.
+		// Press Enter twice if the first item is a login group (e.g. Google -> Google AI Ultra).
+		const snapshots: boolean[] = [];
+		const origShow = created.showEditorAreaDialog.bind(created);
+		vi.spyOn(created, "showEditorAreaDialog").mockImplementation((factory, options) => {
+			snapshots.push(ui.getInputActivity().dialogOpen);
+			return origShow(factory, options);
+		});
+		term!.press("enter");
+		await term!.settle();
+		if (loginSpy.mock.calls.length === 0) {
+			term!.press("enter");
+		}
+		await loginEntered.promise;
+		// Even at the moment LoginDialog replaces the selector, dialogOpen never dropped to false.
+		expect(snapshots.length).toBeGreaterThan(0);
+		expect(snapshots.every(Boolean)).toBe(true);
+		expect(ui.getInputActivity()).toEqual({
+			editorFocused: false,
+			dialogOpen: true,
+			hasDraft: false,
+			submitting: false,
+		});
+
+		// Escape dismisses LoginDialog cleanly
+		term!.press("escape");
+		await term!.settle();
+		expect(ui.getInputActivity()).toEqual({
+			editorFocused: true,
+			dialogOpen: false,
+			hasDraft: false,
+			submitting: false,
+		});
+
+		// Pending manual OAuth input (e.g. MCP `/login <url>` fallback without a modal) also reports dialogOpen: true
+		const claim = created.oauthManualInput.tryClaimInput("mcp");
+		expect(claim).toBeDefined();
+		expect(ui.getInputActivity()).toEqual({
+			editorFocused: true,
+			dialogOpen: true,
+			hasDraft: false,
+			submitting: false,
+		});
+		created.composer.setText("/login http://127.0.0.1:54545/cb?code=xyz");
+		expect(ui.getInputActivity()).toEqual({
+			editorFocused: true,
+			dialogOpen: true,
+			hasDraft: true,
+			submitting: false,
+		});
+		expect(created.oauthManualInput.submit("http://127.0.0.1:54545/cb?code=xyz")).toBe(true);
+		expect(await claim!.promise).toBe("http://127.0.0.1:54545/cb?code=xyz");
+		created.composer.setText("");
+		expect(ui.getInputActivity()).toEqual({
+			editorFocused: true,
+			dialogOpen: false,
+			hasDraft: false,
+			submitting: false,
+		});
+
+		// Clearing a claimed manual input also clears dialogOpen cleanly
+		const claim2 = created.oauthManualInput.tryClaimInput("mcp");
+		expect(ui.getInputActivity().dialogOpen).toBe(true);
+		claim2!.clear("cancelled");
+		await expect(claim2!.promise).rejects.toThrow("cancelled");
+		expect(ui.getInputActivity().dialogOpen).toBe(false);
+	});
+
 	it("tracks pending submission handoff and submitInteractiveInput admission/error lifecycle", async () => {
 		const { mode: created, session: createdSession, runner } = await createMode();
 		const ui = runner.getUIContext();
@@ -470,6 +667,7 @@ describe("extension input activity", () => {
 
 		const overlays: OverlayHandle[] = [];
 		let editorDialog: OverlayHandle | undefined;
+		let manualOAuthClaim: ReturnType<typeof created.oauthManualInput.tryClaimInput>;
 		const activeSubmissions = new Map<SubmissionActivity, boolean>();
 		let pendingInput: SubmittedUserInput | undefined;
 		let pendingStarted = false;
@@ -477,7 +675,7 @@ describe("extension input activity", () => {
 
 		const assertMatchesOracle = (step: number): void => {
 			const snap = ui.getInputActivity();
-			const expectedDialog = overlays.length > 0 || editorDialog !== undefined;
+			const expectedDialog = overlays.length > 0 || editorDialog !== undefined || manualOAuthClaim !== undefined;
 			const expectedDraft = created.composer.text().length > 0 || created.composer.pendingImages.length > 0;
 			let expectedSubmitting = pendingInput !== undefined && !pendingStarted;
 			for (const isOpen of activeSubmissions.values()) {
@@ -498,7 +696,7 @@ describe("extension input activity", () => {
 		};
 
 		for (let step = 0; step < 300; step++) {
-			const action = randInt(11);
+			const action = randInt(12);
 			switch (action) {
 				case 0: // Open overlay
 					if (overlays.length < 4) {
@@ -570,6 +768,21 @@ describe("extension input activity", () => {
 						created.shell.focus(randInt(2) === 0 ? externalNode : created.composer.field);
 					}
 					break;
+				case 11: // Toggle pending manual OAuth input (e.g. MCP /login <url>)
+					if (!manualOAuthClaim) {
+						manualOAuthClaim = created.oauthManualInput.tryClaimInput("mcp");
+					} else {
+						const toClear = manualOAuthClaim;
+						manualOAuthClaim = undefined;
+						if (randInt(2) === 0) {
+							created.oauthManualInput.submit("code");
+							void toClear.promise.catch(() => {});
+						} else {
+							toClear.clear("cancelled");
+							void toClear.promise.catch(() => {});
+						}
+					}
+					break;
 			}
 			assertMatchesOracle(step);
 		}
@@ -579,6 +792,12 @@ describe("extension input activity", () => {
 		if (editorDialog) {
 			editorDialog.close();
 			editorDialog = undefined;
+		}
+		if (manualOAuthClaim) {
+			const toClear = manualOAuthClaim;
+			manualOAuthClaim = undefined;
+			toClear.clear("drain");
+			await toClear.promise.catch(() => {});
 		}
 		created.composer.setText("");
 		created.composer.pendingImages.length = 0;
