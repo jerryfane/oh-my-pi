@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ConfigurationError } from "@oh-my-pi/pi-ai/error";
+import { DEFAULT_CALLBACK_PORT } from "@oh-my-pi/pi-ai/registry/oauth/callback-server";
 import { occupyPort, ProbeCallbackFlow, startCallbackFlow } from "./helpers/uai2";
 
 afterEach(() => {
@@ -7,6 +8,25 @@ afterEach(() => {
 });
 
 describe("OAuthCallbackFlow port fallback policy", () => {
+	it("defaults to port 54545 when preferredPort is omitted and falls back to an ephemeral port when occupied", async () => {
+		const { redirectUri, info, stop } = await startCallbackFlow({});
+		try {
+			expect(redirectUri).toBe(`http://localhost:${DEFAULT_CALLBACK_PORT}/callback`);
+			expect(info.launchUrl).toBe(`http://localhost:${DEFAULT_CALLBACK_PORT}/launch`);
+
+			const fallback = await startCallbackFlow({});
+			try {
+				const port = Number(new URL(fallback.redirectUri).port);
+				expect(port).toBeGreaterThan(0);
+				expect(port).not.toBe(DEFAULT_CALLBACK_PORT);
+			} finally {
+				await fallback.stop();
+			}
+		} finally {
+			await stop();
+		}
+	});
+
 	it("falls back to a random port by default so historical AI-provider flows keep working", async () => {
 		const blocker = occupyPort();
 		const progress: string[] = [];
