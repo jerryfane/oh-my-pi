@@ -2479,10 +2479,6 @@ export class SelectorController {
 	 * comes back at once. Returns true when credentials were stored.
 	 */
 	async #handleOAuthLogin(providerId: string): Promise<boolean> {
-		const { getOAuthCredentialProvider, getOAuthProviders, PASTE_CODE_LOGIN_PROVIDERS } = await loadProviderAuthUi();
-		const provider = getOAuthProviders().find(candidate => candidate.id === providerId);
-		this.ctx.showStatus(provider ? `Starting sign-in: ${provider.name}…` : "Starting sign-in…");
-		const useManualInput = PASTE_CODE_LOGIN_PROVIDERS.has(providerId);
 		const restoreEditor = () => handle.close();
 		const dialog = new LoginDialogState(
 			providerId,
@@ -2496,6 +2492,12 @@ export class SelectorController {
 		);
 		const handle = this.ctx.showEditorAreaDialog(() => LoginDialog({ state: dialog }));
 		try {
+			const { getOAuthCredentialProvider, getOAuthProviders, PASTE_CODE_LOGIN_PROVIDERS } =
+				await loadProviderAuthUi();
+			if (dialog.signal.aborted) return false;
+			const provider = getOAuthProviders().find(candidate => candidate.id === providerId);
+			this.ctx.showStatus(provider ? `Starting sign-in: ${provider.name}…` : "Starting sign-in…");
+			const useManualInput = PASTE_CODE_LOGIN_PROVIDERS.has(providerId);
 			const identity = await this.ctx.session.modelRegistry.authStorage.oauth.login(providerId, {
 				signal: dialog.signal,
 				onBrowserSession: captureBrowserSession,
@@ -2710,9 +2712,16 @@ export class SelectorController {
 				disabledProviders: cfgDisabledProviders.get(settings),
 				authState,
 				onSelect: selectedProviderId => {
-					close();
-					if (mode === "login") void this.#handleOAuthLogin(selectedProviderId);
-					else void this.#showOAuthLogoutAccountSelector(selectedProviderId);
+					if (mode === "login") {
+						// Stop late auth-state checks and hand off directly to LoginDialog's
+						// showEditorAreaDialog (which closes this selector synchronously), so
+						// getInputActivity().dialogOpen never drops to false between them.
+						open = false;
+						void this.#handleOAuthLogin(selectedProviderId);
+					} else {
+						close();
+						void this.#showOAuthLogoutAccountSelector(selectedProviderId);
+					}
 				},
 				onCancel: close,
 			});

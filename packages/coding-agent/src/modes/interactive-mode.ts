@@ -6727,11 +6727,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			return {
 				editorFocused: this.shell.focused() === this.composer.field,
 				// Overlays cover the screen; editor-area dialogs replace the composer;
-				// ask/approval dialogs mount in dock slots above the composer.
+				// ask/approval dialogs mount in dock slots above the composer;
+				// pending manual OAuth input (e.g. MCP `/login <url>`) holds the pane for an auth flow.
 				dialogOpen:
 					this.shell.overlays.open() ||
 					this.#frame.editorArea.peek() !== undefined ||
-					this.#extensionUiController.hasActiveDialog(),
+					this.#extensionUiController.hasActiveDialog() ||
+					this.oauthManualInput.hasPending(),
 				hasDraft: this.composer.text().length > 0 || this.composer.pendingImages.length > 0,
 				// A pending submission counts until `submitInteractiveInput` picks it up
 				// and tracks its own dispatch.
