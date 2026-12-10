@@ -8,7 +8,6 @@ import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 // Real SDK session with topics enabled and RPC dispatch. The model answers "pong", except an
 // Organise turn, which it never finishes: the turn stays running for the rest of the process.
@@ -20,7 +19,6 @@ const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
 const settings = Settings.isolated({ "topics.enabled": true });
-cfgAsyncEnabled.set(settings, false);
 
 const { session } = await createAgentSession({
 	cwd,
@@ -48,9 +46,7 @@ function textOf(message: Message | undefined): string {
 
 const mock = createMockModel({
 	handler: context =>
-		textOf(context.messages.at(-1)).includes("call `topic_suggest`")
-			? new Promise(() => {})
-			: { content: ["pong"] },
+		textOf(context.messages.at(-1)).includes("call `topic_suggest`") ? new Promise(() => {}) : { content: ["pong"] },
 });
 session.agent.streamFn = (model, context, options) => mock.stream(model, context, options);
 await runRpcMode(session);

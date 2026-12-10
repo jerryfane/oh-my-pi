@@ -271,7 +271,11 @@ describe("topic suggestions", () => {
 		const host = hostWith();
 		const ask = user("Can you look at the Diokan term sheet?");
 		const answer = assistant("Sure, the term sheet has three open points.");
-		const suggestion = host.suggest({ title: " Diokan term sheet ", reason: "A separate deal.", messageIds: [ask, answer] });
+		const suggestion = host.suggest({
+			title: " Diokan term sheet ",
+			reason: "A separate deal.",
+			messageIds: [ask, answer],
+		});
 		await Bun.sleep(0);
 
 		const [entry] = customEntries<CustomMessageEntry>("custom_message", TOPIC_SUGGESTION_TYPE);
@@ -355,7 +359,11 @@ describe("topic suggestions", () => {
 			{ id, state: "accepted", topicId: accepted.topicId, by: "guest Anna", atMs: expect.any(Number) },
 		]);
 		expect(foldSuggestions(sm.getEntries()).get(id)).toMatchObject({ state: "accepted", topicId: accepted.topicId });
-		expect(topicsRegistry().describe(parent()).map(topic => topic.id)).toEqual([accepted.topicId]);
+		expect(
+			topicsRegistry()
+				.describe(parent())
+				.map(topic => topic.id),
+		).toEqual([accepted.topicId]);
 
 		expect(await codeOf(() => host.acceptSuggestion({ suggestionId: "sg_unknown", by: "owner" }))).toBe(
 			"suggestion_not_found",
@@ -810,7 +818,8 @@ describe("topic suggestions", () => {
 		const host = hostWith();
 		const ask = user("Plan the offsite");
 		const { id } = host.suggest({ title: "Offsite", reason: "r", messageIds: [ask] });
-		stateWrite = () => Promise.reject(Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }));
+		stateWrite = () =>
+			Promise.reject(Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }));
 		const first = await host.acceptSuggestion({ suggestionId: id, by: "owner" });
 		await committed(first.topicId);
 		expect(acceptedStates(sm)).toEqual([]);

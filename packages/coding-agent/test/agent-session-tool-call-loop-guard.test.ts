@@ -141,27 +141,21 @@ describe("AgentSession tool-call loop guard", () => {
 				{ content: ["Stopped polling loop."] },
 			],
 		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"todo.enabled": false,
-			"model.toolCallLoopGuard.enabled": true,
-			"model.toolCallLoopGuard.threshold": 2,
-			"model.toolCallLoopGuard.maxCycleLength": 3,
-			"model.toolCallLoopGuard.exemptTools": ["wait"],
+		const { session, settings } = harness.create({
+			mock,
+			model: mock,
+			tools: [bashTool],
+			agent: { convertToLlm },
+			settings: {
+				"compaction.enabled": false,
+				"todo.enabled": false,
+				"model.toolCallLoopGuard.enabled": true,
+				"model.toolCallLoopGuard.threshold": 2,
+				"model.toolCallLoopGuard.maxCycleLength": 3,
+				"model.toolCallLoopGuard.exemptTools": ["wait"],
+			},
 		});
 		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
-		session = new AgentSession({
-			agent: new Agent({
-				getApiKey: () => "test-key",
-				initialState: { model: mock, systemPrompt: ["Test"], tools: [bashTool], messages: [] },
-				convertToLlm,
-				streamFn: mock.stream,
-			}),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			settings,
-			modelRegistry: new ModelRegistry(authStorage),
-			toolRegistry: new Map([["bash", bashTool]]),
-		});
 
 		await session.prompt("watch CI");
 		await session.waitForIdle();

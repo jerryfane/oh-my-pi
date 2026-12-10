@@ -520,7 +520,7 @@ describe("persisted subagent revival", () => {
 	});
 
 	it("strips legacy write transport from read-only cold-revival contracts", async () => {
-		const cwd = makeTempDir("@pi-readonly-revive-");
+		const cwd = makeTempDir();
 		const sessionFile = await createPersistedSession(cwd, {
 			restrictToolNames: true,
 			tools: ["read", "write", "yield"],
@@ -535,7 +535,7 @@ describe("persisted subagent revival", () => {
 
 		const ref = createRef(sessionFile);
 		const reviver = await createFactory(cwd)(ref);
-		if (!reviver) throw new Error("Expected a persisted reviver");
+		if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
 		await reviver(ref);
 
 		expect(capturedOptions?.toolNames).toEqual(["read", "yield"]);
@@ -581,7 +581,7 @@ describe("persisted subagent revival", () => {
 	});
 
 	it("restores a persisted spawn depth and otherwise uses the derived task depth", async () => {
-		const cwd = makeTempDir("@pi-spawn-depth-revive-");
+		const cwd = makeTempDir();
 		const reset = await createPersistedSession(cwd, { spawnDepth: 0 });
 		const legacy = await createPersistedSession(cwd);
 		const captured: Array<CreateAgentSessionOptions | undefined> = [];
@@ -593,7 +593,7 @@ describe("persisted subagent revival", () => {
 		for (const sessionFile of [reset, legacy]) {
 			const ref = createRef(sessionFile);
 			const reviver = await createFactory(cwd)(ref);
-			if (!reviver) throw new Error("Expected a persisted reviver");
+			if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
 			await reviver(ref);
 		}
 

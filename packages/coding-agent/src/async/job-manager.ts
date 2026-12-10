@@ -1234,7 +1234,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#closeJobs(filter: AsyncJobFilter | undefined, interactive: boolean, reason?: unknown): void {
 		const excluded = filter?.excludeJobIds?.length ? new Set(filter.excludeJobIds) : undefined;
 		for (const job of this.#jobs.values()) {
-			if (job.origin !== "shellChild" || (filter && job.ownerId !== filter.ownerId) || excluded?.has(job.id)) continue;
+			if (job.origin !== "shellChild" || (filter && job.ownerId !== filter.ownerId) || excluded?.has(job.id))
+				continue;
 			if (interactive) this.#suppressedDeliveries.add(job.id);
 			else this.retireShellJob(job.id, job.generation);
 		}

@@ -203,10 +203,14 @@ describe("notices of a prompt's batch (#21-#24 review)", () => {
 		const tools = captureTools();
 		const { session, requests } = await xdevBench();
 		await session.refreshMCPTools([SEARCH]);
-		const peeked = tools().peekPendingToolCommandMountNotice({ baseCatalogDelivered: false });
+		const peeked = tools().peekPendingToolCommandMountNotice({
+			baseCatalogDelivered: false,
+			baseRoutesDelivered: false,
+		});
 		const batch = tools().noticeBatch();
 		const notice = tools().takePendingToolCommandMountNotice({
 			baseCatalogDelivered: false,
+			baseRoutesDelivered: false,
 			expectedContentKey: peeked?.contentKey ?? "",
 			batch,
 		});
@@ -231,6 +235,7 @@ describe("notices of a prompt's batch (#21-#24 review)", () => {
 		const batch = tools().noticeBatch();
 		const notice = tools().takePendingToolCommandMountNotice({
 			baseCatalogDelivered: true,
+			baseRoutesDelivered: true,
 			expectedContentKey: "stale",
 			batch,
 		});
@@ -276,12 +281,13 @@ describe("notices of a prompt's batch (#21-#24 review)", () => {
 function captureTools(): () => SessionTools {
 	let tools: SessionTools | undefined;
 	const take = SessionTools.prototype.takePendingToolRosterNotice;
-	vi.spyOn(SessionTools.prototype, "takePendingToolRosterNotice").mockImplementation(
-		function (this: SessionTools, options) {
-			tools = this;
-			return take.call(this, options);
-		},
-	);
+	vi.spyOn(SessionTools.prototype, "takePendingToolRosterNotice").mockImplementation(function (
+		this: SessionTools,
+		options,
+	) {
+		tools = this;
+		return take.call(this, options);
+	});
 	return () => {
 		if (!tools) throw new Error("expected the session's tools");
 		return tools;
