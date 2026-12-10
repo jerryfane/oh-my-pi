@@ -13,7 +13,13 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import {
+	type ImageContent,
+	isConcurrencyCapExclusion,
+	isDashScopeTokenLimitText,
+	type Model,
+	matchesUsageLimitText,
+} from "@oh-my-pi/pi-ai";
 import { $env, $which, isRecord, logger, ptree } from "@oh-my-pi/pi-utils";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -72,6 +78,77 @@ const TRANSCRIPT_MAX_TOOL_OUTPUT_LINES = 1000;
 const SAFE_TRANSCRIPT_ID_RE = /^[A-Za-z0-9_.-]+$/;
 const DISABLED_VALUES = new Set(["off", "false", "none", "disabled", "0"]);
 const DEFAULT_MODEL_VALUES = new Set(["default", "auto", "true", "on", "1"]);
+
+/** Native OMP fallback model used when `agy` fails with a usage-limit/quota error. */
+export const AGY_USAGE_LIMIT_FALLBACK_MODEL = "google-ai-ultra/gemini-4-neon";
+
+const AGY_TIMEOUT_FAILURE_RE =
+	/\b(?:timed?\s*out|timeout|etimedout|deadline(?:[_\s-]+exceeded)?|maxRuntimeMs|AbortError)\b/i;
+
+const GENERIC_AGY_EXIT_MESSAGE_RE =
+	/^(?:agy exited with (?:code \d+|status \S+)|agy exited without emitting a terminal result frame)$/i;
+
+const AGY_QUOTA_PHRASE_RE =
+	/\bquota\b[^\n]{0,60}\b(?:exhausted|exceeded|reached|depleted|limit|insufficient)\b|\b(?:exhausted|exceeded|reached|depleted|out\s+of|no\s+remaining)\b[^\n]{0,60}\bquota\b/i;
+
+const AGY_HTTP_429_QUOTA_RE =
+	/\b(?:429|rate[_\s-]?limit(?:ed|[_\s-]?exceeded)?)\b[^\n]{0,80}\b(?:quota|usage[_\s-]?limit|limit[_\s-]?reached|resource[_\s-]?exhausted)\b|\b(?:quota|usage[_\s-]?limit|limit[_\s-]?reached|resource[_\s-]?exhausted)\b[^\n]{0,80}\b(?:429|rate[_\s-]?limit(?:ed|[_\s-]?exceeded)?)\b/i;
+
+function matchesAgyUsageLimitText(text: string): boolean {
+	if (!text || AGY_TIMEOUT_FAILURE_RE.test(text)) return false;
+	if (isConcurrencyCapExclusion(undefined, text) || isDashScopeTokenLimitText(text)) return false;
+	if (matchesUsageLimitText(text)) return true;
+	if (/\bMODEL_CAPACITY_EXHAUSTED\b/i.test(text)) return false;
+	return AGY_QUOTA_PHRASE_RE.test(text) || AGY_HTTP_429_QUOTA_RE.test(text);
+}
+
+/**
+ * Classify whether an external `agy` CLI subagent `SingleResult` failed specifically
+ * due to a usage-limit or quota exhaustion error (and NOT a timeout, abort, crash,
+ * auth error, or syntax error).
+ */
+export function isAgyUsageLimitFailure(result: SingleResult): boolean {
+	if (result.exitCode === 0) return false;
+	if (result.aborted === true) return false;
+	if ("stopReason" in result && (result as { stopReason?: unknown }).stopReason === "aborted") return false;
+	if (result.abortReason && AGY_TIMEOUT_FAILURE_RE.test(result.abortReason)) return false;
+
+	const errorText = result.error?.trim() ?? "";
+	const stderrText = result.stderr?.trim() ?? "";
+	const primaryParts: string[] = [];
+	if (errorText) primaryParts.push(errorText);
+	if (stderrText && stderrText !== errorText) primaryParts.push(stderrText);
+	const primaryText = primaryParts.join("\n");
+
+	if (primaryText) {
+		if (AGY_TIMEOUT_FAILURE_RE.test(primaryText)) return false;
+		if (matchesAgyUsageLimitText(primaryText)) return true;
+		const hasSpecificPrimary =
+			(errorText.length > 0 && !GENERIC_AGY_EXIT_MESSAGE_RE.test(errorText)) ||
+			(stderrText.length > 0 && !GENERIC_AGY_EXIT_MESSAGE_RE.test(stderrText));
+		if (hasSpecificPrimary) return false;
+	}
+
+	const outputText = result.output?.trim() ?? "";
+	if (!outputText) return false;
+	if (AGY_TIMEOUT_FAILURE_RE.test(outputText)) return false;
+	return matchesAgyUsageLimitText(outputText);
+}
+
+/** Extract a concise, single-line truncated error reason for usage-limit fallback logs. */
+export function formatAgyUsageLimitReason(result: SingleResult): string {
+	const errorText = result.error?.trim() ?? "";
+	const stderrText = result.stderr?.trim() ?? "";
+	const outputText = result.output?.trim() ?? "";
+	const raw =
+		(errorText && !GENERIC_AGY_EXIT_MESSAGE_RE.test(errorText) ? errorText : "") ||
+		(stderrText && !GENERIC_AGY_EXIT_MESSAGE_RE.test(stderrText) ? stderrText : "") ||
+		outputText ||
+		errorText ||
+		stderrText ||
+		`agy exited with code ${result.exitCode}`;
+	return previewLine(raw, 200);
+}
 
 export interface AgySubagentConfig {
 	binary: string;
@@ -1670,6 +1747,20 @@ class AgyTranscriptWriter {
 			await this.#queue;
 			await this.verifyLivePath();
 		} finally {
+			await this.close();
+		}
+	}
+
+	async discard(): Promise<void> {
+		this.#closed = true;
+		try {
+			await this.#queue;
+			const livePath = await this.verifyLivePath();
+			if (livePath) {
+				await fs.unlink(livePath).catch(() => {});
+			}
+		} finally {
+			this.#disabled = true;
 			await this.close();
 		}
 	}
@@ -3776,12 +3867,25 @@ function createAgyReviver(params: {
 	};
 }
 
+export interface RunAgySubagentOptions {
+	/**
+	 * When true and the `agy` run fails with a retryable usage-limit/quota error (while not aborted),
+	 * unwind the temporary `agy` registry/transcript state and skip terminal failure emission and
+	 * `onRelease` so the caller can immediately retry natively on the same agent id.
+	 */
+	suppressTerminalOnUsageLimit?: boolean;
+}
+
 /**
  * Execute a subagent via the official `agy --input-format stream-json --output-format stream-json` CLI while
  * preserving OMP's full `SingleResult`, `AgentProgress`, HUD lifecycle, mid-job messaging/steering, revival,
  * and artifact contracts.
  */
-export async function runAgySubagent(options: ExecutorOptions, config: AgySubagentConfig): Promise<SingleResult> {
+export async function runAgySubagent(
+	options: ExecutorOptions,
+	config: AgySubagentConfig,
+	runnerOptions?: RunAgySubagentOptions,
+): Promise<SingleResult> {
 	const {
 		cwd,
 		agent,
@@ -3943,6 +4047,7 @@ export async function runAgySubagent(options: ExecutorOptions, config: AgySubage
 	let outputPath: string | undefined;
 	let outputMeta: { lineCount: number; charCount: number } | undefined;
 	let releaseWakeHold: (() => void) | undefined;
+	let willRetryNatively = false;
 
 	// Reserve the controller's exclusive per-session turn lock BEFORE registering the live
 	// session in AgentRegistry, and hold it across startup parked-IRC drain, initial execution,
@@ -4056,7 +4161,51 @@ export async function runAgySubagent(options: ExecutorOptions, config: AgySubage
 			lastOutcome.aborted ||
 			Boolean(combinedAbort.signal.aborted) ||
 			registeredRef.status === "aborted";
+
+		abortReason = wasAborted
+			? runtimeExceeded
+				? `Subagent exceeded task.maxRuntimeMs (${maxRuntimeMs}ms)`
+				: (lastOutcome.abortReason ?? abortReasonOf(combinedAbort.signal, "Cancelled"))
+			: undefined;
+		exitCode = wasAborted ? 1 : lastOutcome.exitCode;
+		error = wasAborted ? (abortReason ?? lastOutcome.error) : lastOutcome.error;
+
+		let rawOutput = typeof lastOutcome.response === "string" ? lastOutcome.response : "";
+		const tailText = progressReporter.getTailText().trim();
+		if (wasAborted && !rawOutput.trim() && tailText.length > 0) {
+			const snippet = previewLine(tailText, 200);
+			rawOutput = `[cancelled after ${progress.requests} req, ${progress.tokens} tok — last activity: "${snippet}"]`;
+		}
+
+		const provisionalResult: SingleResult = {
+			index,
+			id,
+			agent: agent.name,
+			agentSource: agent.source,
+			task,
+			assignment,
+			description: progress.description,
+			exitCode,
+			output: rawOutput,
+			stderr: lastOutcome.stderr || error || "",
+			truncated: false,
+			durationMs: Date.now() - startTime,
+			tokens: progress.tokens,
+			requests: progress.requests,
+			modelOverride,
+			modelRole,
+			resolvedModel: progress.resolvedModel,
+			resolvedModelIdentity: progress.resolvedModelIdentity,
+			error,
+			...(wasAborted ? { aborted: true, abortReason } : {}),
+		};
+		willRetryNatively =
+			runnerOptions?.suppressTerminalOnUsageLimit === true &&
+			!signal?.aborted &&
+			isAgyUsageLimitFailure(provisionalResult);
+
 		const adoptConversationId =
+			!willRetryNatively &&
 			!wasAborted &&
 			options.keepAlive !== false &&
 			worktree === undefined &&
@@ -4104,25 +4253,26 @@ export async function runAgySubagent(options: ExecutorOptions, config: AgySubage
 				registry.unregister(id, registeredRef);
 			} else if (registeredRef.status === "aborted") {
 				wasAborted = true;
+				willRetryNatively = false;
 			}
 		}
 
-		abortReason = wasAborted
-			? runtimeExceeded
+		if (wasAborted) {
+			abortReason = runtimeExceeded
 				? `Subagent exceeded task.maxRuntimeMs (${maxRuntimeMs}ms)`
-				: (lastOutcome.abortReason ?? abortReasonOf(combinedAbort.signal, "Cancelled"))
-			: undefined;
-		exitCode = wasAborted ? 1 : lastOutcome.exitCode;
-		error = wasAborted ? (abortReason ?? lastOutcome.error) : lastOutcome.error;
-
-		let rawOutput = typeof lastOutcome.response === "string" ? lastOutcome.response : "";
-		const tailText = progressReporter.getTailText().trim();
-		if (wasAborted && !rawOutput.trim() && tailText.length > 0) {
-			const snippet = previewLine(tailText, 200);
-			rawOutput = `[cancelled after ${progress.requests} req, ${progress.tokens} tok — last activity: "${snippet}"]`;
+				: (lastOutcome.abortReason ?? abortReasonOf(combinedAbort.signal, "Cancelled"));
+			exitCode = 1;
+			error = abortReason ?? lastOutcome.error;
 		}
 
 		truncatedOutput = rawOutput;
+		if (willRetryNatively) {
+			// Clean up the failed temporary agy transcript so the native retry can create a fresh `<id>.jsonl`.
+			await transcript?.discard();
+			controller.setTranscriptPath(undefined);
+			return;
+		}
+
 		try {
 			const structured = finalizeStructuredOutput({
 				outputSchema,
@@ -4201,7 +4351,7 @@ export async function runAgySubagent(options: ExecutorOptions, config: AgySubage
 			if (registry.get(id) === registeredRef && registeredRef.status !== "aborted") {
 				registry.unregister(id, registeredRef);
 			}
-			if (options.onRelease) {
+			if (options.onRelease && !willRetryNatively) {
 				try {
 					await options.onRelease();
 				} catch (err) {
@@ -4209,40 +4359,42 @@ export async function runAgySubagent(options: ExecutorOptions, config: AgySubage
 				}
 			}
 		}
-		finalSessionFile = await transcript?.verifyLivePath();
+		finalSessionFile = willRetryNatively ? undefined : await transcript?.verifyLivePath();
 	} finally {
 		await transcript?.close().catch(() => {});
 	}
 
 	const { lastOutcome, completedInputTokens, completedOutputTokens, completedCacheReadTokens } = summary;
 	controller.setTranscriptPath(finalSessionFile);
-	progressReporter.schedule(true);
-	emitSubagentFrameSafely(
-		options.eventBus,
-		options.subagentEventBus,
-		TASK_SUBAGENT_LIFECYCLE_CHANNEL,
-		{
-			id,
-			agent: agent.name,
-			parentToolCallId: options.parentToolCallId,
-			detached: options.detached,
-			agentSource: agent.source,
-			description: progress.description,
-			...(finalSessionFile ? { sessionFile: finalSessionFile } : {}),
-			status: progress.status,
-			index,
-		},
-		{ id, status: progress.status },
-	);
+	if (!willRetryNatively) {
+		progressReporter.schedule(true);
+		emitSubagentFrameSafely(
+			options.eventBus,
+			options.subagentEventBus,
+			TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+			{
+				id,
+				agent: agent.name,
+				parentToolCallId: options.parentToolCallId,
+				detached: options.detached,
+				agentSource: agent.source,
+				description: progress.description,
+				...(finalSessionFile ? { sessionFile: finalSessionFile } : {}),
+				status: progress.status,
+				index,
+			},
+			{ id, status: progress.status },
+		);
 
-	invokeObserverSafely("agy setHistory failed", { id }, () => {
-		registry.setHistory(id, {
-			agent: agent.name,
-			modelRole,
-			resolvedModel: progress.resolvedModel,
-			...(outputPath ? { outputPath } : {}),
+		invokeObserverSafely("agy setHistory failed", { id }, () => {
+			registry.setHistory(id, {
+				agent: agent.name,
+				modelRole,
+				resolvedModel: progress.resolvedModel,
+				...(outputPath ? { outputPath } : {}),
+			});
 		});
-	});
+	}
 
 	releaseWakeHold?.();
 

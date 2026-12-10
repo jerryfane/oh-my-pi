@@ -11,7 +11,7 @@ import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import { isLocalAgentSession } from "../../src/session/agent-session-handle";
 import { CostGate } from "../../src/session/cost-gate";
-import { resolveAgySubagentConfig } from "../../src/task/agy-cli-runner";
+import { isAgyUsageLimitFailure, resolveAgySubagentConfig } from "../../src/task/agy-cli-runner";
 import {
 	type ExecutorOptions,
 	runSubagentFollowUpTurn,
@@ -19,7 +19,7 @@ import {
 	type SubagentToolResult,
 } from "../../src/task/executor";
 import { runIsolatedSubprocess } from "../../src/task/isolation-runner";
-import type { AgentProgress } from "../../src/task/task-details";
+import type { AgentProgress, SingleResult } from "../../src/task/task-details";
 import type { AgentDefinition, SubagentLifecyclePayload, SubagentProgressPayload } from "../../src/task/types";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../../src/task/types";
 import type { ThreadService } from "../../src/thread/services";
@@ -3280,4 +3280,88 @@ exit 0
 		);
 		expect(persistedTotals).toEqual({ input: 0, output: 0, cacheRead: 0, totalTokens: 0 });
 	}, 30_000);
+
+	it("classifies usage-limit/quota failures strictly without false-matching timeouts, aborts, or generic errors", () => {
+		const makeResult = (overrides: Partial<SingleResult> & { stopReason?: string } = {}): SingleResult =>
+			({
+				index: 0,
+				id: "Classify-1",
+				agent: "task",
+				agentSource: "bundled",
+				task: "check",
+				exitCode: 1,
+				output: "",
+				stderr: "",
+				truncated: false,
+				durationMs: 100,
+				tokens: 0,
+				requests: 0,
+				...overrides,
+			}) as SingleResult;
+
+		// Positive usage-limit / quota exhaustion failures
+		for (const msg of [
+			"Antigravity-cli account usage limit reached",
+			"account usage limit exceeded",
+			"usage limit reached",
+			"⚠ Individual quota reached. Resets in 124h22m23s.",
+			"quota exceeded for model",
+			"You have exceeded your quota",
+			"RESOURCE_EXHAUSTED",
+			"⚠ API error (attempt 7): RESOURCE_EXHAUSTED (code 429): Quota exceeded",
+			"HTTP 429 rate_limit_exceeded: quota exhausted",
+			'{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}',
+		]) {
+			expect(isAgyUsageLimitFailure(makeResult({ error: msg }))).toBe(true);
+			expect(isAgyUsageLimitFailure(makeResult({ stderr: msg }))).toBe(true);
+		}
+		// Fallback to output only when error/stderr are empty or generic agy exit placeholders
+		expect(
+			isAgyUsageLimitFailure(
+				makeResult({ error: "", stderr: "", output: "Antigravity-cli account usage limit reached" }),
+			),
+		).toBe(true);
+		expect(
+			isAgyUsageLimitFailure(
+				makeResult({
+					error: "agy exited with status ERROR",
+					stderr: "agy exited with status ERROR",
+					output: "⚠ Individual quota reached. Resets in 12h.",
+				}),
+			),
+		).toBe(true);
+
+		// Must NOT match exitCode 0, aborted, or stopReason === "aborted"
+		expect(isAgyUsageLimitFailure(makeResult({ exitCode: 0, error: "usage limit reached" }))).toBe(false);
+		expect(isAgyUsageLimitFailure(makeResult({ aborted: true, error: "usage limit reached" }))).toBe(false);
+		expect(isAgyUsageLimitFailure(makeResult({ stopReason: "aborted", error: "usage limit reached" }))).toBe(false);
+
+		// Must NOT match timeouts, generic crashes, auth errors, syntax errors, capacity/concurrency errors, or prose mentions
+		for (const msg of [
+			"Request timed out",
+			"ETIMEDOUT connecting to upstream",
+			"DEADLINE_EXCEEDED: context deadline exceeded",
+			"Subagent exceeded task.maxRuntimeMs (60000ms)",
+			"Operation timeout while checking quota",
+			"AbortError: signal aborted (usage limit)",
+			"boom from agy",
+			"401 Unauthorized: invalid API key",
+			"SyntaxError: Unexpected token",
+			"HTTP 429 Too Many Requests",
+			"Too many concurrent requests",
+			'{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}',
+		]) {
+			expect(isAgyUsageLimitFailure(makeResult({ error: msg, stderr: msg }))).toBe(false);
+		}
+		// Specific non-quota error must not be overridden by quota prose in output
+		expect(
+			isAgyUsageLimitFailure(
+				makeResult({
+					error: "boom from agy",
+					stderr: "boom from agy",
+					output: "Discussing Antigravity-cli account usage limit reached in docs",
+				}),
+			),
+		).toBe(false);
+	});
 });
