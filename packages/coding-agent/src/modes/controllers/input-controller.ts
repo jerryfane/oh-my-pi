@@ -1884,7 +1884,11 @@ export class InputController {
 			if (this.#isLocalExtensionCommand(text)) {
 				this.#clearDraft(text, richText);
 				try {
-					await this.ctx.session.prompt(text, { images: inputImages, richText, onPromptAdmitted: activity.settle });
+					await this.ctx.session.prompt(text, {
+						images: inputImages,
+						richText,
+						onPromptAdmitted: activity.settle,
+					});
 				} catch (error) {
 					this.#restoreFailedSubmission(richText ?? text, inputImages, inputImageLinks, error);
 				}
@@ -2157,7 +2161,11 @@ export class InputController {
 				const input = { richText, images, imageLinks };
 				const result = entry.tui
 					? await executeBuiltinSlashCommand(text, { ctx: this.ctx, input }, { onDispatch: activity.settle })
-					: await executeViewedBuiltinSlashCommand(text, { ctx: this.ctx, input }, { onDispatch: activity.settle });
+					: await executeViewedBuiltinSlashCommand(
+							text,
+							{ ctx: this.ctx, input },
+							{ onDispatch: activity.settle },
+						);
 				if (result === true) {
 					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text, richText);
 					return;

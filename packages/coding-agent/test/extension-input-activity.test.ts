@@ -274,7 +274,7 @@ describe("extension input activity", () => {
 		});
 
 		// Enter submission waits on input hook -> submitting is true while hook is pending
-		const enterPromise = created.composer.onSubmit?.("hello world");
+		const enterPromise = created.composer.onSubmit?.("hello world", ["hello world"]);
 		await Bun.sleep(0);
 		expect(ui.getInputActivity().submitting).toBe(true);
 
@@ -286,14 +286,14 @@ describe("extension input activity", () => {
 		// Submission whose prompt dispatch rejects must clear submitting and restore draft
 		promptSpy.mockRejectedValueOnce(new Error("prompt exploded"));
 		created.composer.setText("");
-		await created.composer.onSubmit?.("will explode");
+		await created.composer.onSubmit?.("will explode", ["will explode"]);
 		expect(ui.getInputActivity().submitting).toBe(false);
 		expect(ui.getInputActivity().hasDraft).toBe(true);
 
 		// Submission whose input hook pipeline rejects must also clear submitting and restore draft
 		const emitSpy = vi.spyOn(runner, "emitInput").mockRejectedValueOnce(new Error("input hook rejected"));
 		created.composer.setText("");
-		await created.composer.onSubmit?.("hook rejects");
+		await created.composer.onSubmit?.("hook rejects", ["hook rejects"]);
 		expect(emitSpy).toHaveBeenCalledTimes(1);
 		expect(ui.getInputActivity().submitting).toBe(false);
 		expect(ui.getInputActivity().hasDraft).toBe(true);
@@ -324,7 +324,9 @@ describe("extension input activity", () => {
 			return true;
 		});
 
-		const submitPromise = created.composer.onSubmit?.("/loop 1 run the first iteration");
+		const submitPromise = created.composer.onSubmit?.("/loop 1 run the first iteration", [
+			"/loop 1 run the first iteration",
+		]);
 		await Bun.sleep(0);
 		expect(modeChangedActivities.length).toBeGreaterThan(0);
 		expect(modeChangedActivities.every(snap => snap.submitting)).toBe(true);
@@ -336,7 +338,7 @@ describe("extension input activity", () => {
 		expect(ui.getInputActivity().submitting).toBe(false);
 
 		// Bare /loop toggles loop mode off without a prompt and settles submitting cleanly
-		await created.composer.onSubmit?.("/loop");
+		await created.composer.onSubmit?.("/loop", ["/loop"]);
 		expect(ui.getInputActivity().submitting).toBe(false);
 	});
 
@@ -412,8 +414,8 @@ describe("extension input activity", () => {
 			return true;
 		});
 
-		const first = created.composer.onSubmit?.("first prompt");
-		const second = created.composer.onSubmit?.("second prompt");
+		const first = created.composer.onSubmit?.("first prompt", ["first prompt"]);
+		const second = created.composer.onSubmit?.("second prompt", ["second prompt"]);
 		await Bun.sleep(0);
 		expect(ui.getInputActivity().submitting).toBe(true);
 

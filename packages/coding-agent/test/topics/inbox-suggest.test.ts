@@ -136,8 +136,7 @@ async function openInbox(
 		sessionManager: manager,
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		modelRegistry: new ModelRegistry(auth),
-		createTopicsHost: () =>
-			createTopicsHost(toolSession, { inbox: sessionInbox(session), summarize }),
+		createTopicsHost: () => createTopicsHost(toolSession, { inbox: sessionInbox(session), summarize }),
 	});
 	sessions.push(session);
 	const host = await session.getTopicsHost();
@@ -1074,7 +1073,9 @@ describe("Inbox writes (#6 review)", () => {
 		expect(changes).not.toContain("suggestion-dismissed");
 		flush.mockRestore();
 
-		expect(await inbox.host.dismissSuggestion({ suggestionId: id, by: "owner" })).toEqual({ alreadyDismissed: false });
+		expect(await inbox.host.dismissSuggestion({ suggestionId: id, by: "owner" })).toEqual({
+			alreadyDismissed: false,
+		});
 		expect(changes).toContain("suggestion-dismissed");
 		const states = inbox.manager
 			.getEntries()
@@ -1203,7 +1204,10 @@ describe("Inbox suggestions and Organise", () => {
 
 		await inbox.session.prompt("anything else?");
 		await inbox.session.waitForIdle();
-		const board = inbox.requests.at(-1)!.map(textOf).find(text => text.includes("<topic-board>"));
+		const board = inbox.requests
+			.at(-1)!
+			.map(textOf)
+			.find(text => text.includes("<topic-board>"));
 		expect(board).toContain("Diokan deal (suggestion sg_");
 	});
 
