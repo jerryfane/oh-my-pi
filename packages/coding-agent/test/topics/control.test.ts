@@ -271,7 +271,11 @@ describe("topics control socket", () => {
 			},
 		};
 		let enabled = true;
-		stop = await startTopicsControl({ path: socketPath, token: TOKEN, topics: async () => (enabled ? host : undefined) });
+		stop = await startTopicsControl({
+			path: socketPath,
+			token: TOKEN,
+			topics: async () => (enabled ? host : undefined),
+		});
 		const client = await connect(socketPath);
 		client.send({ type: "hello", token: TOKEN });
 		await client.next();
@@ -283,7 +287,12 @@ describe("topics control socket", () => {
 		};
 		for (const [id, frame] of Object.entries(frames)) {
 			client.send({ id, ...frame });
-			expect(await client.next()).toMatchObject({ id, success: false, code: refusals[id], error: expect.any(String) });
+			expect(await client.next()).toMatchObject({
+				id,
+				success: false,
+				code: refusals[id],
+				error: expect.any(String),
+			});
 		}
 		client.send({ id: "plain", type: "topics_send", topicId: "Diokan", message: "" });
 		const plain = await client.next();
@@ -705,7 +714,12 @@ describe.skipIf(process.getuid === undefined)("topics control socket path", () =
 			},
 		};
 		const notices: string[] = [];
-		stop = await offerTopicsControl(bus, async () => fakeHost([]), root!, message => notices.push(message));
+		stop = await offerTopicsControl(
+			bus,
+			async () => fakeHost([]),
+			root!,
+			message => notices.push(message),
+		);
 
 		expect(stop).toBeUndefined();
 		expect(published).toBeDefined();
