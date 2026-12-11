@@ -12,7 +12,7 @@ import {
 	shakeRegionKey,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
-import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { convertMessageToLlm } from "../src/compaction/messages";
 import { createAssistantMessage } from "./helpers";
 import { messageEntry, toolResult } from "./helpers/uagent2";
@@ -343,8 +343,11 @@ describe("planProgressiveShake", () => {
 			]),
 		);
 		const criticalTokens = tokenizer.countMessage(entries[0].message) + tokenizer.countMessage(entries[1].message);
-		// Tight target fits the critical turn verbatim + collapsed 1-line stubs, but NOT 11 uncollapsed pairs.
-		const targetTokens = criticalTokens + 150;
+		// Headroom for the critical turn plus the stub pairs a collapse leaves
+		// behind: the emptied `toolCall` and the one-line note in its result. Below
+		// this the plan cannot reach the target without eating the critical turn,
+		// which is exactly what the pricing fix prevents.
+		const targetTokens = criticalTokens + 200;
 		const plan = planProgressiveShake(entries, tokenizer, cfg({ targetTokens }), { scores, artifactId: "8" });
 
 		expect(plan.items.some(i => i.region.kind === "toolExchange" && i.level === "collapse")).toBe(true);
@@ -352,19 +355,124 @@ describe("planProgressiveShake", () => {
 		expect(plan.items.some(i => i.region.entry === entries[1])).toBe(false);
 
 		applyShakeRegions(plan.items);
-		// Every collapsed toolResult drops out of convertMessageToLlm and counts as 0 tokens,
-		// and its paired toolCall block was removed from the assistant message.
+		// Each collapsed exchange becomes a stub pair: the toolCall stays on the
+		// assistant message with emptied arguments and the paired toolResult
+		// carries the compact note in harness voice (never assistant text, #22412).
 		const collapsedItems = plan.items.filter(i => i.region.kind === "toolExchange");
 		expect(collapsedItems.length).toBeGreaterThan(0);
 		for (const item of collapsedItems) {
 			const region = item.region;
 			if (region.kind !== "toolExchange") continue;
-			const tr = region.entry.message;
-			expect(convertMessageToLlm(tr)).toBeUndefined();
-			expect(tokenizer.countMessage(tr)).toBe(0);
+			const tr = region.entry.message as ToolResultMessage;
+			const llm = convertMessageToLlm(tr);
+			expect(llm).toBeDefined();
+			expect(tr.collapsedAt).toBeUndefined();
+			expect(tr.collapsedStub).toBe(true);
+			const trText = (tr.content.find(b => b.type === "text") as TextContent | undefined)?.text ?? "";
+			expect(trText).toContain(`[collapsed 1 tool call (${region.toolName})`);
 			const asst = region.assistantEntry.message as AssistantMessage;
-			expect(asst.content.some(b => b.type === "toolCall" && b.id === region.toolCallId)).toBe(false);
-			expect(asst.content.some(b => b.type === "text" && b.text.includes("[collapsed "))).toBe(true);
+			const keptCall = asst.content.find(b => b.type === "toolCall" && b.id === region.toolCallId);
+			expect(keptCall).toBeDefined();
+			if (keptCall?.type === "toolCall") {
+				expect(keptCall.arguments).toEqual({});
+			}
+			expect(asst.content.some(b => b.type === "text" && b.text.includes("[collapsed "))).toBe(false);
 		}
+
+		// The stub pair survives the collapse, so the plan must still fit the budget
+		// it was priced against. One collapse's survivor cost is the tolerance:
+		// the planner prices a call at an estimate (`+14` on top of the rendered
+		// arguments), not at the provider's count of the real block.
+		let measured = 0;
+		for (const entry of entries) measured += tokenizer.countMessage(entry.message);
+		expect(measured).toBeLessThanOrEqual(targetTokens + 30);
+		expect(plan.tokensAfter).toBeLessThanOrEqual(targetTokens);
+
+		// A second pass must treat the stubs as already collapsed instead of
+		// re-collapsing them for phantom savings: none of the pairs collapsed above
+		// may come back as a candidate.
+		const collapsedIds = new Set(collapsedItems.map(i => (i.region as { toolCallId: string }).toolCallId));
+		const secondPass = collectAllShakeRegions(entries, tokenizer, cfg({ targetTokens: 1 }));
+		const reappeared = secondPass.filter(
+			region => region.kind === "toolExchange" && collapsedIds.has(region.toolCallId),
+		);
+		expect(reappeared).toHaveLength(0);
+	});
+
+	test("keeps collapsed tool-exchange notes out of assistant text, strips thoughtSignature, and preserves prose", () => {
+		const toolOnlyAssistant = messageEntry(
+			createAssistantMessage([
+				{
+					type: "toolCall",
+					id: "c-bash-only",
+					name: "bash",
+					arguments: { command: "tail -n 200 /var/log/app.log" },
+					thoughtSignature: "sig_tool_only",
+				},
+			]),
+		);
+		const toolOnlyResult = messageEntry(
+			toolResult("bash", multilineOutput("log-line", 60), { toolCallId: "c-bash-only" }),
+		);
+		const proseAndToolAssistant = messageEntry(
+			createAssistantMessage([
+				{ type: "text", text: "Checking the remaining log lines." },
+				{
+					type: "toolCall",
+					id: "c-bash-prose",
+					name: "bash",
+					arguments: { command: "grep ERROR /var/log/app.log" },
+					thoughtSignature: "sig_with_prose",
+				},
+			]),
+		);
+		const proseAndToolResult = messageEntry(
+			toolResult("bash", multilineOutput("err-line", 60), { toolCallId: "c-bash-prose" }),
+		);
+		const entries = [
+			toolOnlyAssistant,
+			toolOnlyResult,
+			proseAndToolAssistant,
+			proseAndToolResult,
+			messageEntry(assistantText("final reply")),
+		];
+		const plan = planProgressiveShake(entries, tokenizer, cfg({ targetTokens: 1 }), { artifactId: "636" });
+		const collapsed = plan.items.filter(i => i.region.kind === "toolExchange");
+		expect(collapsed).toHaveLength(2);
+
+		applyShakeRegions(plan.items);
+
+		// Tool-only turn must NOT gain a synthetic assistant text block (prevents Gemini mimicry).
+		const toolOnlyMsg = toolOnlyAssistant.message as AssistantMessage;
+		expect(toolOnlyMsg.content.filter(b => b.type === "text")).toHaveLength(0);
+		expect(toolOnlyMsg.content).toEqual([{ type: "toolCall", id: "c-bash-only", name: "bash", arguments: {} }]);
+
+		// Turn with prose keeps its original prose intact with zero appended `[collapsed ...]` marker.
+		const proseMsg = proseAndToolAssistant.message as AssistantMessage;
+		expect(proseMsg.content).toEqual([
+			{ type: "text", text: "Checking the remaining log lines." },
+			{ type: "toolCall", id: "c-bash-prose", name: "bash", arguments: {} },
+		]);
+
+		// Both paired tool results carry the recovery note in harness voice and stay visible to the LLM.
+		for (const resEntry of [toolOnlyResult, proseAndToolResult]) {
+			const tr = resEntry.message as ToolResultMessage;
+			expect(tr.collapsedStub).toBe(true);
+			expect(tr.collapsedAt).toBeUndefined();
+			const llm = convertMessageToLlm(tr);
+			expect(llm).toBeDefined();
+			expect(llm?.role).toBe("toolResult");
+			const text = (tr.content[0] as TextContent | undefined)?.text ?? "";
+			expect(text).toBe("[collapsed 1 tool call (bash) — recover: local://636.log]");
+		}
+	});
+
+	test("keeps legacy collapsedAt tool results omitted from LLM context and token counts", () => {
+		const legacy = toolResult("bash", "old collapsed output", {
+			toolCallId: "c-legacy",
+			collapsedAt: 1_700_000_000_000,
+		});
+		expect(convertMessageToLlm(legacy)).toBeUndefined();
+		expect(tokenizer.countMessage(legacy)).toBe(0);
 	});
 });
