@@ -75,4 +75,12 @@ describe("OAuthCallbackFlow manual input retries", () => {
 			error: undefined,
 		});
 	});
+
+	it("keeps a question mark inside a pasted bare query value", () => {
+		expect(parseCallbackInput("code=abc?def&state=flow-state")).toEqual({
+			code: "abc?def",
+			state: "flow-state",
+			error: undefined,
+		});
+	});
 });
