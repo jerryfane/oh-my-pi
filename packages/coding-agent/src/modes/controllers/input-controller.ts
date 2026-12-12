@@ -673,7 +673,14 @@ export class InputController {
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
 				text,
-				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, audios, richText, onPromptAdmitted }),
+				() =>
+					this.ctx.session.prompt(text, {
+						streamingBehavior: "steer",
+						images,
+						audios,
+						richText,
+						onPromptAdmitted,
+					}),
 				{ imageCount: images?.length ?? 0, richText },
 			);
 			onForwarded(forwarded);
@@ -1780,12 +1787,9 @@ export class InputController {
 				const input = { richText, images: inputImages, imageLinks: inputImageLinks };
 				let slashResult: string | boolean;
 				try {
-					slashResult = await executeBuiltinSlashCommand(
-						text,
-						{ ctx: this.ctx, input, draftDetached },
-						"main",
-						{ onDispatch: activity.settle },
-					);
+					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached }, "main", {
+						onDispatch: activity.settle,
+					});
 				} catch (error) {
 					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
 					// this caller — the one that took the draft's images out of the
@@ -2942,6 +2946,7 @@ export class InputController {
 						draftDetached: true,
 						followUp: origin,
 					},
+					"main",
 					{ onDispatch: activity.settle },
 				);
 				const remaining = this.#settleSlashCommand(text, slashResult, richText);

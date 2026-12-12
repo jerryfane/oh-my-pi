@@ -100,8 +100,7 @@ import {
 } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-session-types";
-import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
-import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
+import type { ArtifactManagerApi } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { type FirstTurnOutcome, type TranscriptPreamble, watchFirstTurn } from "../session/inbox-epoch";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
