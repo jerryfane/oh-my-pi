@@ -1278,18 +1278,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	getEvictedJob(id: string, filter?: AsyncJobFilter): EvictedJob | undefined {
 		const record = this.#evicted.get(id);
-		if (!record) return undefined;
-		if (filter?.ownerId !== undefined && record.ownerId !== filter.ownerId) return undefined;
-		if (filter?.excludeJobIds?.includes(id)) return undefined;
+		if (!record || (filter && (record.ownerId !== filter.ownerId || filter.excludeJobIds?.includes(id)))) {
+			return undefined;
+		}
 		return record;
 	}
 
 	getEvictedJobs(filter?: AsyncJobFilter): EvictedJob[] {
 		const records = [...this.#evicted.values()].reverse();
-		const excluded = filter?.excludeJobIds?.length ? new Set(filter.excludeJobIds) : undefined;
-		return records.filter(
-			record => (filter?.ownerId === undefined || record.ownerId === filter.ownerId) && !excluded?.has(record.id),
-		);
+		if (!filter) return records;
+		const excluded = filter.excludeJobIds?.length ? new Set(filter.excludeJobIds) : undefined;
+		return records.filter(record => record.ownerId === filter.ownerId && !excluded?.has(record.id));
 	}
 
 	async waitForAll(): Promise<void> {
