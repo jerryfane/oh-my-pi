@@ -100,7 +100,16 @@ describe("OAuthCallbackFlow manual input retries", () => {
 		});
 	});
 
+	it("parses a scheme-less loopback root callback without a path", () => {
+		expect(parseCallbackInput("127.0.0.1:54545?code=opaque&state=flow-state")).toEqual({
+			code: "opaque",
+			state: "flow-state",
+			error: undefined,
+		});
+	});
+
 	it("binds the exact redirect URI's port when no preferred port is given", () => {
+		expect(new FixedStateFlow({}, { redirectUri: "http://127.0.0.1:80/callback" }).preferredPort).toBe(80);
 		const flow = new FixedStateFlow({}, { redirectUri: "http://127.0.0.1:40995/callback" });
 		expect(flow.preferredPort).toBe(40995);
 		expect(new FixedStateFlow({}, {}).preferredPort).toBe(54545);

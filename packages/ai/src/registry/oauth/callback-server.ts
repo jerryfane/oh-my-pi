@@ -762,15 +762,17 @@ export abstract class OAuthCallbackFlow {
 	}
 }
 
-/** `host[:port]/path` with a hostname, IPv4 or bracketed IPv6 host. */
-const SCHEMELESS_ADDRESS = /^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d+)?\/\S*$/;
+/** `host[:port][/path]` with a hostname, IPv4 or bracketed IPv6 host. */
+const SCHEMELESS_ADDRESS = /^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d+)?(?:\/\S*)?$/;
 
 /** Port of an exact `redirectUri`, so an omitted `preferredPort` binds the advertised socket. */
 function redirectUriPort(redirectUri: string | undefined): number | undefined {
 	if (!redirectUri) return undefined;
 	try {
-		const { port } = new URL(redirectUri);
-		return port ? Number(port) : undefined;
+		const { port, protocol } = new URL(redirectUri);
+		if (port) return Number(port);
+		// WHATWG URL drops the scheme's default port: `http://127.0.0.1:80/` has port "".
+		return protocol === "http:" ? 80 : undefined;
 	} catch {
 		return undefined;
 	}
