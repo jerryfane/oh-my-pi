@@ -423,6 +423,8 @@ export interface AsyncJobRegisterOptions {
  */
 export interface AsyncJobFilter {
 	ownerId: string | undefined;
+	/** Job ids to exclude from matching (e.g. independent topic turns preserved across Inbox `/clear`). */
+	excludeJobIds?: readonly string[];
 }
 
 /** What a job body receives from {@link AsyncJobManagerApi.register}. */
@@ -518,7 +520,12 @@ export interface AsyncJobManagerApi {
 	isJobResultConsumed(jobId: string): boolean;
 	/** Cancel running jobs (scoped by `filter`), aborting each with `reason`. */
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void;
-	closeOwnerJobs(ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown): void;
+	closeOwnerJobs(
+		ownerId: string,
+		lifecycle: "interactive" | "externalHost",
+		reason?: unknown,
+		excludeJobIds?: readonly string[],
+	): void;
 	/**
 	 * Hand all of a finishing subagent's running bash jobs to its parent, atomically
 	 * with respect to registration. Returns the rows the parent must hear about.
@@ -691,9 +698,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	#filterJobs(jobs: Iterable<AsyncJob>, filter?: AsyncJobFilter): AsyncJob[] {
 		if (!filter) return Array.from(jobs);
+		const excluded = filter.excludeJobIds?.length ? new Set(filter.excludeJobIds) : undefined;
 		const out: AsyncJob[] = [];
 		for (const job of jobs) {
-			if (job.ownerId === filter.ownerId) out.push(job);
+			if (job.ownerId !== filter.ownerId) continue;
+			if (excluded?.has(job.id)) continue;
+			out.push(job);
 		}
 		return out;
 	}
@@ -996,7 +1006,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	cancel(id: string, filter?: AsyncJobFilter): boolean {
 		const job = this.#jobs.get(id);
 		if (!job) return false;
-		if (filter && job.ownerId !== filter.ownerId) return false;
+		if (filter && (job.ownerId !== filter.ownerId || filter.excludeJobIds?.includes(id))) return false;
 		if (job.status !== "running") return false;
 		job.status = "cancelled";
 		job.abortController.abort();
@@ -1211,13 +1221,21 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.#evictJob(id);
 	}
 
-	closeOwnerJobs(ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown): void {
-		this.#closeJobs({ ownerId }, lifecycle === "interactive", reason);
+	closeOwnerJobs(
+		ownerId: string,
+		lifecycle: "interactive" | "externalHost",
+		reason?: unknown,
+		excludeJobIds?: readonly string[],
+	): void {
+		const filter: AsyncJobFilter = excludeJobIds?.length ? { ownerId, excludeJobIds } : { ownerId };
+		this.#closeJobs(filter, lifecycle === "interactive", reason);
 	}
 
 	#closeJobs(filter: AsyncJobFilter | undefined, interactive: boolean, reason?: unknown): void {
+		const excluded = filter?.excludeJobIds?.length ? new Set(filter.excludeJobIds) : undefined;
 		for (const job of this.#jobs.values()) {
-			if (job.origin !== "shellChild" || (filter && job.ownerId !== filter.ownerId)) continue;
+			if (job.origin !== "shellChild" || (filter && job.ownerId !== filter.ownerId) || excluded?.has(job.id))
+				continue;
 			if (interactive) this.#suppressedDeliveries.add(job.id);
 			else this.retireShellJob(job.id, job.generation);
 		}
@@ -1260,13 +1278,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	getEvictedJob(id: string, filter?: AsyncJobFilter): EvictedJob | undefined {
 		const record = this.#evicted.get(id);
-		if (!record || (filter && record.ownerId !== filter.ownerId)) return undefined;
+		if (!record || (filter && (record.ownerId !== filter.ownerId || filter.excludeJobIds?.includes(id)))) {
+			return undefined;
+		}
 		return record;
 	}
 
 	getEvictedJobs(filter?: AsyncJobFilter): EvictedJob[] {
 		const records = [...this.#evicted.values()].reverse();
-		return filter ? records.filter(record => record.ownerId === filter.ownerId) : records;
+		if (!filter) return records;
+		const excluded = filter.excludeJobIds?.length ? new Set(filter.excludeJobIds) : undefined;
+		return records.filter(record => record.ownerId === filter.ownerId && !excluded?.has(record.id));
 	}
 
 	async waitForAll(): Promise<void> {

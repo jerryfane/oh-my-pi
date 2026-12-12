@@ -11,6 +11,7 @@ import {
 } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import { $envpos, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
+import { AGY_CLI_PROVIDER } from "./agy-parser";
 import { ChunkedInsert } from "./chunked-insert";
 import { classifyAgentType, type ParseSessionResult, readResetFork, type SessionParserState } from "./parser";
 import { ensureRollupSchema, getDailyActivityFromRollup } from "./rollup";
@@ -133,6 +134,9 @@ const NO_CACHE_INPUT_BACKFILL_KEY = "cost_no_cache_input_v1";
 // value stored is the version that ran it), since only a catalog update can
 // price a model it could not price before.
 const CATALOG_COST_BACKFILL_KEY = "catalog_cost_backfill";
+// Reprice previously-ingested `agy-cli` rows (which stored `cost_total = 0` and
+// `cost_unpriced = 1` before peer-catalog pricing shipped) once in place.
+const AGY_CLI_COST_BACKFILL_KEY = "agy_cli_catalog_cost_v1";
 // The Spotlight tables are filled by the parser; transcripts ingested before
 // they existed are re-parsed once. Only files modified since the experiment
 // shipped can hold its entries, so older cursors stay put.
@@ -210,7 +214,11 @@ export async function initDb(): Promise<Database> {
 		db = database;
 		return database;
 	} catch (error) {
-		database.close();
+		try {
+			database.close();
+		} catch {
+			// Ignore close errors after a failed initialization attempt.
+		}
 		throw error;
 	}
 }
@@ -474,7 +482,112 @@ function initializeStatsDatabase(database: Database): void {
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_tool_requested ON tool_approvals(tool_name, requested_at);
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_call ON tool_approvals(tool_call_id);
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_requested ON tool_approvals(requested_at);
+		CREATE INDEX IF NOT EXISTS idx_tool_calls_wait_lookup ON tool_calls(session_file, entry_id) WHERE tool_name = 'wait';
+
+		CREATE TABLE IF NOT EXISTS factory_prs (
+			repo TEXT NOT NULL,
+			number INTEGER NOT NULL,
+			title TEXT NOT NULL,
+			merged_at INTEGER NOT NULL,
+			merged_date TEXT NOT NULL,
+			additions INTEGER NOT NULL DEFAULT 0,
+			deletions INTEGER NOT NULL DEFAULT 0,
+			author TEXT,
+			url TEXT,
+			synced_at INTEGER NOT NULL,
+			PRIMARY KEY (repo, number)
+		);
+		CREATE INDEX IF NOT EXISTS idx_factory_prs_merged_at ON factory_prs(merged_at);
+
+		CREATE TABLE IF NOT EXISTS factory_pr_repos (
+			repo TEXT PRIMARY KEY,
+			last_synced_at INTEGER,
+			checkpoint_at INTEGER,
+			last_error TEXT,
+			backfilled INTEGER NOT NULL DEFAULT 0
+		);
 	`);
+
+	const factoryRepoColumns = database.query("PRAGMA table_info(factory_pr_repos)").all() as { name: string }[];
+	if (!factoryRepoColumns.some(column => column.name === "checkpoint_at")) {
+		database.run("ALTER TABLE factory_pr_repos ADD COLUMN checkpoint_at INTEGER");
+	}
+	// One-time invalidation of any pre-migration checkpoints (both missing checkpoint_at
+	// and completion-time timestamps copied by earlier builds) so upgraded DBs perform
+	// one recovery backfill before trusting incremental checkpoints.
+	const checkpointMigrated = database.query("SELECT 1 FROM meta WHERE key = 'factory_pr_checkpoint_v1'").get();
+	if (!checkpointMigrated) {
+		database.transaction(() => {
+			database.run("UPDATE factory_pr_repos SET checkpoint_at = NULL, backfilled = 0");
+			database.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('factory_pr_checkpoint_v1', '1')");
+		})();
+	}
+	// Canonicalize any legacy mixed-case repository keys in place so SQLite primary keys stay lowercase.
+	if (database.query("SELECT 1 FROM factory_prs WHERE repo != LOWER(repo) LIMIT 1").get()) {
+		database.transaction(() => {
+			database.run(`
+				CREATE TEMP TABLE _factory_prs_canon AS
+				WITH ranked AS (
+					SELECT
+						LOWER(repo) AS repo,
+						number,
+						title,
+						merged_at,
+						merged_date,
+						additions,
+						deletions,
+						author,
+						url,
+						synced_at,
+						ROW_NUMBER() OVER (
+							PARTITION BY LOWER(repo), number
+							ORDER BY synced_at DESC, merged_at DESC, rowid DESC
+						) AS rn
+					FROM factory_prs
+				)
+				SELECT repo, number, title, merged_at, merged_date, additions, deletions, author, url, synced_at
+				FROM ranked
+				WHERE rn = 1
+			`);
+			database.run("DELETE FROM factory_prs");
+			database.run(`
+				INSERT INTO factory_prs (repo, number, title, merged_at, merged_date, additions, deletions, author, url, synced_at)
+				SELECT repo, number, title, merged_at, merged_date, additions, deletions, author, url, synced_at
+				FROM _factory_prs_canon
+			`);
+			database.run("DROP TABLE _factory_prs_canon");
+		})();
+	}
+	if (database.query("SELECT 1 FROM factory_pr_repos WHERE repo != LOWER(repo) LIMIT 1").get()) {
+		database.transaction(() => {
+			database.run(`
+				CREATE TEMP TABLE _factory_pr_repos_canon AS
+				WITH ranked AS (
+					SELECT
+						LOWER(repo) AS repo,
+						last_synced_at,
+						checkpoint_at,
+						last_error,
+						backfilled,
+						ROW_NUMBER() OVER (
+							PARTITION BY LOWER(repo)
+							ORDER BY COALESCE(last_synced_at, -1) DESC, rowid DESC
+						) AS rn
+					FROM factory_pr_repos
+				)
+				SELECT repo, last_synced_at, checkpoint_at, last_error, backfilled
+				FROM ranked
+				WHERE rn = 1
+			`);
+			database.run("DELETE FROM factory_pr_repos");
+			database.run(`
+				INSERT INTO factory_pr_repos (repo, last_synced_at, checkpoint_at, last_error, backfilled)
+				SELECT repo, last_synced_at, checkpoint_at, last_error, backfilled
+				FROM _factory_pr_repos_canon
+			`);
+			database.run("DROP TABLE _factory_pr_repos_canon");
+		})();
+	}
 
 	const offsetColumns = database.query("PRAGMA table_info(file_offsets)").all() as { name: string }[];
 	if (!offsetColumns.some(column => column.name === "parser_state")) {
@@ -636,7 +749,6 @@ function initializeStatsDatabase(database: Database): void {
 	repairUserMessageLinks(database);
 	backfillPriorityPremiumRequests(database);
 	backfillAgentType(database);
-	backfillMissingCatalogCosts(database);
 	backfillNoCacheInputCosts(database);
 	backfillForkDuplicates(database);
 	reparseModifiedSince(database, SPOTLIGHT_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
@@ -648,6 +760,27 @@ function initializeStatsDatabase(database: Database): void {
 	reparseModifiedSince(database, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
 	reparseModifiedSince(database, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
 	ensureRollupSchema(database);
+	backfillMissingCatalogCosts(database);
+	backfillAgyCliCatalogCosts(database);
+}
+
+const AGY_EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh)$/;
+
+function agyPricingFallbacks(modelId: string): readonly (readonly [string, string])[] {
+	const stripped = modelId.replace(AGY_EFFORT_SUFFIX_RE, "");
+	const candidates = stripped !== modelId ? [modelId, stripped] : [modelId];
+	const fallbacks: Array<readonly [string, string]> = [];
+	for (const id of candidates) {
+		fallbacks.push(
+			["google", id],
+			["anthropic", id],
+			["openrouter", `google/${id}`],
+			["openrouter", `anthropic/${id}`],
+			["openrouter", `openai/${id}`],
+			["openrouter", id],
+		);
+	}
+	return fallbacks;
 }
 
 function hasBillableCost(cost: ModelCost): boolean {
@@ -666,13 +799,16 @@ function getCatalogCost(provider: string, modelId: string): ModelCost | null {
 	}
 
 	// openai-codex has no catalog pricing-peer row (its bundled rows carry
-	// their own prices); keep its first-party fallback here.
+	// their own prices); agy-cli mirrors Google/Anthropic/OpenRouter models
+	// with optional `-low`/`-medium`/`-high`/`-xhigh` effort suffixes.
 	const peer = pricingPeerFor(provider, modelId);
 	const fallbacks = peer
 		? peer.peers.map(peerProvider => [peerProvider, peer.peerId] as const)
 		: provider === "openai-codex"
 			? [["openai", modelId] as const]
-			: [];
+			: provider === AGY_CLI_PROVIDER
+				? agyPricingFallbacks(modelId)
+				: [];
 	for (const [fallbackProvider, fallbackId] of fallbacks) {
 		const fallbackCost = getBundledModelCost(fallbackProvider, fallbackId);
 		if (fallbackCost && hasBillableCost(fallbackCost)) {
@@ -765,11 +901,19 @@ function resolveStoredCost(stats: MessageStatsInput): ResolvedCost {
 		return { cost: storedCost ?? ZERO_USAGE_COST, unpriced: true };
 	}
 
+	const calculated = calculateCatalogCost(stats.provider, stats.model, stats.usage, stats.timestamp);
+	if (calculated) {
+		return { cost: calculated, unpriced: false };
+	}
+
+	// An unknown `agy-cli` model with no matching public peer rate card stays
+	// unpriced subscription usage rather than reporting as free ($0).
+	if (stats.provider === AGY_CLI_PROVIDER) {
+		return { cost: storedCost ?? ZERO_USAGE_COST, unpriced: true };
+	}
+
 	return {
-		cost:
-			calculateCatalogCost(stats.provider, stats.model, stats.usage, stats.timestamp) ??
-			storedCost ??
-			ZERO_USAGE_COST,
+		cost: storedCost ?? ZERO_USAGE_COST,
 		unpriced: false,
 	};
 }
@@ -794,6 +938,36 @@ function calculateNoCacheInputCost(
 	return calculateUncachedInputCost(cost, promptInputTokens, timestamp);
 }
 
+function repriceCatalogCostRows(database: Database, rows: readonly CostBackfillRow[]): void {
+	const update = database.query(`
+		UPDATE messages
+		SET cost_input = ?, cost_output = ?, cost_cache_read = ?, cost_cache_write = ?,
+			cost_total = ?, cost_no_cache_input = ?, cost_unpriced = 0
+		WHERE id = ?
+	`);
+	for (const row of rows) {
+		// A stored zero cannot distinguish missing historical prices from an
+		// explicitly free request. Never reprice recorded recurring-tariff
+		// usage: a zero ingested for such a card is permanent, because this
+		// backfill skips those rows. Re-parsing the session file is the only
+		// repair, and it works only once the entry's absent `cost` reaches
+		// `resolveStoredCost` as absence rather than as a synthesized zero.
+		// Dated rate cards need the row's timestamp to pick their card.
+		const schedule = getCatalogCost(row.provider, row.model)?.timeBased;
+		if (schedule && (hasRecurringTariff(schedule) || !hasRequestTimestamp(row.timestamp))) continue;
+		const tokens: CostTokens = {
+			input: row.input_tokens,
+			output: row.output_tokens,
+			cacheRead: row.cache_read_tokens,
+			cacheWrite: row.cache_write_tokens,
+		};
+		const cost = calculateCatalogCost(row.provider, row.model, tokens, row.timestamp);
+		if (!cost || cost.total === 0) continue;
+		const noCacheInputCost = calculateNoCacheInputCost(row.provider, row.model, tokens, row.timestamp) ?? 0;
+		update.run(cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total, noCacheInputCost, row.id);
+	}
+}
+
 function backfillMissingCatalogCosts(database: Database): void {
 	const ran = database.query("SELECT value FROM meta WHERE key = ?").get(CATALOG_COST_BACKFILL_KEY) as
 		| { value: string }
@@ -804,47 +978,36 @@ function backfillMissingCatalogCosts(database: Database): void {
 		.query(`
 			SELECT id, provider, model, timestamp, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
 			FROM messages
-			WHERE cost_total = 0 AND total_tokens > 0
+			WHERE total_tokens > 0 AND (cost_total = 0 OR (provider = ? AND cost_unpriced = 1))
 		`)
-		.all() as CostBackfillRow[];
+		.all(AGY_CLI_PROVIDER) as CostBackfillRow[];
 
-	const update = database.query(`
-		UPDATE messages
-		SET cost_input = ?, cost_output = ?, cost_cache_read = ?, cost_cache_write = ?, cost_total = ?
-		WHERE id = ?
-	`);
-
-	const applyBackfill = database.transaction(() => {
-		for (const row of rows) {
-			// A stored zero cannot distinguish missing historical prices from an
-			// explicitly free request. Never reprice recorded recurring-tariff
-			// usage: a zero ingested for such a card is permanent, because this
-			// backfill skips those rows. Re-parsing the session file is the only
-			// repair, and it works only once the entry's absent `cost` reaches
-			// `resolveStoredCost` as absence rather than as a synthesized zero.
-			// Dated rate cards need the row's timestamp to pick their card.
-			const schedule = getCatalogCost(row.provider, row.model)?.timeBased;
-			if (schedule && (hasRecurringTariff(schedule) || !hasRequestTimestamp(row.timestamp))) continue;
-			const cost = calculateCatalogCost(
-				row.provider,
-				row.model,
-				{
-					input: row.input_tokens,
-					output: row.output_tokens,
-					cacheRead: row.cache_read_tokens,
-					cacheWrite: row.cache_write_tokens,
-				},
-				row.timestamp,
-			);
-
-			if (!cost || cost.total === 0) continue;
-
-			update.run(cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total, row.id);
-		}
+	database.transaction(() => {
+		repriceCatalogCostRows(database, rows);
 		markRan.run(CATALOG_COST_BACKFILL_KEY, VERSION);
-	});
+	})();
+}
 
-	applyBackfill();
+function backfillAgyCliCatalogCosts(database: Database): void {
+	const row = database.query("SELECT value FROM meta WHERE key = ?").get(AGY_CLI_COST_BACKFILL_KEY) as
+		| { value: string }
+		| undefined;
+	if (row?.value === BACKFILL_COMPLETE) return;
+
+	const rows = database
+		.query(`
+			SELECT id, provider, model, timestamp, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+			FROM messages
+			WHERE provider = ? AND total_tokens > 0 AND (cost_total = 0 OR cost_unpriced = 1)
+		`)
+		.all(AGY_CLI_PROVIDER) as CostBackfillRow[];
+
+	const markComplete = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
+
+	database.transaction(() => {
+		repriceCatalogCostRows(database, rows);
+		markComplete.run(AGY_CLI_COST_BACKFILL_KEY, BACKFILL_COMPLETE);
+	})();
 }
 
 function backfillNoCacheInputCosts(database: Database): void {
@@ -1038,6 +1201,34 @@ export function getFileOffsets(sessionFiles: string[]): Map<string, FileOffset> 
 		.all(...sessionFiles);
 	for (const row of rows) offsets.set(row.session_file, decodeFileOffset(row));
 	return offsets;
+}
+
+/**
+ * Find tracked OMP mirror transcripts whose `parser_state.agyMirror` references
+ * any of `conversationIds` so a targeted sync of canonical `agy` transcripts
+ * reconciles previously-ingested mirror rows immediately.
+ */
+export function getAgyMirrorFilesForConversations(conversationIds: readonly string[]): string[] {
+	if (!db || conversationIds.length === 0) return [];
+	const wanted = new Set(conversationIds);
+	const rows = db
+		.query<{ session_file: string; parser_state: string | null }, []>(
+			`SELECT session_file, parser_state FROM file_offsets WHERE parser_state LIKE '%"agyMirror"%'`,
+		)
+		.all();
+	const matched: string[] = [];
+	for (const row of rows) {
+		if (!row.parser_state) continue;
+		try {
+			const state = JSON.parse(row.parser_state) as SessionParserState;
+			if (state.agyMirror?.conversationIds?.some(cid => wanted.has(cid))) {
+				matched.push(row.session_file);
+			}
+		} catch {
+			// Ignore malformed cursor JSON.
+		}
+	}
+	return matched;
 }
 
 /**

@@ -26,12 +26,14 @@ import {
 	type ExtensionAskDialogResult,
 	type ExtensionAskDialogSubmitResult,
 	type ExtensionFormDialogResult,
+	type ExtensionInputActivity,
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
 	type ExtensionUISelectItem,
 	type ExtensionWidgetOptions,
 	getExtensionUISelectOptionLabel,
 	timedOutAskDialogResult,
+	unobservableInputActivity,
 } from "../../extensibility/extensions";
 import {
 	type BuiltSkillPromptMessage,
@@ -118,6 +120,7 @@ import {
 	resolveOwnedLiveSubagent,
 	resolveOwnedRunningSubagent,
 } from "./rpc-subagents";
+import { isRpcTopicsCommand, respondRpcTopicsCommand } from "./rpc-topics";
 import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcCommand,
@@ -2026,6 +2029,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			return "";
 		}
 
+		getInputActivity(): ExtensionInputActivity {
+			// The RPC client owns the input surface; the agent cannot observe it.
+			return unobservableInputActivity();
+		}
+
 		async editor(
 			title: string,
 			prefill?: string,
@@ -2390,6 +2398,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// Handle a single command
 	const handleCommandImpl = async (command: RpcCommand): Promise<RpcResponse> => {
 		const id = command.id;
+		if (isRpcTopicsCommand(command)) return respondRpcTopicsCommand(session.getTopicsHost(), command);
 
 		switch (command.type) {
 			case "negotiate_protocol": {

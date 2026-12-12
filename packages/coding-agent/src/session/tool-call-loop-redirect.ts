@@ -1,7 +1,20 @@
-import type { RepeatedToolCallDetection } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
+import type {
+	RepeatedToolCallCycle,
+	RepeatedToolCallDetection,
+	ToolCallLoopGuardOptions,
+} from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { prompt } from "@oh-my-pi/pi-utils";
+import type { Settings } from "../config/settings";
+import cyclicToolCallLoopRedirectTemplate from "../prompts/system/cyclic-tool-call-loop-redirect.md" with { type: "text" };
 import toolCallLoopRedirectTemplate from "../prompts/system/tool-call-loop-redirect.md" with { type: "text" };
 import unresolvedToolCallLoopRedirectTemplate from "../prompts/system/unresolved-tool-call-loop-redirect.md" with { type: "text" };
+import { toolCommandCallName } from "../tools/tool-commands";
+import {
+	cfgModelToolCallLoopGuardEnabled,
+	cfgModelToolCallLoopGuardExemptTools,
+	cfgModelToolCallLoopGuardMaxCycleLength,
+	cfgModelToolCallLoopGuardThreshold,
+} from "./settings";
 
 export const TOOL_CALL_LOOP_REDIRECT_TYPE = "tool-call-loop-redirect";
 
@@ -10,8 +23,35 @@ export interface ToolCallLoopRedirectDetails {
 	kind: RepeatedToolCallDetection["kind"];
 	toolName: string;
 	count: number;
+	cycle?: RepeatedToolCallCycle;
 	argumentsSummary: string;
 	resultSummary: string;
+}
+
+/** Normalized `model.toolCallLoopGuard.*` options and cache key shared by primary and advisor guards. */
+export interface ResolvedToolCallLoopGuardConfig {
+	readonly options: ToolCallLoopGuardOptions;
+	readonly key: string;
+}
+
+export function readToolCallLoopGuardConfig(settings: Settings): ResolvedToolCallLoopGuardConfig | undefined {
+	if (cfgModelToolCallLoopGuardEnabled.get(settings) !== true) {
+		return undefined;
+	}
+	const threshold = cfgModelToolCallLoopGuardThreshold.get(settings);
+	const maxCycleLength = cfgModelToolCallLoopGuardMaxCycleLength.get(settings);
+	const exemptTools = cfgModelToolCallLoopGuardExemptTools
+		.get(settings)
+		.filter((tool): tool is string => typeof tool === "string" && tool.length > 0);
+	return {
+		options: {
+			threshold,
+			maxCycleLength,
+			exemptTools,
+			exemptionAlias: toolCommandCallName,
+		},
+		key: `${threshold}:${maxCycleLength}:${JSON.stringify(exemptTools)}`,
+	};
 }
 
 /**
@@ -22,13 +62,27 @@ export interface ToolCallLoopRedirectDetails {
  * the default converter that keeps only LLM-native roles).
  */
 export function renderToolCallLoopRedirect(detection: RepeatedToolCallDetection): string {
-	const template =
-		detection.kind === "unresolved_tool_call" ? unresolvedToolCallLoopRedirectTemplate : toolCallLoopRedirectTemplate;
-	return prompt.render(template, {
+	const base = {
 		tool_name: detection.toolName,
 		count: detection.count,
-		arguments_summary: detection.argumentsSummary,
 		result_summary: detection.resultSummary || "(no text result)",
+	};
+	if (detection.kind === "unresolved_tool_call") {
+		return prompt.render(unresolvedToolCallLoopRedirectTemplate, {
+			...base,
+			arguments_summary: detection.argumentsSummary,
+		});
+	}
+	if (detection.cycle) {
+		return prompt.render(cyclicToolCallLoopRedirectTemplate, {
+			...base,
+			cycle_length: detection.cycle.length,
+			cycle_summary: detection.cycle.summary,
+		});
+	}
+	return prompt.render(toolCallLoopRedirectTemplate, {
+		...base,
+		arguments_summary: detection.argumentsSummary,
 	});
 }
 
@@ -37,6 +91,7 @@ export function toolCallLoopRedirectDetails(detection: RepeatedToolCallDetection
 		kind: detection.kind,
 		toolName: detection.toolName,
 		count: detection.count,
+		...(detection.cycle ? { cycle: detection.cycle } : {}),
 		argumentsSummary: detection.argumentsSummary,
 		resultSummary: detection.resultSummary,
 	};

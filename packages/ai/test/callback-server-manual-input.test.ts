@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
+import { parseCallbackInput } from "@oh-my-pi/pi-ai/registry/oauth/callback-server";
 import type { OAuthController } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import { ProbeCallbackFlow } from "./helpers/uai2";
 
@@ -65,5 +66,55 @@ describe("OAuthCallbackFlow manual input retries", () => {
 		const error = await flow.login().catch((caught: unknown) => caught);
 		expect(error).toBeInstanceOf(OAuthError);
 		expect((error as OAuthError).code).toBe("access_denied");
+	});
+
+	it("parses scheme-less loopback redirect URLs pasted from a mobile browser address bar", () => {
+		expect(parseCallbackInput("127.0.0.1:54545/oauth2callback?code=4%2Fabc&state=flow-state#frag")).toEqual({
+			code: "4/abc",
+			state: "flow-state",
+			error: undefined,
+		});
+	});
+
+	it("keeps a question mark inside a pasted bare query value", () => {
+		expect(parseCallbackInput("code=abc?def&state=flow-state")).toEqual({
+			code: "abc?def",
+			state: "flow-state",
+			error: undefined,
+		});
+	});
+
+	it("keeps a hash inside a pasted bare query value", () => {
+		expect(parseCallbackInput("code=opaque#part&state=flow-state")).toEqual({
+			code: "opaque#part",
+			state: "flow-state",
+			error: undefined,
+		});
+	});
+
+	it("parses a scheme-less callback address whose path contains an equals sign", () => {
+		expect(parseCallbackInput("127.0.0.1:54545/oauth2callback=landing?code=opaque&state=flow-state#frag")).toEqual({
+			code: "opaque",
+			state: "flow-state",
+			error: undefined,
+		});
+	});
+
+	it("parses a scheme-less loopback root callback without a path", () => {
+		expect(parseCallbackInput("127.0.0.1:54545?code=opaque&state=flow-state")).toEqual({
+			code: "opaque",
+			state: "flow-state",
+			error: undefined,
+		});
+	});
+
+	it("binds the exact redirect URI's port when no preferred port is given", () => {
+		expect(new FixedStateFlow({}, { redirectUri: "http://127.0.0.1:80/callback" }).preferredPort).toBe(80);
+		const flow = new FixedStateFlow({}, { redirectUri: "http://127.0.0.1:40995/callback" });
+		expect(flow.preferredPort).toBe(40995);
+		expect(new FixedStateFlow({}, {}).preferredPort).toBe(54545);
+		expect(new FixedStateFlow({}, { redirectUri: "http://127.0.0.1:40995/cb", preferredPort: 0 }).preferredPort).toBe(
+			0,
+		);
 	});
 });

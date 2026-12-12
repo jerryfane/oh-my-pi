@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { isDefinitiveOAuthFailure, isInvalidatedOAuthTokenError, OAuthError } from "@oh-my-pi/pi-ai/error";
 import { streamGoogleInteractions } from "@oh-my-pi/pi-ai/providers/google-interactions";
+import { PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai/registry/derived";
+import { DEFAULT_CALLBACK_PORT } from "@oh-my-pi/pi-ai/registry/oauth/callback-server";
 import {
 	type DpopKey,
 	type DpopPublicJwk,
@@ -416,5 +418,172 @@ describe("Google re-consent", () => {
 		const retry = await signIn(fullGrant);
 		expect(retry.authorize.searchParams.get("prompt")).toBe("consent");
 		expect(retry.authorize.searchParams.has("login_hint")).toBe(false);
+	});
+});
+
+describe("Google AI Ultra loopback port and remote-browser paste flow", () => {
+	const SUB = "109969486677617556451";
+	const EMAIL = "me@example.com";
+	const originalAgentDir = getAgentDir();
+
+	beforeEach(() => {
+		setAgentDir(TempDir.createSync("@pi-google-port-").path());
+	});
+
+	afterEach(() => {
+		setAgentDir(originalAgentDir);
+	});
+
+	function idToken(authorize: URL): string {
+		const segment = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+		return `${segment({ alg: "RS256" })}.${segment({
+			iss: "https://accounts.google.com",
+			aud: authorize.searchParams.get("client_id"),
+			exp: Math.floor(Date.now() / 1000) + 3600,
+			nonce: authorize.searchParams.get("nonce"),
+			sub: SUB,
+			email: EMAIL,
+		})}.sig`;
+	}
+
+	it("advertises paste-code support so remote browsers can finish with a manual paste", () => {
+		expect(PASTE_CODE_LOGIN_PROVIDERS.has("google-ai-ultra")).toBe(true);
+	});
+
+	it("binds 127.0.0.1:54545 when free, serves /launch -> accounts.google.com, and finishes in one paste", async () => {
+		let authInfo: { url: string; launchUrl?: string } | undefined;
+		let exchangeRedirectUri: string | undefined;
+		let pastePrompts = 0;
+
+		const credentials = await loginGoogleAiUltra({
+			onAuth: info => {
+				authInfo = info;
+			},
+			onManualCodeInput: async () => {
+				pastePrompts += 1;
+				expect(authInfo?.launchUrl).toBe(`http://127.0.0.1:${DEFAULT_CALLBACK_PORT}/launch`);
+				// Verify the live /launch route 302-redirects to Google with redirect_uri on 54545.
+				const launchResponse = await fetch(authInfo!.launchUrl!, { redirect: "manual" });
+				expect(launchResponse.status).toBe(302);
+				const location = new URL(launchResponse.headers.get("location") ?? "");
+				expect(location.origin).toBe("https://accounts.google.com");
+				expect(location.searchParams.get("redirect_uri")).toBe(
+					`http://127.0.0.1:${DEFAULT_CALLBACK_PORT}/oauth2callback`,
+				);
+				const state = location.searchParams.get("state") ?? "";
+				return `http://127.0.0.1:${DEFAULT_CALLBACK_PORT}/oauth2callback?state=${encodeURIComponent(state)}&code=4%2F0Ab_remote_code&scope=openid+email`;
+			},
+			fetch: async (_input, init) => {
+				const form = new URLSearchParams(String(init?.body));
+				exchangeRedirectUri = form.get("redirect_uri") ?? undefined;
+				expect(form.get("code")).toBe("4/0Ab_remote_code");
+				return json(
+					{
+						...tokens,
+						scope: `openid email ${PER_USER_QUOTA_SCOPE}`,
+						refresh_token: "1//refresh",
+						id_token: idToken(new URL(authInfo!.url)),
+					},
+					200,
+				);
+			},
+		});
+
+		expect(pastePrompts).toBe(1);
+		expect(exchangeRedirectUri).toBe(`http://127.0.0.1:${DEFAULT_CALLBACK_PORT}/oauth2callback`);
+		expect(credentials).toMatchObject({ access: "ya29.access", refresh: "1//refresh", accountId: SUB });
+	});
+
+	it("falls back to an ephemeral 127.0.0.1 port when 54545 is already bound", async () => {
+		const blocker = Bun.serve({
+			hostname: "127.0.0.1",
+			port: DEFAULT_CALLBACK_PORT,
+			reusePort: false,
+			fetch: () => new Response("occupied", { status: 500 }),
+		});
+		const progress: string[] = [];
+		let authInfo: { url: string; launchUrl?: string } | undefined;
+		try {
+			const credentials = await loginGoogleAiUltra({
+				onAuth: info => {
+					authInfo = info;
+				},
+				onProgress: msg => progress.push(msg),
+				onManualCodeInput: async () => {
+					const authorize = new URL(authInfo!.url);
+					const redirectUri = authorize.searchParams.get("redirect_uri") ?? "";
+					const state = authorize.searchParams.get("state") ?? "";
+					return `${redirectUri}?code=4%2Ffallback_code&state=${encodeURIComponent(state)}`;
+				},
+				fetch: async () =>
+					json(
+						{
+							...tokens,
+							scope: `openid email ${PER_USER_QUOTA_SCOPE}`,
+							refresh_token: "1//refresh",
+							id_token: idToken(new URL(authInfo!.url)),
+						},
+						200,
+					),
+			});
+
+			const authorize = new URL(authInfo!.url);
+			const redirectUri = new URL(authorize.searchParams.get("redirect_uri") ?? "");
+			expect(redirectUri.hostname).toBe("127.0.0.1");
+			expect(redirectUri.pathname).toBe("/oauth2callback");
+			expect(Number(redirectUri.port)).toBeGreaterThan(0);
+			expect(Number(redirectUri.port)).not.toBe(DEFAULT_CALLBACK_PORT);
+			expect(authInfo!.launchUrl).toBe(`http://127.0.0.1:${redirectUri.port}/launch`);
+			expect(
+				progress.some(
+					msg =>
+						msg.includes(`Preferred port ${DEFAULT_CALLBACK_PORT} unavailable`) &&
+						msg.includes(`using port ${redirectUri.port}`),
+				),
+			).toBe(true);
+			expect(credentials).toMatchObject({ access: "ya29.access", refresh: "1//refresh" });
+		} finally {
+			blocker.stop(true);
+		}
+	});
+
+	it("rejects a pasted callback URL with a mismatched state and accepts the matching one", async () => {
+		let authInfo: { url: string; launchUrl?: string } | undefined;
+		let pastePrompts = 0;
+		const exchangedCodes: string[] = [];
+
+		const credentials = await loginGoogleAiUltra({
+			onAuth: info => {
+				authInfo = info;
+			},
+			onManualCodeInput: async () => {
+				pastePrompts += 1;
+				const authorize = new URL(authInfo!.url);
+				const redirectUri = authorize.searchParams.get("redirect_uri") ?? "";
+				const state = authorize.searchParams.get("state") ?? "";
+				if (pastePrompts === 1) {
+					return `${redirectUri}?code=wrong-code&state=wrong-state`;
+				}
+				// Also verifies scheme-less address-bar copy from a mobile browser.
+				return `${redirectUri.replace(/^http:\/\//, "")}?code=good-code&state=${encodeURIComponent(state)}`;
+			},
+			fetch: async (_input, init) => {
+				const form = new URLSearchParams(String(init?.body));
+				exchangedCodes.push(form.get("code") ?? "");
+				return json(
+					{
+						...tokens,
+						scope: `openid email ${PER_USER_QUOTA_SCOPE}`,
+						refresh_token: "1//refresh",
+						id_token: idToken(new URL(authInfo!.url)),
+					},
+					200,
+				);
+			},
+		});
+
+		expect(pastePrompts).toBe(2);
+		expect(exchangedCodes).toEqual(["good-code"]);
+		expect(credentials).toMatchObject({ access: "ya29.access", refresh: "1//refresh" });
 	});
 });

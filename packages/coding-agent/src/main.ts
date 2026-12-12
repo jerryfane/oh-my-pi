@@ -7,6 +7,7 @@ import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
+import { offerSessionTopicsControl } from "./topics/control";
 import {
 	APP_NAME,
 	directoryIsMissing,
@@ -451,12 +452,15 @@ export async function submitInteractiveInput(
 		| "optimisticSkillMessagePending"
 		| "restoreDroppedPrompt"
 	> &
-		Partial<Pick<InteractiveMode, "loopPrompt" | "pauseLoop">>,
+		Partial<Pick<InteractiveMode, "loopPrompt" | "pauseLoop" | "trackSubmission">>,
 	session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage" | "resume" | "isStreaming">,
 	input: SubmittedUserInput,
 ): Promise<void> {
 	if (input.cancelled) return;
 
+	// Covers the dispatch below until the session admits the prompt; the pending
+	// submission stops counting once `markPendingSubmissionStarted` claims it.
+	const activity = mode.trackSubmission?.();
 	try {
 		// Always pass a queue intent: `isStreaming` is not atomic with `agent.prompt()`, so a background
 		// turn could otherwise turn this submit into an AgentBusyError. Idle sessions ignore it.
@@ -480,10 +484,13 @@ export async function submitInteractiveInput(
 				display: input.display ?? false,
 				attribution: "agent" as const,
 			};
-			input.dispatched = await session.promptCustomMessage(message, { streamingBehavior });
+			input.dispatched = await session.promptCustomMessage(message, {
+				streamingBehavior,
+				onPromptAdmitted: activity?.settle,
+			});
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
-			await session.resume();
+			await session.resume({ onAdmitted: activity?.settle });
 		} else if (isKnownSkillCommand(skillHost, input.text, input.richText)) {
 			// Otherwise the model receives a literal `/skill:` token.
 			await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
@@ -493,6 +500,7 @@ export async function submitInteractiveInput(
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
+				onPromptAdmitted: activity?.settle,
 			});
 		} else {
 			let forwarded = false;
@@ -504,6 +512,7 @@ export async function submitInteractiveInput(
 					audios: input.audios,
 					streamingBehavior,
 					followUps: input.followUps,
+					onPromptAdmitted: activity?.settle,
 				});
 			} catch (error: unknown) {
 				mode.showError(unknownErrorMessage(error));
@@ -514,6 +523,7 @@ export async function submitInteractiveInput(
 	} catch (error: unknown) {
 		mode.showError(unknownErrorMessage(error));
 	} finally {
+		activity?.settle();
 		mode.finishPendingSubmission(input);
 		await mode.checkShutdownRequested();
 	}
@@ -2507,6 +2517,11 @@ export async function runRootCommand(
 		// Long-lived hosts join the agent mesh; an RPC client (e.g. a web UI) stands in for the user.
 		if (isInteractive || isRpcMode(mode)) {
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
+		}
+		if (isInteractive) {
+			await offerSessionTopicsControl(session, createdSession.eventBus, settingsInstance, message =>
+				notifs.push({ kind: "error", message }),
+			);
 		}
 		if (!isInteractive) session.validateRetryFallbackChains();
 		// The preset's thinking level seeds only a fresh session; explicit levels already set `thinkingLevel`.

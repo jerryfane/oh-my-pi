@@ -505,6 +505,53 @@ interface ToolCommandMountNoticeProjection {
 	announcedMounts: Set<string>;
 }
 
+/** Names a tool or mount delta adds and removes, relative to what the model was last told. */
+type NameDelta = { added: Set<string>; removed: Set<string> };
+
+/** A notice built for delivery, and how to record it delivered once the batch carrying it is admitted. */
+interface DeliverableNotice<T> {
+	notice: CustomMessage<T> | undefined;
+	commit(): void;
+}
+
+/**
+ * One prompt batch's notice takes: each take's notice (or none) and its delivery effect, applied by {@link commit}
+ * once that batch is admitted: the roster and `xd://` mount deltas each take announced, or found a delivered base
+ * prompt already carries, exactly as taken (a change since stays pending). A take that emitted a notice has its
+ * effect applied only when the batch sent carries that notice; one that intentionally emitted none, always. A batch
+ * that is not committed (it was refused) applies none of them: the next prompt's notices find the deltas pending.
+ */
+export class NoticeBatch {
+	readonly #taken: Array<DeliverableNotice<unknown>> = [];
+
+	/** Record `taken` in the batch; its notice, for the caller to put in the batch it sends. */
+	add<T>(taken: DeliverableNotice<T>): CustomMessage<T> | undefined {
+		this.#taken.push(taken);
+		return taken.notice;
+	}
+
+	/** Apply the effects of the takes whose notice `sent` (the admitted batch) carries, and of those without one. */
+	commit(sent: readonly AgentMessage[]): void {
+		for (const { notice, commit } of this.#taken.splice(0)) {
+			if (!notice || sent.includes(notice)) commit();
+		}
+	}
+}
+
+function snapshotDelta(delta: NameDelta | undefined): NameDelta | undefined {
+	return delta && { added: new Set(delta.added), removed: new Set(delta.removed) };
+}
+
+/** `pending` less `delivered` (a snapshot of it the model has now been told): the changes still to announce. */
+function undeliveredDelta(pending: NameDelta | undefined, delivered: NameDelta | undefined): NameDelta | undefined {
+	if (!delivered) return pending;
+	const next = { added: new Set(pending?.added), removed: new Set(pending?.removed) };
+	// A delivered change a later one cancelled (an add, then a remove) leaves the later one to announce.
+	for (const name of delivered.added) if (!next.added.delete(name)) next.removed.add(name);
+	for (const name of delivered.removed) if (!next.removed.delete(name)) next.added.add(name);
+	return next.added.size > 0 || next.removed.size > 0 ? next : undefined;
+}
+
 /** Owns tool registration, presentation, prompt rebuilding, skills, and permissions. */
 /**
  * How `#applyActiveToolsByName` decides whether to rebuild the base system prompt:
@@ -2332,11 +2379,12 @@ export class SessionTools {
 	}
 
 	/**
-	 * Consumes the hidden provider-visible roster notice for the current pending
+	 * Takes the hidden provider-visible roster notice for the current pending
 	 * delta. This carries no meaningful payload (a short tool-name list), so it is
 	 * never previewed or deferred for context budgeting: it is re-derived from the
 	 * live delta after pre-prompt maintenance, keeping the model's stated
-	 * availability in lockstep with the wire tool list.
+	 * availability in lockstep with the wire tool list. Recording the delta as
+	 * delivered is left to `batch` ({@link NoticeBatch}).
 	 *
 	 * When a rebuilt base is delivered, the notice includes only changes made after
 	 * that snapshot. A per-turn `before_agent_start` override that hides the rebuilt
@@ -2345,16 +2393,27 @@ export class SessionTools {
 	 */
 	takePendingToolRosterNotice(options: {
 		baseDelivered: boolean;
+		batch: NoticeBatch;
 	}): CustomMessage<ToolRosterNoticeDetails> | undefined {
+		return options.batch.add(this.#buildToolRosterNotice(options.baseDelivered));
+	}
+
+	/** The roster notice {@link takePendingToolRosterNotice} takes; `commit` records the delta as taken delivered. */
+	#buildToolRosterNotice(baseDelivered: boolean): DeliverableNotice<ToolRosterNoticeDetails> {
 		const pending =
-			options.baseDelivered && this.#basePromptReflectsRosterDelta
+			baseDelivered && this.#basePromptReflectsRosterDelta
 				? this.#pendingToolRosterDeltaAfterBase
 				: this.#pendingToolRosterDelta;
-		const notice = this.#buildPendingToolRosterNotice(pending);
-		this.#pendingToolRosterDelta = undefined;
-		this.#pendingToolRosterDeltaAfterBase = undefined;
-		this.#basePromptReflectsRosterDelta = false;
-		return notice;
+		// The model learns the whole delta: the part a delivered base reflects, and the notice.
+		const delivered = snapshotDelta(this.#pendingToolRosterDelta);
+		return {
+			notice: this.#buildPendingToolRosterNotice(pending),
+			commit: () => {
+				this.#pendingToolRosterDelta = undeliveredDelta(this.#pendingToolRosterDelta, delivered);
+				this.#pendingToolRosterDeltaAfterBase = undefined;
+				this.#basePromptReflectsRosterDelta = false;
+			},
+		};
 	}
 
 	#buildPendingToolRosterNotice(
@@ -2485,15 +2544,33 @@ export class SessionTools {
 		if (!this.#stepNoticesDue) return [];
 		this.#stepNoticesDue = false;
 		const baseDelivered = this.#turnSystemPromptOverride === undefined;
+		const batch = this.noticeBatch();
 		const mount = this.#projectPendingToolCommandMountNotice(baseDelivered, baseDelivered);
-		if (mount) this.#consumeToolCommandMountProjection(mount);
+		if (mount) {
+			const delivered = snapshotDelta(this.#pendingToolCommandMountDelta);
+			const announcedBefore = new Set(this.#announcedMounts);
+			batch.add({
+				notice: mount.notice,
+				commit: () => {
+					this.#pendingToolCommandMountDelta = undeliveredDelta(this.#pendingToolCommandMountDelta, delivered);
+					for (const name of mount.announcedMounts) {
+						if (!announcedBefore.has(name)) this.#announcedMounts.add(name);
+					}
+					for (const name of announcedBefore) {
+						if (!mount.announcedMounts.has(name)) this.#announcedMounts.delete(name);
+					}
+				},
+			});
+		}
 		const notices: Array<CustomMessage | undefined> = [
 			mount?.notice,
-			this.#pendingToolRosterDelta ? this.takePendingToolRosterNotice({ baseDelivered }) : undefined,
+			this.#pendingToolRosterDelta ? this.takePendingToolRosterNotice({ baseDelivered, batch }) : undefined,
 			this.takeEvalPreludeNotice(),
 			this.takeMcpInstructionsNotice(),
 		];
-		return notices.filter(notice => notice !== undefined);
+		const delivered = notices.filter(notice => notice !== undefined);
+		batch.commit(delivered);
+		return delivered;
 	}
 
 	/** Preludes with a first-call guide that this conversation has called; cleared when the conversation changes. */
@@ -2684,41 +2761,67 @@ export class SessionTools {
 		};
 	}
 
+	/** A new batch for the notice takes of one prompt ({@link NoticeBatch}). */
+	noticeBatch(): NoticeBatch {
+		return new NoticeBatch();
+	}
+
 	/**
-	 * Consumes the mount notice only when its rendered content still matches the
-	 * preview included in the context estimate.
+	 * Takes the mount notice only when its rendered content still matches the
+	 * preview included in the context estimate; recording the delta as delivered
+	 * is left to `batch` ({@link NoticeBatch}).
 	 */
 	takePendingToolCommandMountNotice(options: {
 		baseCatalogDelivered: boolean;
 		baseRoutesDelivered: boolean;
 		expectedContentKey: string;
+		batch: NoticeBatch;
 	}): CustomMessage<ToolCommandMountNoticeDetails> | undefined {
-		const projection = this.#projectPendingToolCommandMountNotice(
-			options.baseCatalogDelivered,
-			options.baseRoutesDelivered,
+		return options.batch.add(
+			this.#buildToolCommandMountNotice(
+				options.baseCatalogDelivered,
+				options.baseRoutesDelivered,
+				options.expectedContentKey,
+			),
 		);
-		if (!projection) return undefined;
-		const contentMatches = this.#toolCommandNoticeContentKey(projection.notice) === options.expectedContentKey;
+	}
+
+	/** The mount notice {@link takePendingToolCommandMountNotice} takes; `commit` records the delta as taken delivered. */
+	#buildToolCommandMountNotice(
+		baseCatalogDelivered: boolean,
+		baseRoutesDelivered: boolean,
+		expectedContentKey: string,
+	): DeliverableNotice<ToolCommandMountNoticeDetails> {
+		const projection = this.#projectPendingToolCommandMountNotice(baseCatalogDelivered, baseRoutesDelivered);
+		if (!projection) return { notice: undefined, commit: () => {} };
+		const contentMatches = this.#toolCommandNoticeContentKey(projection.notice) === expectedContentKey;
 		if (!contentMatches) {
 			// Changed rendered content can follow mount/catalog changes or a
 			// same-named MCP tool reconnect whose schema replacement does not change
 			// mount membership or the applied-tool signature.
 			// If maintenance delivered a rebuilt base, commit additions carried by
-			// that prompt before deferring the remaining notice content.
-			if (options.baseCatalogDelivered) this.#recordBasePromptToolCommandAdditions();
-			return undefined;
+			// that prompt before deferring the remaining notice content: those it
+			// carries now, not a later mount a later rebuild adds.
+			const carried = baseCatalogDelivered ? this.#basePromptToolCommandAdditions() : [];
+			return { notice: undefined, commit: () => this.#recordBasePromptToolCommandAdditions(carried) };
 		}
 		// A hidden base rebuild can leave the projected notice byte-identical. The
 		// exact content was already budgeted, so consume it rather than withholding
 		// both the catalog and its availability notice from this request.
-		this.#consumeToolCommandMountProjection(projection);
-		return projection.notice;
-	}
-
-	/** Marks a projected mount delta delivered: the pending delta clears and its mounts count as announced. */
-	#consumeToolCommandMountProjection(projection: ToolCommandMountNoticeProjection): void {
-		this.#pendingToolCommandMountDelta = undefined;
-		this.#announcedMounts = projection.announcedMounts;
+		const delivered = snapshotDelta(this.#pendingToolCommandMountDelta);
+		const announcedBefore = new Set(this.#announcedMounts);
+		return {
+			notice: projection.notice,
+			commit: () => {
+				this.#pendingToolCommandMountDelta = undeliveredDelta(this.#pendingToolCommandMountDelta, delivered);
+				for (const name of projection.announcedMounts) {
+					if (!announcedBefore.has(name)) this.#announcedMounts.add(name);
+				}
+				for (const name of announcedBefore) {
+					if (!projection.announcedMounts.has(name)) this.#announcedMounts.delete(name);
+				}
+			},
+		};
 	}
 
 	/** Stable fingerprint of a mount notice's rendered text, ignoring its timestamp. */
@@ -2729,14 +2832,21 @@ export class SessionTools {
 		return content.map(part => (part.type === "text" ? part.text : "")).join("\u0000");
 	}
 
-	#recordBasePromptToolCommandAdditions(): void {
+	/** The pending mount additions the committed base prompt's catalog carries. */
+	#basePromptToolCommandAdditions(): string[] {
+		return [...(this.#pendingToolCommandMountDelta?.added ?? [])].filter(name =>
+			this.#basePromptToolCommandNames.has(name),
+		);
+	}
+
+	/** Record the base-carried additions `carried` (as captured) announced: they leave the pending delta. */
+	#recordBasePromptToolCommandAdditions(carried: readonly string[]): void {
 		const pending = this.#pendingToolCommandMountDelta;
 		if (!pending) return;
 		this.#ensureAnnouncedMountsSeeded();
 		let changed = false;
-		for (const name of pending.added) {
-			if (!this.#basePromptToolCommandNames.has(name)) continue;
-			pending.added.delete(name);
+		for (const name of carried) {
+			if (!pending.added.delete(name)) continue;
 			this.#announcedMounts.add(name);
 			changed = true;
 		}

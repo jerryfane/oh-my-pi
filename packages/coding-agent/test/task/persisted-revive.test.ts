@@ -519,6 +519,29 @@ describe("persisted subagent revival", () => {
 		expect(created.activeToolNames).toEqual([["read", "yield"]]);
 	});
 
+	it("strips legacy write transport from read-only cold-revival contracts", async () => {
+		const cwd = makeTempDir();
+		const sessionFile = await createPersistedSession(cwd, {
+			restrictToolNames: true,
+			tools: ["read", "write", "yield"],
+			readOnly: true,
+		});
+		const activeToolNames: string[][] = [];
+		let capturedOptions: CreateAgentSessionOptions | undefined;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			capturedOptions = options;
+			return { session: createRevivedSession(activeToolNames).session } as CreateAgentSessionResult;
+		});
+
+		const ref = createRef(sessionFile);
+		const reviver = await createFactory(cwd)(ref);
+		if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
+		await reviver(ref);
+
+		expect(capturedOptions?.toolNames).toEqual(["read", "yield"]);
+		expect(activeToolNames).toEqual([["read", "yield"]]);
+	});
+
 	it("preserves explicitly writable cold-revival contracts", async () => {
 		const created = stubCreate();
 		await revivePersisted({ tools: ["read", "write", "yield"], readOnly: false });
@@ -555,6 +578,29 @@ describe("persisted subagent revival", () => {
 		await revivePersisted({ mcpServers: [] });
 		expect(none.options).toMatchObject({ enableMCP: false, mcpServers: [] });
 		expect([none.options?.mcpManager, none.options?.mcpTools]).toEqual([undefined, undefined]);
+	});
+
+	it("restores a persisted spawn depth and otherwise uses the derived task depth", async () => {
+		const cwd = makeTempDir();
+		const reset = await createPersistedSession(cwd, { spawnDepth: 0 });
+		const legacy = await createPersistedSession(cwd);
+		const captured: Array<CreateAgentSessionOptions | undefined> = [];
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			captured.push(options);
+			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+		});
+
+		for (const sessionFile of [reset, legacy]) {
+			const ref = createRef(sessionFile);
+			const reviver = await createFactory(cwd)(ref);
+			if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
+			await reviver(ref);
+		}
+
+		expect(captured.map(options => [options?.taskDepth, options?.spawnDepth])).toEqual([
+			[1, 0],
+			[1, 1],
+		]);
 	});
 
 	it("leaves isolated sessions transcript-only even when the workspace still exists", async () => {

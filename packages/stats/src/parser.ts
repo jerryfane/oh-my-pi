@@ -31,6 +31,15 @@ import type {
 	UserMessageStats,
 } from "./types";
 import {
+	AGY_CLI_PROVIDER,
+	type AgyParserState,
+	getAgySessionEntry,
+	hasUsableCanonicalAgyTranscript,
+	isAgyTranscriptPath,
+	listAgyTranscriptFiles,
+	parseAgyTranscriptFile,
+} from "./agy-parser";
+import {
 	emptySpotlightRows,
 	emptySpotlightState,
 	SpotlightCollector,
@@ -329,10 +338,17 @@ function extractStats(
 	entry: SessionMessageEntry,
 	currentServiceTier: ServiceTierByFamily | undefined,
 	agentType: AgentType,
+	suppressAgyCli = false,
 ): MessageStatsInput | null {
 	const msg = entry.message as AssistantMessage;
 	if (msg?.role !== "assistant") return null;
 	if (typeof msg.model !== "string" || typeof msg.provider !== "string" || typeof msg.api !== "string") return null;
+	// Official `agy` CLI usage is ingested canonically from `agy`'s own per-turn
+	// `brain/<id>/.system_generated/logs/transcript.jsonl` when usable canonical
+	// data exists for the recorded `agy_session` conversation ID; suppress OMP
+	// child mirror rows only when that canonical data exists so usage is neither
+	// dropped nor double-counted.
+	if (msg.provider === AGY_CLI_PROVIDER && suppressAgyCli) return null;
 	const rawUsage = msg.usage as Partial<Usage> | undefined;
 	if (!rawUsage || typeof rawUsage !== "object") return null;
 
@@ -417,6 +433,7 @@ function extractModelUsageStats(
 	folder: string,
 	entry: SessionModelUsageEntry,
 	agentType: AgentType,
+	suppressAgyCli = false,
 ): MessageStatsInput | null {
 	const timestamp = Date.parse(entry.timestamp);
 	const stats = extractStats(
@@ -443,6 +460,7 @@ function extractModelUsageStats(
 		},
 		undefined,
 		agentType,
+		suppressAgyCli,
 	);
 	if (!stats) return null;
 	stats.purpose = typeof entry.purpose === "string" && entry.purpose.length > 0 ? entry.purpose : UNKNOWN_PURPOSE;
@@ -467,12 +485,14 @@ function extractToolCalls(
 	folder: string,
 	entry: SessionMessageEntry,
 	agentType: AgentType,
+	suppressAgyCli = false,
 ): ToolCallStats[] {
 	const msg = entry.message as AssistantMessage;
 	if (msg?.role !== "assistant" || !Array.isArray(msg.content)) return [];
 	// `tool_calls` columns are NOT NULL: skip turns that can't be attributed
 	// (malformed persisted entries — see extractStats) and blocks missing ids.
 	if (typeof msg.model !== "string" || typeof msg.provider !== "string") return [];
+	if (msg.provider === AGY_CLI_PROVIDER && suppressAgyCli) return [];
 
 	const blocks = msg.content.filter(
 		(block): block is ToolCall =>
@@ -774,6 +794,20 @@ class InheritedPrefix {
 		return true;
 	}
 }
+
+/**
+ * Ownership tracking for OMP child mirror transcripts that record `agy_session`
+ * conversation IDs. Mirror usage is suppressed only for conversation IDs whose
+ * canonical `agy` transcript currently holds usable `PLANNER_RESPONSE` rows;
+ * storing both lists lets sync re-parse an unchanged mirror whenever canonical
+ * availability changes (added, enabled, or removed).
+ */
+export interface AgyMirrorParserState {
+	conversationIds: string[];
+	suppressedIds: string[];
+	lastConversationId: string | null;
+}
+
 export interface SessionParserState {
 	version: 1;
 	offset: number;
@@ -789,6 +823,37 @@ export interface SessionParserState {
 	spotlight?: SpotlightParserState;
 	/** Absent in cursors persisted before replies were tracked; such a cursor is rebuilt from the transcript prefix. */
 	pendingReplies?: Record<string, string>;
+	/** Present only for `agy` conversation transcripts under `<agyAppDataDir>/brain`. */
+	agy?: AgyParserState;
+	/** Present only for OMP transcripts that contain `agy_session` mirror links. */
+	agyMirror?: AgyMirrorParserState;
+}
+
+const AGY_SESSION_NEEDLE = Buffer.from("agy_session");
+
+function extractAgySessionConversationId(entry: SessionEntry): string | null {
+	if (entry.type !== "custom") return null;
+	if (!("customType" in entry) || entry.customType !== "agy_session") return null;
+	if (!("data" in entry) || !entry.data || typeof entry.data !== "object" || Array.isArray(entry.data)) return null;
+	const cid = (entry.data as { conversationId?: unknown }).conversationId;
+	if (typeof cid !== "string") return null;
+	const trimmed = cid.trim();
+	return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Whether an unchanged OMP mirror transcript must be re-parsed because canonical
+ * `agy` transcript availability changed for at least one recorded `agy_session` ID.
+ */
+export async function needsAgyMirrorReparse(state: SessionParserState): Promise<boolean> {
+	const mirror = state.agyMirror;
+	if (!mirror || mirror.conversationIds.length === 0) return false;
+	const suppressed = new Set(mirror.suppressedIds);
+	for (const cid of mirror.conversationIds) {
+		const hasCanonical = await hasUsableCanonicalAgyTranscript(cid);
+		if (hasCanonical !== suppressed.has(cid)) return true;
+	}
+	return false;
 }
 
 export interface ParseSessionResult {
@@ -836,6 +901,9 @@ export async function parseSessionFile(
 	state?: SessionParserState,
 	replay = false,
 ): Promise<ParseSessionResult> {
+	if (isAgyTranscriptPath(sessionPath)) {
+		return parseAgyTranscriptFile(sessionPath, fromOffset, state, replay);
+	}
 	let bytes: Uint8Array;
 	let start = fromOffset;
 	let reset = false;
@@ -857,9 +925,24 @@ export async function parseSessionFile(
 	let spotlight = new SpotlightCollector(sessionPath, folder, emptySpotlightState());
 	let replies = new ReplyTracker();
 	let inherited = new InheritedPrefix();
+	const mirrorConversationIds = new Set<string>();
+	const suppressedConversationIds = new Set<string>();
+	let currentAgyConversationId: string | null = null;
+	let fallbackAgyConversationId: string | null = null;
+
+	const isCurrentAgySuppressed = (): boolean => {
+		const cid = currentAgyConversationId ?? fallbackAgyConversationId;
+		return cid !== null && suppressedConversationIds.has(cid);
+	};
 
 	// Reduce each entry immediately so full replays do not retain tool-output/message bodies.
 	const visit = (entry: SessionEntry): void => {
+		const agyCid = extractAgySessionConversationId(entry);
+		if (agyCid) {
+			mirrorConversationIds.add(agyCid);
+			currentAgyConversationId = agyCid;
+			return;
+		}
 		const answered = replies.visit(entry);
 		// The parent's copied calls bill to the parent, whichever transcript syncs first.
 		const inheritedCall = inherited.visit(entry);
@@ -910,18 +993,21 @@ export async function parseSessionFile(
 			return;
 		}
 		if (isModelUsage(entry)) {
-			const modelUsageStats = inheritedCall ? null : extractModelUsageStats(sessionPath, folder, entry, agentType);
+			const modelUsageStats = inheritedCall
+				? null
+				: extractModelUsageStats(sessionPath, folder, entry, agentType, isCurrentAgySuppressed());
 			if (modelUsageStats) stats.push(modelUsageStats);
 			return;
 		}
 		if (isAssistantMessage(entry)) {
+			const suppressAgy = isCurrentAgySuppressed();
 			const msgStats = inheritedCall
 				? null
-				: extractStats(sessionPath, folder, entry, currentServiceTier, agentType);
+				: extractStats(sessionPath, folder, entry, currentServiceTier, agentType, suppressAgy);
 			if (msgStats) stats.push(msgStats);
 			// The copied calls are the parent's too, joined to its request rows by entry id.
 			if (inheritedCall) return;
-			for (const call of extractToolCalls(sessionPath, folder, entry, agentType)) {
+			for (const call of extractToolCalls(sessionPath, folder, entry, agentType, suppressAgy)) {
 				toolCalls.push(call);
 				if (!callsById.has(call.toolCallId)) callsById.set(call.toolCallId, call);
 			}
@@ -953,14 +1039,72 @@ export async function parseSessionFile(
 					const previous = await readCheckpoint(handle, fromOffset);
 					reset = Bun.hash(previous).toString(16) !== state.checkpoint;
 				}
+				if (!reset && state.agyMirror && (await needsAgyMirrorReparse(state))) {
+					reset = true;
+				}
 				// A cursor written before replies were tracked rebuilds its state from the prefix instead.
 				resume = !reset && state.pendingReplies !== undefined;
 			}
 			if (fromOffset > info.size) reset = true;
 			if (replay) resume = false;
 			start = reset || replay ? 0 : Math.max(0, fromOffset);
-			const readStart = resume ? start : 0;
+			let readStart = resume ? start : 0;
 			bytes = await file.slice(readStart, info.size).bytes();
+
+			const scanAgyMirrorIds = (buf: Uint8Array, target: Set<string>): void => {
+				if (!Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength).includes(AGY_SESSION_NEEDLE)) return;
+				visitSessionEntriesLenient(buf, entry => {
+					const cid = extractAgySessionConversationId(entry);
+					if (cid) target.add(cid);
+				});
+			};
+
+			if (resume && state?.agyMirror) {
+				for (const cid of state.agyMirror.conversationIds) mirrorConversationIds.add(cid);
+				currentAgyConversationId = state.agyMirror.lastConversationId;
+			}
+			const tailMirrorIds = new Set<string>();
+			scanAgyMirrorIds(bytes, tailMirrorIds);
+			for (const cid of tailMirrorIds) mirrorConversationIds.add(cid);
+
+			if (mirrorConversationIds.size > 0) {
+				const checks = await Promise.all(
+					[...mirrorConversationIds].map(async cid => [cid, await hasUsableCanonicalAgyTranscript(cid)] as const),
+				);
+				for (const [cid, usable] of checks) {
+					if (usable) suppressedConversationIds.add(cid);
+				}
+				// If a tail append introduced a newly suppressed `agy_session` conversation ID
+				// (e.g., an earlier turn was ingested before `agy_session` was written), reset
+				// and re-parse from byte 0 so previously-ingested mirror rows are cleaned up.
+				if (resume && !reset && start > 0) {
+					const prevSuppressed = new Set(state?.agyMirror?.suppressedIds ?? []);
+					const newlySuppressed = [...tailMirrorIds].some(
+						cid => suppressedConversationIds.has(cid) && !prevSuppressed.has(cid),
+					);
+					if (newlySuppressed) {
+						reset = true;
+						resume = false;
+						start = 0;
+						readStart = 0;
+						currentAgyConversationId = null;
+						bytes = await file.slice(0, info.size).bytes();
+						mirrorConversationIds.clear();
+						scanAgyMirrorIds(bytes, mirrorConversationIds);
+						suppressedConversationIds.clear();
+						const rechecks = await Promise.all(
+							[...mirrorConversationIds].map(
+								async cid => [cid, await hasUsableCanonicalAgyTranscript(cid)] as const,
+							),
+						);
+						for (const [cid, usable] of rechecks) {
+							if (usable) suppressedConversationIds.add(cid);
+						}
+					}
+				}
+				fallbackAgyConversationId = [...mirrorConversationIds][0] ?? null;
+			}
+
 			if (resume) {
 				currentServiceTier = state?.serviceTier ?? undefined;
 				spotlight = new SpotlightCollector(sessionPath, folder, state?.spotlight ?? emptySpotlightState());
@@ -970,6 +1114,12 @@ export async function parseSessionFile(
 				inherited = new InheritedPrefix(inheritedPrefixEnd(bytes));
 				currentServiceTier = scanPrefixState(bytes.subarray(0, start), prefix, replies, inherited);
 				spotlight = new SpotlightCollector(sessionPath, folder, prefix.state);
+				if (start > 0 && mirrorConversationIds.size > 0) {
+					visitSessionEntriesLenient(bytes.subarray(0, start), entry => {
+						const cid = extractAgySessionConversationId(entry);
+						if (cid) currentAgyConversationId = cid;
+					});
+				}
 			}
 			read = visitSessionEntriesLenient(bytes.subarray(start - readStart), visit);
 			const newOffset = start + read;
@@ -1000,6 +1150,15 @@ export async function parseSessionFile(
 
 	await spotlight.finish();
 	const newOffset = start + read;
+	const mirrorList = [...mirrorConversationIds];
+	const agyMirror: AgyMirrorParserState | undefined =
+		mirrorList.length > 0
+			? {
+					conversationIds: mirrorList,
+					suppressedIds: mirrorList.filter(cid => suppressedConversationIds.has(cid)),
+					lastConversationId: currentAgyConversationId ?? fallbackAgyConversationId,
+				}
+			: undefined;
 	return {
 		stats,
 		userStats,
@@ -1022,6 +1181,7 @@ export async function parseSessionFile(
 			serviceTier: currentServiceTier ?? null,
 			spotlight: spotlight.state,
 			pendingReplies: replies.state,
+			...(agyMirror ? { agyMirror } : {}),
 		},
 	};
 }
@@ -1114,17 +1274,21 @@ export async function listSessionFiles(folderPath: string): Promise<string[]> {
 }
 
 /**
- * List all session files across all folders.
+ * List all session files across all folders (OMP sessions plus `agy` conversation transcripts).
  */
 export async function listAllSessionFiles(): Promise<string[]> {
-	const folders = await listSessionFolders();
-	return (await Promise.all(folders.map(listSessionFiles))).flat();
+	const [folders, agyFiles] = await Promise.all([listSessionFolders(), listAgyTranscriptFiles()]);
+	const ompFiles = (await Promise.all(folders.map(listSessionFiles))).flat();
+	return [...ompFiles, ...agyFiles];
 }
 
 /**
  * Find a specific entry in a session file.
  */
 export async function getSessionEntry(sessionPath: string, entryId: string): Promise<SessionEntry | null> {
+	if (isAgyTranscriptPath(sessionPath)) {
+		return getAgySessionEntry(sessionPath, entryId);
+	}
 	try {
 		for await (const line of readLines(Bun.file(sessionPath).stream())) {
 			const entry = parseJsonLine(line, 0, line.length);

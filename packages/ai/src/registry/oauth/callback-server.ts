@@ -22,6 +22,13 @@ import type { OAuthController, OAuthCredentials } from "./types";
 const DEFAULT_TIMEOUT = 300_000;
 const DEFAULT_HOSTNAME = "localhost";
 const CALLBACK_PATH = "/callback";
+/**
+ * Default preferred loopback callback port for OAuth flows without a
+ * provider-registered fixed port. Matches the shared `/launch` reverse-proxy
+ * target (`54545`) when free and falls back to an OS-assigned port (`0`)
+ * when occupied.
+ */
+export const DEFAULT_CALLBACK_PORT = 54545;
 const IPV4_LOOPBACK = "127.0.0.1";
 const IPV6_LOOPBACK = "::1";
 /**
@@ -103,7 +110,11 @@ function ipv6LoopbackAvailable(): boolean {
 }
 
 export interface OAuthCallbackFlowOptions {
-	preferredPort: number;
+	/**
+	 * Preferred loopback port. Defaults to {@link DEFAULT_CALLBACK_PORT} (`54545`)
+	 * when omitted; pass `0` explicitly to request an ephemeral OS-assigned port.
+	 */
+	preferredPort?: number;
 	callbackPath?: string;
 	callbackHostname?: string;
 	/** Exact redirect URI advertised to the provider; disables port fallback. */
@@ -215,7 +226,10 @@ export abstract class OAuthCallbackFlow {
 			return;
 		}
 
-		this.preferredPort = preferredPortOrOptions.preferredPort;
+		this.preferredPort =
+			preferredPortOrOptions.preferredPort ??
+			redirectUriPort(preferredPortOrOptions.redirectUri) ??
+			DEFAULT_CALLBACK_PORT;
 		this.callbackPath = preferredPortOrOptions.callbackPath ?? CALLBACK_PATH;
 		this.callbackHostname = preferredPortOrOptions.callbackHostname ?? DEFAULT_HOSTNAME;
 		this.redirectUri = preferredPortOrOptions.redirectUri;
@@ -748,6 +762,22 @@ export abstract class OAuthCallbackFlow {
 	}
 }
 
+/** `host[:port][/path]` with a hostname, IPv4 or bracketed IPv6 host. */
+const SCHEMELESS_ADDRESS = /^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d+)?(?:\/\S*)?$/;
+
+/** Port of an exact `redirectUri`, so an omitted `preferredPort` binds the advertised socket. */
+function redirectUriPort(redirectUri: string | undefined): number | undefined {
+	if (!redirectUri) return undefined;
+	try {
+		const { port, protocol } = new URL(redirectUri);
+		if (port) return Number(port);
+		// WHATWG URL drops the scheme's default port: `http://127.0.0.1:80/` has port "".
+		return protocol === "http:" ? 80 : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Parse a redirect URL or code string to extract code, state, and the
  * authorization server's `error` (a denied consent arrives without a code).
@@ -768,7 +798,15 @@ export function parseCallbackInput(input: string): { code?: string; state?: stri
 	}
 
 	if (value.includes("code=") || value.includes("error=")) {
-		return fromParams(new URLSearchParams(value.replace(/^[?#]/, "")));
+		// A scheme-less callback address (`127.0.0.1:54545/oauth2callback?code=…#frag`,
+		// pasted from a mobile address bar) contributes only its query. A bare
+		// query (`code=a?b#c&state=d`) is parsed whole: `?` and `#` belong to values.
+		const queryStart = value.indexOf("?");
+		const query =
+			queryStart > 0 && SCHEMELESS_ADDRESS.test(value.slice(0, queryStart))
+				? (value.slice(queryStart + 1).split("#", 1)[0] ?? "")
+				: value.replace(/^[?#]/, "");
+		return fromParams(new URLSearchParams(query));
 	}
 
 	// Assume raw code, possibly with state after #

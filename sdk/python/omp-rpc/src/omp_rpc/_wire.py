@@ -1027,6 +1027,35 @@ class SubagentSnapshot:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class TopicSummary:
+    id: str
+    title: str
+    state: Literal["starting", "running", "idle", "dead", "closed"]
+    turns: int
+    queued: int
+    created_at: int
+    last_activity_at: int
+    last_activity: str | None = None
+    owner_line: str | None = None
+    """First line of the owner's latest message to the topic, when this process saw one."""
+    session_file: str | None = None
+    turn_started_at: int | None = None
+    """When the turn in flight started; absent while no turn runs."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class TopicSuggestion:
+    """An open topic suggestion of the Inbox model."""
+    id: str
+    """Suggestion id (`sg_…`)."""
+    title: str
+    reason: str
+    message_ids: tuple[str, ...]
+    """Session entry ids of the Inbox messages the suggestion covers."""
+    created_ms: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SubagentMessages:
     """Incremental subagent transcript read."""
     session_file: str
@@ -1864,6 +1893,35 @@ class ClearContextResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class TopicsListResult:
+    topics: tuple[TopicSummary, ...]
+    suggestions: tuple[TopicSuggestion, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class TopicsSendResult:
+    topic_id: str
+    mode: Literal["steered", "queued", "turn"]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class TopicsAcceptSuggestionResult:
+    topic_id: str
+    already_accepted: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class TopicsDismissSuggestionResult:
+    already_dismissed: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class TopicsOrganiseResult:
+    queued: bool
+    """The Inbox was busy; the turn runs after the current one."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class LiveConnectResult:
     voice: str
     sdp_answer: str
@@ -2587,6 +2645,34 @@ def parse_subagent_snapshot(value: object, path: str = "SubagentSnapshot") -> Su
         session_file=optional(payload, "sessionFile", decode_str, path),
         progress=optional(payload, "progress", decode_json_object, path),
         parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
+    )
+
+
+def parse_topic_summary(value: object, path: str = "TopicSummary") -> TopicSummary:
+    payload = expect_object(value, path)
+    return TopicSummary(
+        id=required(payload, "id", decode_str, path),
+        title=required(payload, "title", decode_str, path),
+        state=required(payload, "state", cast('Decoder[Literal["starting", "running", "idle", "dead", "closed"]]', literal(frozenset({"starting", "running", "idle", "dead", "closed"}))), path),
+        turns=required(payload, "turns", decode_int, path),
+        queued=required(payload, "queued", decode_int, path),
+        created_at=required(payload, "createdAt", decode_int, path),
+        last_activity_at=required(payload, "lastActivityAt", decode_int, path),
+        last_activity=optional(payload, "lastActivity", decode_str, path),
+        owner_line=optional(payload, "ownerLine", decode_str, path),
+        session_file=optional(payload, "sessionFile", decode_str, path),
+        turn_started_at=optional(payload, "turnStartedAt", decode_int, path),
+    )
+
+
+def parse_topic_suggestion(value: object, path: str = "TopicSuggestion") -> TopicSuggestion:
+    payload = expect_object(value, path)
+    return TopicSuggestion(
+        id=required(payload, "id", decode_str, path),
+        title=required(payload, "title", decode_str, path),
+        reason=required(payload, "reason", decode_str, path),
+        message_ids=required(payload, "messageIds", array(decode_str), path),
+        created_ms=required(payload, "createdMs", decode_int, path),
     )
 
 
@@ -3520,6 +3606,44 @@ def parse_clear_context_result(value: object, path: str = "ClearContextResult") 
     )
 
 
+def parse_topics_list_result(value: object, path: str = "TopicsListResult") -> TopicsListResult:
+    payload = expect_object(value, path)
+    return TopicsListResult(
+        topics=required(payload, "topics", array(parse_topic_summary), path),
+        suggestions=required(payload, "suggestions", array(parse_topic_suggestion), path),
+    )
+
+
+def parse_topics_send_result(value: object, path: str = "TopicsSendResult") -> TopicsSendResult:
+    payload = expect_object(value, path)
+    return TopicsSendResult(
+        topic_id=required(payload, "topicId", decode_str, path),
+        mode=required(payload, "mode", cast('Decoder[Literal["steered", "queued", "turn"]]', literal(frozenset({"steered", "queued", "turn"}))), path),
+    )
+
+
+def parse_topics_accept_suggestion_result(value: object, path: str = "TopicsAcceptSuggestionResult") -> TopicsAcceptSuggestionResult:
+    payload = expect_object(value, path)
+    return TopicsAcceptSuggestionResult(
+        topic_id=required(payload, "topicId", decode_str, path),
+        already_accepted=required(payload, "alreadyAccepted", decode_bool, path),
+    )
+
+
+def parse_topics_dismiss_suggestion_result(value: object, path: str = "TopicsDismissSuggestionResult") -> TopicsDismissSuggestionResult:
+    payload = expect_object(value, path)
+    return TopicsDismissSuggestionResult(
+        already_dismissed=required(payload, "alreadyDismissed", decode_bool, path),
+    )
+
+
+def parse_topics_organise_result(value: object, path: str = "TopicsOrganiseResult") -> TopicsOrganiseResult:
+    payload = expect_object(value, path)
+    return TopicsOrganiseResult(
+        queued=required(payload, "queued", decode_bool, path),
+    )
+
+
 def parse_live_connect_result(value: object, path: str = "LiveConnectResult") -> LiveConnectResult:
     payload = expect_object(value, path)
     return LiveConnectResult(
@@ -3844,6 +3968,74 @@ class WireClient:
         params["subagentId"] = subagent_id
         params["message"] = message
         self._command("steer_subagent", params)
+
+    def topics_list(self) -> TopicsListResult:
+        """List the owner's topics (persistent workers), newest activity first, and the open topic suggestions."""
+        params: dict[str, object] = {}
+        return parse_topics_list_result(self._command("topics_list", params), "topics_list")
+
+    def topics_new(self, title: str, message: str, *, seed_message_ids: Sequence[str] | None = None) -> str:
+        """Start a topic with a title and its first message, optionally seeded with Inbox messages."""
+        params: dict[str, object] = {}
+        params["title"] = title
+        params["message"] = message
+        if seed_message_ids is not None:
+            params["seedMessageIds"] = list(seed_message_ids)
+        return required(expect_object(self._command("topics_new", params), "topics_new"), "topicId", decode_str, "topics_new")
+
+    def topics_send(self, topic_id: str, message: str) -> TopicsSendResult:
+        """Send the owner's message to one topic: steers a running turn, queues behind one, or starts a new turn."""
+        params: dict[str, object] = {}
+        params["topicId"] = topic_id
+        params["message"] = message
+        return parse_topics_send_result(self._command("topics_send", params), "topics_send")
+
+    def topics_read(self, topic_id: str, *, from_byte: int | None = None) -> SubagentMessages:
+        """Read a topic's own conversation incrementally."""
+        params: dict[str, object] = {}
+        params["topicId"] = topic_id
+        if from_byte is not None:
+            params["fromByte"] = from_byte
+        return parse_subagent_messages(self._command("topics_read", params), "topics_read")
+
+    def topics_close(self, topic_id: str) -> None:
+        """Close a topic; its conversation is kept and it can be reopened."""
+        params: dict[str, object] = {}
+        params["topicId"] = topic_id
+        self._command("topics_close", params)
+
+    def topics_reopen(self, topic_id: str) -> None:
+        """Reopen a closed topic."""
+        params: dict[str, object] = {}
+        params["topicId"] = topic_id
+        self._command("topics_reopen", params)
+
+    def topics_rename(self, topic_id: str, title: str) -> None:
+        """Change a topic's title."""
+        params: dict[str, object] = {}
+        params["topicId"] = topic_id
+        params["title"] = title
+        self._command("topics_rename", params)
+
+    def topics_accept_suggestion(self, suggestion_id: str, by: str) -> TopicsAcceptSuggestionResult:
+        """Start the suggested topic, seeded with all of its Inbox messages; returns before the seed is ready."""
+        params: dict[str, object] = {}
+        params["suggestionId"] = suggestion_id
+        params["by"] = by
+        return parse_topics_accept_suggestion_result(self._command("topics_accept_suggestion", params), "topics_accept_suggestion")
+
+    def topics_dismiss_suggestion(self, suggestion_id: str, by: str) -> TopicsDismissSuggestionResult:
+        """Dismiss a topic suggestion."""
+        params: dict[str, object] = {}
+        params["suggestionId"] = suggestion_id
+        params["by"] = by
+        return parse_topics_dismiss_suggestion_result(self._command("topics_dismiss_suggestion", params), "topics_dismiss_suggestion")
+
+    def topics_organise(self, by: str) -> TopicsOrganiseResult:
+        """Queue one Inbox turn that reviews the history and suggests topics; never interrupts a running turn."""
+        params: dict[str, object] = {}
+        params["by"] = by
+        return parse_topics_organise_result(self._command("topics_organise", params), "topics_organise")
 
     def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str:
         """Start a live voice session bound to this session; returns the voice in use."""
@@ -4594,6 +4786,13 @@ __all__ = [
     "ToolLoadMode",
     "ToolResultMessage",
     "ToolStreamUpdateEvent",
+    "TopicSuggestion",
+    "TopicSummary",
+    "TopicsAcceptSuggestionResult",
+    "TopicsDismissSuggestionResult",
+    "TopicsListResult",
+    "TopicsOrganiseResult",
+    "TopicsSendResult",
     "TtsrTriggeredEvent",
     "TurnEndEvent",
     "TurnStartEvent",
@@ -4778,6 +4977,13 @@ __all__ = [
     "parse_tool_execution_update_event",
     "parse_tool_result_message",
     "parse_tool_stream_update_event",
+    "parse_topic_suggestion",
+    "parse_topic_summary",
+    "parse_topics_accept_suggestion_result",
+    "parse_topics_dismiss_suggestion_result",
+    "parse_topics_list_result",
+    "parse_topics_organise_result",
+    "parse_topics_send_result",
     "parse_ttsr_triggered_event",
     "parse_turn_end_event",
     "parse_turn_start_event",
