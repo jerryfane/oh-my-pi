@@ -779,8 +779,13 @@ export function parseCallbackInput(input: string): { code?: string; state?: stri
 	}
 
 	if (value.includes("code=") || value.includes("error=")) {
+		// A `?` only starts the query when what precedes it is a scheme-less
+		// callback address (`localhost:54545/oauth2callback?code=...`). In a bare
+		// query (`code=a?b&state=c`) the `?` belongs to a value and is kept.
 		const queryStart = value.indexOf("?");
-		const query = (queryStart >= 0 ? value.slice(queryStart + 1) : value.replace(/^[?#]/, "")).split("#", 1)[0] ?? "";
+		const hasAddressPrefix = queryStart > 0 && !value.slice(0, queryStart).includes("=");
+		const query =
+			(hasAddressPrefix ? value.slice(queryStart + 1) : value.replace(/^[?#]/, "")).split("#", 1)[0] ?? "";
 		return fromParams(new URLSearchParams(query));
 	}
 
