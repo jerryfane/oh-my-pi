@@ -226,7 +226,10 @@ export abstract class OAuthCallbackFlow {
 			return;
 		}
 
-		this.preferredPort = preferredPortOrOptions.preferredPort ?? DEFAULT_CALLBACK_PORT;
+		this.preferredPort =
+			preferredPortOrOptions.preferredPort ??
+			redirectUriPort(preferredPortOrOptions.redirectUri) ??
+			DEFAULT_CALLBACK_PORT;
 		this.callbackPath = preferredPortOrOptions.callbackPath ?? CALLBACK_PATH;
 		this.callbackHostname = preferredPortOrOptions.callbackHostname ?? DEFAULT_HOSTNAME;
 		this.redirectUri = preferredPortOrOptions.redirectUri;
@@ -759,6 +762,20 @@ export abstract class OAuthCallbackFlow {
 	}
 }
 
+/** `host[:port]/path` with a hostname, IPv4 or bracketed IPv6 host. */
+const SCHEMELESS_ADDRESS = /^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d+)?\/\S*$/;
+
+/** Port of an exact `redirectUri`, so an omitted `preferredPort` binds the advertised socket. */
+function redirectUriPort(redirectUri: string | undefined): number | undefined {
+	if (!redirectUri) return undefined;
+	try {
+		const { port } = new URL(redirectUri);
+		return port ? Number(port) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Parse a redirect URL or code string to extract code, state, and the
  * authorization server's `error` (a denied consent arrives without a code).
@@ -779,13 +796,14 @@ export function parseCallbackInput(input: string): { code?: string; state?: stri
 	}
 
 	if (value.includes("code=") || value.includes("error=")) {
-		// A `?` only starts the query when what precedes it is a scheme-less
-		// callback address (`localhost:54545/oauth2callback?code=...`). In a bare
-		// query (`code=a?b&state=c`) the `?` belongs to a value and is kept.
+		// A scheme-less callback address (`127.0.0.1:54545/oauth2callback?code=…#frag`,
+		// pasted from a mobile address bar) contributes only its query. A bare
+		// query (`code=a?b#c&state=d`) is parsed whole: `?` and `#` belong to values.
 		const queryStart = value.indexOf("?");
-		const hasAddressPrefix = queryStart > 0 && !value.slice(0, queryStart).includes("=");
 		const query =
-			(hasAddressPrefix ? value.slice(queryStart + 1) : value.replace(/^[?#]/, "")).split("#", 1)[0] ?? "";
+			queryStart > 0 && SCHEMELESS_ADDRESS.test(value.slice(0, queryStart))
+				? (value.slice(queryStart + 1).split("#", 1)[0] ?? "")
+				: value.replace(/^[?#]/, "");
 		return fromParams(new URLSearchParams(query));
 	}
 
