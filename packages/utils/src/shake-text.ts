@@ -78,6 +78,13 @@ export function shakeCompactFooter(
 		: `[… ${omittedLines} ${lineLabel} compacted (~${originalTokens} tokens)]`;
 }
 
+/** Render the one-line tool-result note for a collapsed tool exchange, optionally linking its saved original. */
+export function shakeCollapsedExchangeNote(toolName: string, artifactId: string | undefined): string {
+	return artifactId
+		? `[collapsed 1 tool call (${toolName}) — recover: ${spillUrl(artifactId)}]`
+		: `[collapsed 1 tool call (${toolName})]`;
+}
+
 /** Options for {@link compactShakeText}. */
 export interface CompactShakeTextOptions {
 	footer: string | ((omittedLines: number) => string);

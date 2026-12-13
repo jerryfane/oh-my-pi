@@ -400,14 +400,13 @@ describe("planProgressiveShake", () => {
 			expect(asst.content.some(b => b.type === "text" && b.text.includes("[collapsed "))).toBe(false);
 		}
 
-		// The stub pair survives the collapse, so the plan must still fit the budget
-		// it was priced against. One collapse's survivor cost is the tolerance:
-		// the planner prices a call at an estimate (`+14` on top of the rendered
-		// arguments), not at the provider's count of the real block.
+		// The planner measures both the emptied call stub and the final tool-result
+		// note with the same branch tokenizer, so the applied branch matches the
+		// planned post-shake total exactly with no cumulative drift.
 		let measured = 0;
 		for (const entry of entries) measured += tokenizer.countMessage(entry.message);
-		expect(measured).toBeLessThanOrEqual(targetTokens + 30);
-		expect(plan.tokensAfter).toBeLessThanOrEqual(targetTokens);
+		expect(measured).toBe(plan.tokensAfter);
+		expect(measured).toBeLessThanOrEqual(targetTokens);
 
 		// A second pass must treat the stubs as already collapsed instead of
 		// re-collapsing them for phantom savings: none of the pairs collapsed above
@@ -418,5 +417,87 @@ describe("planProgressiveShake", () => {
 			region => region.kind === "toolExchange" && collapsedIds.has(region.toolCallId),
 		);
 		expect(reappeared).toHaveLength(0);
+	});
+
+	test("exhausts profitable low-relevance exchange collapses before trimming high-relevance reads", () => {
+		const entries: SessionMessageEntry[] = [];
+		for (let i = 0; i < 3; i++) {
+			const id = `hi-${i}`;
+			entries.push(
+				messageEntry(
+					createAssistantMessage([
+						{ type: "toolCall", id, name: "read", arguments: { path: `src/critical_${i}.ts` } },
+					]),
+				),
+			);
+			entries.push(messageEntry(toolResult("read", multilineOutput(`important-${i}`, 25), { toolCallId: id })));
+		}
+		for (let i = 0; i < 25; i++) {
+			const id = `lo-${i}`;
+			entries.push(
+				messageEntry(
+					createAssistantMessage([
+						{ type: "toolCall", id, name: "read", arguments: { path: `packages/app/src/deep/noise_${i}.ts` } },
+					]),
+				),
+			);
+			entries.push(messageEntry(toolResult("read", multilineOutput(`noise-${i}`, 30), { toolCallId: id })));
+		}
+		const all = collectAllShakeRegions(entries, tokenizer, cfg({ targetTokens: 1 }));
+		const scores = new Map(
+			all.map(r => [shakeRegionKey(r), "toolCallId" in r && r.toolCallId.startsWith("hi-") ? 0.95 : 0.05]),
+		);
+		const hiTokens = entries.slice(0, 6).reduce((sum, entry) => sum + tokenizer.countMessage(entry.message), 0);
+		// Tight target fits the 3 high-ranked reads verbatim plus 25 collapsed low-ranked stub pairs,
+		// requiring every profitable low-ranked collapse without touching any high-ranked read.
+		const targetTokens = hiTokens + 25 * 11;
+		const plan = planProgressiveShake(entries, tokenizer, cfg({ targetTokens }), {
+			scores,
+			artifactId: undefined,
+		});
+
+		const loCollapsed = plan.items.filter(
+			i => i.region.kind === "toolExchange" && i.region.toolCallId.startsWith("lo-"),
+		);
+		const hiTouched = plan.items.filter(i => "toolCallId" in i.region && i.region.toolCallId.startsWith("hi-"));
+		expect(loCollapsed.length).toBeGreaterThan(0);
+		expect(hiTouched).toHaveLength(0);
+
+		applyShakeRegions(plan.items);
+		let measured = 0;
+		for (const entry of entries) measured += tokenizer.countMessage(entry.message);
+		expect(measured).toBe(plan.tokensAfter);
+		expect(measured).toBeLessThanOrEqual(targetTokens);
+	});
+
+	test("matches measured post-shake tokens across hundreds of collapsed exchanges and carries the final note directly", () => {
+		const entries: SessionMessageEntry[] = [];
+		for (let i = 0; i < 484; i++) {
+			const id = `call_${String(i).padStart(4, "0")}`;
+			entries.push(
+				messageEntry(
+					createAssistantMessage([
+						{ type: "toolCall", id, name: "read", arguments: { path: `packages/app/src/mod_${i}.ts` } },
+					]),
+				),
+			);
+			entries.push(
+				messageEntry(toolResult("read", multilineOutput(`export const x${i} = ${i};`, 30), { toolCallId: id })),
+			);
+		}
+		const targetTokens = 20_000;
+		const plan = planProgressiveShake(entries, tokenizer, cfg({ targetTokens }), { artifactId: "42" });
+		const collapsed = plan.items.filter(i => i.region.kind === "toolExchange");
+		expect(collapsed.length).toBeGreaterThan(200);
+		// Plan carries the exact final tool-result note directly, never a generic `[shaken ...]` placeholder.
+		for (const item of collapsed) {
+			expect(item.replacement).toBe("[collapsed 1 tool call (read) — recover: local://42.log]");
+		}
+
+		applyShakeRegions(plan.items);
+		let measured = 0;
+		for (const entry of entries) measured += tokenizer.countMessage(entry.message);
+		expect(measured).toBe(plan.tokensAfter);
+		expect(measured).toBeLessThanOrEqual(targetTokens);
 	});
 });
