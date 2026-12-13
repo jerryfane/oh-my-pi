@@ -87,8 +87,8 @@ const SEEN_COMPLETIONS_LIMIT = 512;
 /** Timed-out or aborted requests whose late answers are still inspected (an `open` may grant a lease). */
 const ABANDONED_LIMIT = 256;
 /** Server errors (`server.ts`) meaning "this daemon is going away; dial its successor". */
-const DAEMON_RESTARTING = "Daemon is restarting";
-const DAEMON_SHUTTING_DOWN = "Daemon is shutting down";
+export const DAEMON_RESTARTING = "Daemon is restarting";
+export const DAEMON_SHUTTING_DOWN = "Daemon is shutting down";
 
 /**
  * Whether a declined `upgrade` is worth asking again. Daemons that predate `reason` send none; the
@@ -105,7 +105,7 @@ export class DaemonRejectedError extends Error {}
 export class DaemonTimeoutError extends Error {}
 
 /** The connection failed before the welcome in a way the next daemon instance may not repeat. */
-class DaemonTransientError extends Error {}
+export class DaemonTransientError extends Error {}
 
 interface PendingRequest {
 	op: DaemonOp["op"];
@@ -299,7 +299,9 @@ function handshake(conn: IpcConnection, token: string, handlers: LinkHandlers): 
 				const reply: unknown = JSON.parse(line);
 				if (typeof reply === "object" && reply !== null && "error" in reply && typeof reply.error === "string") {
 					// A daemon on its way out refuses new clients; its successor will not.
-					if (reply.error === DAEMON_SHUTTING_DOWN) throw new DaemonTransientError(reply.error);
+					if (reply.error === DAEMON_SHUTTING_DOWN || reply.error === DAEMON_RESTARTING) {
+						throw new DaemonTransientError(reply.error);
+					}
 					throw new DaemonRejectedError(reply.error);
 				}
 				if (!isWelcome(reply)) throw new Error("Malformed daemon welcome");
