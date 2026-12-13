@@ -39,7 +39,14 @@ export type ShakeEdit = { entryId: string } & (
 						persisted?: PersistedSpan;
 				  }
 				| { kind: "toolResult"; toolCallId: string; digest: string; persistedDigest?: string }
-				| { kind: "toolExchange"; assistantId: string; toolCallId: string; toolName: string; callTokens: number }
+				| {
+						kind: "toolExchange";
+						assistantId: string;
+						toolCallId: string;
+						toolName: string;
+						callTokens: number;
+						callStubTokens?: number;
+				  }
 			))
 );
 /** A single ordered pass, including its replay timestamp and provider usage adjustment. */
@@ -144,8 +151,16 @@ export function shakePlanDelta(items: readonly ProgressiveShakeItem[]): ShakeDel
 				};
 			}
 			case "toolExchange": {
-				const { kind, toolCallId, toolName, callTokens } = region;
-				return { ...base, kind, toolCallId, toolName, callTokens, assistantId: region.assistantEntry.id };
+				const { kind, toolCallId, toolName, callTokens, callStubTokens } = region;
+				return {
+					...base,
+					kind,
+					toolCallId,
+					toolName,
+					callTokens,
+					callStubTokens,
+					assistantId: region.assistantEntry.id,
+				};
 			}
 		}
 	});
@@ -213,7 +228,8 @@ function isEdit(value: unknown): value is ShakeEdit {
 				typeof value.assistantId === "string" &&
 				typeof value.toolName === "string" &&
 				typeof value.toolCallId === "string" &&
-				nonnegative(value.callTokens)
+				nonnegative(value.callTokens) &&
+				(value.callStubTokens === undefined || nonnegative(value.callStubTokens))
 			);
 		case "block":
 		case "prose":

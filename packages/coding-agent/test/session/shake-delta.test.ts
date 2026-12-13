@@ -342,13 +342,14 @@ it("collapses paired exchanges together and never collapses a result without its
 					toolName: "read",
 					toolArgsSummary: "",
 					callTokens: 20,
+					callStubTokens: 2,
 					resultTokens: 50,
 					isError: false,
 					useless: false,
 					superseded: false,
 					originalText: "result",
 				},
-				"placeholder — recover: local://1.log",
+				"[collapsed 1 tool call (read) — recover: local://1.log]",
 			),
 		),
 	);
@@ -363,7 +364,7 @@ it("collapses paired exchanges together and never collapses a result without its
 				{ type: "toolCall", id: "1", arguments: {} },
 				{ type: "toolCall", id: "2", arguments: {} },
 			],
-			elidedOutputTokens: 16,
+			elidedOutputTokens: 36,
 		},
 	});
 	for (const result of view.slice(1, 3)) {
