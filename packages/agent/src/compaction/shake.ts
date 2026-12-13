@@ -36,6 +36,7 @@ import type { AssistantMessage, TextContent, ToolCall, ToolResultMessage } from 
 import {
 	compactShakeText,
 	shakeBlockRanges,
+	shakeCollapsedExchangeNote,
 	shakeCompactFooter,
 	shakePlaceholder,
 } from "@oh-my-pi/pi-utils/shake-text";
@@ -129,23 +130,34 @@ export const RESCUE_SHAKE_CONFIG: ShakeConfig = {
 /** Rough token cost of a placeholder line; floors tool-result regions and feeds the savings gate. */
 const PLACEHOLDER_TOKEN_ESTIMATE = 16;
 /**
- * Token cost of the `toolCall` block a collapsed exchange keeps: the call
- * survives with `arguments = {}`, so only the id/name/empty-object shell is
- * billed. This is what the assistant turn still sends, not what it saves.
+ * Fallback stub call cost used only when replaying legacy persisted shake-delta
+ * ops that predate measured `callStubTokens`.
  */
-const COLLAPSED_CALL_STUB_TOKENS = 12;
-/**
- * Token cost of the one-line note a collapsed exchange leaves in its tool
- * result. The result itself still reaches the provider (dropping it would
- * orphan the kept `toolCall`), so a collapse saves `region.tokens` minus the
- * call stub and this note, never the whole exchange.
- */
-const COLLAPSED_STUB_NOTE_TOKENS = 18;
-/** Total survivor cost of one collapsed exchange: kept call stub + result note. */
-const COLLAPSED_EXCHANGE_STUB_TOKENS = COLLAPSED_CALL_STUB_TOKENS + COLLAPSED_STUB_NOTE_TOKENS;
+const LEGACY_COLLAPSED_CALL_STUB_TOKENS = 12;
 
-/** The note a collapsed exchange writes into its tool result (harness voice, see #22412). */
-function collapsedExchangeNote(toolName: string, replacement: string): string {
+/** Empty-arguments shell kept on an assistant turn when its tool exchange collapses. */
+function collapsedToolCallStub(block: ToolCall): ToolCall {
+	const { rawBlock: _raw, thoughtSignature: _sig, ...stub } = block;
+	return { ...stub, arguments: {} };
+}
+
+/** Measure the exact surviving tokens of a collapsed tool-result stub with the branch tokenizer. */
+function measureCollapsedStubResultTokens(toolResult: ToolResultMessage, note: string, tokenizer: Tokenizer): number {
+	return tokenizer.countMessage({
+		...toolResult,
+		content: [{ type: "text", text: note }],
+		useless: undefined,
+		collapsedStub: true,
+	});
+}
+
+/**
+ * Resolve the tool-result note for a collapsed exchange. New plans pass the
+ * final `[collapsed …]` note directly; older persisted `shake-delta` ops stored
+ * a generic `[shaken …]` placeholder whose recovery URL is converted here.
+ */
+function resolveCollapsedExchangeNote(toolName: string, replacement: string): string {
+	if (replacement.startsWith("[collapsed ")) return replacement;
 	const recoverMatch = /— recover: ([^\s]+)/.exec(replacement);
 	return `[collapsed 1 tool call (${toolName})${recoverMatch ? ` — recover: ${recoverMatch[1]}` : ""}]`;
 }
@@ -207,8 +219,10 @@ export interface ToolExchangeCollapseRegion extends ShakeRegionBase {
 	toolCallId: string;
 	toolName: string;
 	toolArgsSummary: string;
-	/** Total estimated tokens of the paired toolCall block + toolResult message. */
+	/** Measured marginal tokens of the original `toolCall` block on `assistantEntry`. */
 	callTokens: number;
+	/** Measured marginal tokens of the surviving empty-args `toolCall` stub on `assistantEntry`. */
+	callStubTokens: number;
 	resultTokens: number;
 	isError: boolean;
 	useless: boolean;
@@ -724,6 +738,7 @@ function scanBranchRegions(
 	const supersededReads = computeSupersededReadEntryIndexes(entries, boundaryIndex, toolCallsById);
 	const thinkingSavings = options.includeThinking ? config.thinkingSavings : undefined;
 	const minInputTokens = config.toolCallArgMinTokens ?? DEFAULT_TOOL_CALL_ARG_MIN_TOKENS;
+	const assistantEmptyBaseTokens = new Map<AssistantMessage, number>();
 	const regions: ShakeRegion[] = [];
 
 	for (let i = boundaryIndex; i < n; i++) {
@@ -773,12 +788,31 @@ function scanBranchRegions(
 					owner.entry.message.providerPayload === undefined &&
 					(options.toolExchanges === "all" || hasOversizedInput(owner.call, tokenizer, minInputTokens))
 				) {
-					const callJson = JSON.stringify(owner.call.arguments ?? {});
-					const callTokens = tokenizer.countTokens(`${owner.call.name}(${callJson})`) + 14;
+					const assistantMessage = owner.entry.message;
+					let emptyBase = assistantEmptyBaseTokens.get(assistantMessage);
+					if (emptyBase === undefined) {
+						emptyBase = tokenizer.countMessage({ ...assistantMessage, content: [] });
+						assistantEmptyBaseTokens.set(assistantMessage, emptyBase);
+					}
+					const callTokens = Math.max(
+						0,
+						tokenizer.countMessage({ ...assistantMessage, content: [owner.call] }) - emptyBase,
+					);
+					const callStubTokens = Math.max(
+						0,
+						tokenizer.countMessage({ ...assistantMessage, content: [collapsedToolCallStub(owner.call)] }) -
+							emptyBase,
+					);
 					const resultTokens = estimateShakeEntryTokens(entry, tokenizer);
 					const combinedTokens = callTokens + resultTokens;
+					const minStubResultTokens = measureCollapsedStubResultTokens(
+						toolResult,
+						shakeCollapsedExchangeNote(toolResult.toolName, undefined),
+						tokenizer,
+					);
 					// Only worth collapsing when the pair costs more than the stub pair it leaves.
-					if (combinedTokens > COLLAPSED_EXCHANGE_STUB_TOKENS) {
+					if (combinedTokens > callStubTokens + minStubResultTokens) {
+						const callJson = JSON.stringify(owner.call.arguments ?? {});
 						regions.push({
 							kind: "toolExchange",
 							entry: entry as SessionMessageEntry,
@@ -789,6 +823,7 @@ function scanBranchRegions(
 							inProtectTail,
 							tokens: combinedTokens,
 							callTokens,
+							callStubTokens,
 							resultTokens,
 							originalText: `${owner.call.name}(${callJson})\n---\n${text?.originalText ?? ""}`,
 							label: `${toolResult.toolName} exchange`,
@@ -1162,8 +1197,17 @@ export function planProgressiveShake(
 			const d = decisions.get(part);
 			if (d) priorSaved += d.saved;
 		}
-		// The stub pair survives the collapse, so only the excess over it is saved.
-		const totalSaved = Math.max(0, region.tokens - COLLAPSED_EXCHANGE_STUB_TOKENS);
+		// Measure the exact surviving stub pair (emptied call + final tool-result note)
+		// with the same tokenizer used for `scan.totalTokens`, so both the gate against
+		// prior elision and the post-shake budget match what reaches the provider.
+		const note = shakeCollapsedExchangeNote(region.toolName, options.artifactId);
+		const stubResultTokens = measureCollapsedStubResultTokens(
+			region.entry.message as ToolResultMessage,
+			note,
+			tokenizer,
+		);
+		const stubTokens = region.callStubTokens + stubResultTokens;
+		const totalSaved = Math.max(0, region.tokens - stubTokens);
 		if (totalSaved <= priorSaved) return false;
 		for (const part of priorParts) {
 			const d = decisions.get(part);
@@ -1176,8 +1220,8 @@ export function planProgressiveShake(
 		collapsedToolCallIds.add(region.toolCallId);
 		decisions.set(region, {
 			level: "collapse",
-			replacement: "",
-			replacementTokens: COLLAPSED_EXCHANGE_STUB_TOKENS,
+			replacement: note,
+			replacementTokens: stubTokens,
 			saved: totalSaved,
 		});
 		currentTokens = Math.max(0, currentTokens - totalSaved);
@@ -1363,8 +1407,8 @@ export function planProgressiveShake(
 		let replacementTokens: number;
 
 		if (decision.level === "collapse") {
-			replacement = shakePlaceholder(region.tokens, regionNumber, options.artifactId);
-			replacementTokens = COLLAPSED_EXCHANGE_STUB_TOKENS;
+			replacement = decision.replacement;
+			replacementTokens = decision.replacementTokens;
 		} else if (decision.level === "compact") {
 			const compacted = compactShakeText(region.originalText, {
 				footer: omitted => shakeCompactFooter(omitted, region.tokens, regionNumber, options.artifactId),
@@ -1478,7 +1522,12 @@ function getBlockTextSlot(entry: SessionMessageEntry | CustomMessageEntry, block
 /** Projection needs only location, token accounting and tool-pair identity. */
 export type ShakeApplicationRegion =
 	| Pick<ToolResultShakeRegion, "kind" | "entry">
-	| Pick<ToolExchangeCollapseRegion, "kind" | "entry" | "assistantEntry" | "toolCallId" | "toolName" | "callTokens">
+	| (Pick<
+			ToolExchangeCollapseRegion,
+			"kind" | "entry" | "assistantEntry" | "toolCallId" | "toolName" | "callTokens"
+	  > & {
+			callStubTokens?: number;
+	  })
 	| Pick<BlockShakeRegion | ProseShakeRegion, "kind" | "entry" | "blockIndex" | "start" | "end" | "tokens">
 	| Pick<ThinkingShakeRegion, "kind" | "entry">;
 
@@ -1558,7 +1607,7 @@ function applyCollapsedExchanges(
 	// tools (issue #22412).
 	for (const item of exchanges) {
 		const tr = item.region.entry.message as ToolResultMessage;
-		tr.content = [{ type: "text", text: collapsedExchangeNote(item.region.toolName, item.replacement) }];
+		tr.content = [{ type: "text", text: resolveCollapsedExchangeNote(item.region.toolName, item.replacement) }];
 		tr.useless = undefined;
 		// The stub still reaches the provider, so mark it as collapsed input rather
 		// than hiding it with `collapsedAt` (which would orphan the kept toolCall).
@@ -1566,12 +1615,16 @@ function applyCollapsedExchanges(
 		invalidateMessageCache(tr as AgentMessage);
 	}
 
-	// Collapsed call tokens by call id, per assistant entry.
-	const byAssistant = new Map<SessionMessageEntry, Map<string, number>>();
+	// Collapsed call token accounting by call id, per assistant entry.
+	const byAssistant = new Map<SessionMessageEntry, Map<string, { callTokens: number; callStubTokens: number }>>();
 	for (const { region } of exchanges) {
+		const entry = {
+			callTokens: region.callTokens,
+			callStubTokens: region.callStubTokens ?? LEGACY_COLLAPSED_CALL_STUB_TOKENS,
+		};
 		const calls = byAssistant.get(region.assistantEntry);
-		if (calls) calls.set(region.toolCallId, region.callTokens);
-		else byAssistant.set(region.assistantEntry, new Map([[region.toolCallId, region.callTokens]]));
+		if (calls) calls.set(region.toolCallId, entry);
+		else byAssistant.set(region.assistantEntry, new Map([[region.toolCallId, entry]]));
 	}
 
 	for (const [assistantEntry, calls] of byAssistant) {
@@ -1579,13 +1632,12 @@ function applyCollapsedExchanges(
 		let elidedTokens = 0;
 		// Blocks are shared with the visible transcript: replace them, never mutate.
 		assistant.content = assistant.content.map(block => {
-			const callTokens = block.type === "toolCall" ? calls.get(block.id) : undefined;
-			if (callTokens === undefined || block.type !== "toolCall") return block;
+			const info = block.type === "toolCall" ? calls.get(block.id) : undefined;
+			if (info === undefined || block.type !== "toolCall") return block;
 			// Only the arguments are elided; the emptied call shell still ships, so
 			// `elidedOutputTokens` must not claim the stub's own cost as elided.
-			elidedTokens += Math.max(0, callTokens - COLLAPSED_CALL_STUB_TOKENS);
-			const { rawBlock: _raw, thoughtSignature: _sig, ...stub } = block;
-			return { ...stub, arguments: {} };
+			elidedTokens += Math.max(0, info.callTokens - info.callStubTokens);
+			return collapsedToolCallStub(block);
 		});
 		assistant.elidedOutputTokens = (assistant.elidedOutputTokens ?? 0) + elidedTokens;
 		invalidateMessageCache(assistant);
