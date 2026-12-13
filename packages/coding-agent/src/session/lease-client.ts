@@ -2,9 +2,11 @@ import * as fs from "node:fs";
 import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
+import { hasFsCode } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SESSION_LEASE_WORKER_ARG } from "../cli/worker-selectors";
+import { DAEMON_RESTARTING, DAEMON_SHUTTING_DOWN } from "../daemon/client";
 import { daemonDir, daemonEndpoint } from "../daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
 import type * as LiveProjectMove from "./live-project-move";
@@ -15,12 +17,38 @@ export type LeaseRequest =
 	| { method: "release"; params: { profile: string; key: string } }
 	| { method: "updateOwner"; params: { profile: string; key: string; session: SessionOwnerInfo } }
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
-export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { error: string };
+export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { error: string; transient?: boolean };
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
 	| ({ type: "request" } & LeaseRequest)
 	| { type: "ack"; id: string; error?: string };
 export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveControl } | { type: "lost"; error: string };
+
+class TransientLeaseError extends Error {}
+
+function isTransientDaemonError(error: unknown): boolean {
+	if (error instanceof TransientLeaseError) return true;
+	if (
+		hasFsCode(error, "ECONNRESET") ||
+		hasFsCode(error, "EPIPE") ||
+		hasFsCode(error, "ECONNREFUSED") ||
+		hasFsCode(error, "ENOENT")
+	) {
+		return true;
+	}
+	if (!(error instanceof Error)) return false;
+	const msg = error.message;
+	return (
+		msg === DAEMON_SHUTTING_DOWN ||
+		msg === DAEMON_RESTARTING ||
+		msg === "Session lease daemon connection was lost" ||
+		msg === "Daemon connection closed" ||
+		msg === "Daemon connection is unavailable" ||
+		msg.startsWith("Daemon attach connection closed") ||
+		msg.includes("closed the connection before the welcome") ||
+		msg.includes("closed the connection during the hello")
+	);
+}
 
 // Storage is synchronous. Only this worker runs the asynchronous daemon client; its
 // dedicated reply port and futex do not pump user code inside a storage mutation.
@@ -30,6 +58,7 @@ class LeaseBridge {
 	readonly #replies: MessagePort;
 	#controls: Promise<void> = Promise.resolve();
 	#closed = false;
+	#hasFrozenMove = false;
 
 	constructor(
 		readonly endpoint: string,
@@ -64,10 +93,12 @@ class LeaseBridge {
 						throw new Error(`Session ${id} has an uncooperative session holder`);
 					}
 				}
+				this.#hasFrozenMove = true;
 			}
 			// The runtime depends on storage. Load it in the claiming realm only on an inbound move.
 			const { applyMoveControl }: typeof LiveProjectMove = require("./live-project-move");
 			await applyMoveControl(control);
+			if (control.phase === "thaw") this.#hasFrozenMove = false;
 			if (!this.#closed) this.#worker.postMessage({ type: "ack", id } satisfies LeaseWorkerInput);
 		} catch (error) {
 			const detail = error instanceof Error ? error.message : String(error);
@@ -85,10 +116,24 @@ class LeaseBridge {
 		this.#worker.terminate();
 		// Do not invent a thaw on transport loss: the coordinator might already
 		// have published paths this realm has not received.
+		if (!this.#hasFrozenMove) {
+			for (const held of heldKeys.values()) {
+				if (held.client === this && held.managed && !held.error) {
+					// Keep `held.client = this` (lost) so writes still fail closed until
+					// a successor daemon accepts re-enrollment.
+					watchOffline(held, this.endpoint);
+				}
+			}
+		}
+	}
+
+	/** The daemon connection is gone; the daemon dropped every claim made through it. */
+	get lost(): boolean {
+		return Atomics.load(this.#state, 1) !== 0;
 	}
 
 	assertConnected(): void {
-		if (Atomics.load(this.#state, 1)) throw new Error("Session lease daemon connection was lost");
+		if (this.lost) throw new Error("Session lease daemon connection was lost");
 	}
 
 	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
@@ -105,8 +150,11 @@ class LeaseBridge {
 			}
 		}
 		const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
-		if (!reply) throw new Error("Session lease daemon connection was lost");
-		if ("error" in reply) throw new Error(reply.error);
+		if (!reply) throw new TransientLeaseError("Session lease daemon connection was lost");
+		if ("error" in reply) {
+			if (reply.transient) throw new TransientLeaseError(reply.error);
+			throw new Error(reply.error);
+		}
 		return reply.result;
 	}
 }
@@ -120,7 +168,10 @@ function daemonTarget() {
 
 function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
 	const existing = bridges.get(endpoint);
-	if (existing) return existing;
+	if (existing) {
+		if (!existing.lost) return existing;
+		existing.close();
+	}
 	// The test runner must never reach the user's daemon, only one a test isolated via the env.
 	if (!tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
 	// No daemon to probe; avoid even creating a thread in an offline Unix process.
@@ -140,6 +191,7 @@ interface HeldLease {
 	session?: SessionOwnerInfo;
 	client?: LeaseBridge;
 	share: boolean;
+	managed: boolean;
 	refs: number;
 	rawHolders: number;
 	error?: Error;
@@ -174,10 +226,14 @@ function enrollOffline(client: LeaseBridge): void {
 				method: "claim",
 				params: { profile: lease.profile, key: lease.key, session: lease.session },
 			});
-			if (granted === null) return; // Endpoint present but still no running daemon.
+			if (granted === null) return; // Endpoint present but still no running daemon (or shutting down).
 			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
 			lease.client = client;
 		} catch (error) {
+			if (isTransientDaemonError(error)) {
+				if (client.lost) client.close();
+				return;
+			}
 			failEnrollment(lease, error);
 		}
 		offline.delete(lease);
@@ -196,6 +252,7 @@ function watchOffline(lease: HeldLease, endpoint: string): void {
 				const client = bridge(target);
 				if (client) enrollOffline(client);
 			} catch (error) {
+				if (isTransientDaemonError(error)) return;
 				for (const [pending, address] of offline) {
 					if (address !== target.endpoint) continue;
 					failEnrollment(pending, error);
@@ -204,6 +261,25 @@ function watchOffline(lease: HeldLease, endpoint: string): void {
 				stopEmptyRetry();
 			}
 		}, 500).unref();
+}
+
+function hasLostOfflineLease(profile: string): boolean {
+	for (const lease of offline.keys()) {
+		if (lease.profile === profile && lease.client?.lost) return true;
+	}
+	return false;
+}
+
+function tryReenrollLost(lease: HeldLease): void {
+	if (!lease.managed || !lease.client?.lost) return;
+	// Ensure the lost bridge has run close() so managed leases are queued in `offline`
+	// and removed from `bridges` even before the worker's async "lost" message is pumped.
+	lease.client.close();
+	if (!offline.has(lease)) return;
+	const target = daemonTarget();
+	if (offline.get(lease) !== target.endpoint) return;
+	const fresh = bridge(target);
+	if (fresh && !fresh.lost) enrollOffline(fresh);
 }
 
 function assertProfile(profile: string): void {
@@ -221,6 +297,9 @@ export function claimLease(
 	let held = heldKeys.get(key);
 	if (held) {
 		if (!share || !held.share || held.profile !== profile) return null;
+		if (managed) held.managed = true;
+		tryReenrollLost(held);
+		assertProfile(profile);
 		held.client?.assertConnected();
 		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session);
 		held.refs++;
@@ -234,7 +313,19 @@ export function claimLease(
 		}
 		const granted = client?.request({ method: "claim", params: { profile, key, session } });
 		if (granted === false) return null;
-		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
+		if (granted !== true && hasLostOfflineLease(profile)) {
+			throw new Error("Session lease daemon connection was lost");
+		}
+		held = {
+			key,
+			profile,
+			session,
+			client: granted === true ? client : undefined,
+			refs: 1,
+			rawHolders: 0,
+			share,
+			managed: Boolean(managed),
+		};
 		heldKeys.set(key, held);
 		if (!held.client && (key.startsWith("session:") || managed)) watchOffline(held, target.endpoint);
 	}
@@ -244,6 +335,8 @@ export function claimLease(
 	let released = false;
 	return {
 		assertHeld: () => {
+			assertProfile(profile);
+			tryReenrollLost(claim);
 			assertProfile(profile);
 			claim.client?.assertConnected();
 		},
@@ -259,7 +352,15 @@ export function claimLease(
 				failed.delete(claim);
 				if (!failed.size) failedProfiles.delete(profile);
 			}
-			claim.client?.request({ method: "release", params: { profile, key } });
+			// A lost connection already released the claim daemon-side.
+			if (claim.client && !claim.client.lost) {
+				try {
+					claim.client.request({ method: "release", params: { profile, key } });
+				} catch (error) {
+					if (!isTransientDaemonError(error)) throw error;
+					if (claim.client.lost) claim.client.close();
+				}
+			}
 		},
 	};
 }
@@ -276,6 +377,9 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 			enrollOffline(client);
 			assertProfile(profile);
 		}
+	} else {
+		tryReenrollLost(held);
+		assertProfile(profile);
 	}
 	held.client?.request({ method: "updateOwner", params: { profile, key, session } });
 	held.session = session;
