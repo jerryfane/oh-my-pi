@@ -1,6 +1,13 @@
 import { parentPort } from "node:worker_threads";
+import { hasFsCode } from "@oh-my-pi/pi-utils/fs-error";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
-import { DaemonRejectedError, probeDaemon } from "../daemon/client";
+import {
+	DAEMON_RESTARTING,
+	DAEMON_SHUTTING_DOWN,
+	DaemonRejectedError,
+	DaemonTransientError,
+	probeDaemon,
+} from "../daemon/client";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient, type DaemonTunnel } from "../daemon/protocol";
 import { JsonLineDecoder } from "../mcp/host/contract";
 import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-client";
@@ -29,15 +36,57 @@ function disconnect(error: unknown): void {
 	} satisfies LeaseWorkerEvent);
 }
 
+function isTransientProbeError(error: unknown): boolean {
+	return error instanceof DaemonTransientError || hasFsCode(error, "ECONNRESET") || hasFsCode(error, "EPIPE");
+}
+
+function isTransientConnectedError(error: unknown): boolean {
+	if (error instanceof DaemonTransientError) return true;
+	if (error instanceof DaemonRejectedError) {
+		return error.message === DAEMON_RESTARTING || error.message === DAEMON_SHUTTING_DOWN;
+	}
+	if (
+		hasFsCode(error, "ECONNRESET") ||
+		hasFsCode(error, "EPIPE") ||
+		hasFsCode(error, "ECONNREFUSED") ||
+		hasFsCode(error, "ENOENT")
+	) {
+		return true;
+	}
+	if (!(error instanceof Error)) return false;
+	const msg = error.message;
+	return (
+		msg === "Session lease daemon connection was lost" ||
+		msg === "Daemon connection closed" ||
+		msg === "Daemon connection is unavailable" ||
+		msg === "Daemon client closed" ||
+		msg === "Daemon client is closed" ||
+		msg === DAEMON_SHUTTING_DOWN ||
+		msg === DAEMON_RESTARTING ||
+		msg.startsWith("Daemon attach connection closed") ||
+		msg.includes("closed the connection during the hello") ||
+		msg.includes("closed the connection before the welcome")
+	);
+}
+
 async function call(request: LeaseRequest): Promise<boolean | boolean[] | null | undefined> {
 	if (lost) throw new Error("Session lease daemon connection was lost");
 	if (!daemon) {
 		if (performance.now() < nextProbeAt) return null;
-		daemon = await probeDaemon({
-			strict: true,
-			capability: SESSION_LEASES_CAPABILITY,
-			onHandoff: waitMs => Atomics.store(state, 2, waitMs),
-		});
+		try {
+			daemon = await probeDaemon({
+				strict: true,
+				capability: SESSION_LEASES_CAPABILITY,
+				onHandoff: waitMs => Atomics.store(state, 2, waitMs),
+			});
+		} catch (error) {
+			if (isTransientProbeError(error)) {
+				// Daemon is shutting down or restarting; back off briefly without poisoning the bridge.
+				nextProbeAt = performance.now() + 250;
+				return null;
+			}
+			throw error;
+		}
 		if (!daemon) {
 			// A legacy daemon can stay up for hours; don't handshake on every append.
 			nextProbeAt = performance.now() + 1_000;
@@ -78,10 +127,12 @@ async function request(message: LeaseRequest): Promise<void> {
 	try {
 		reply = { result: await call(message) };
 	} catch (error) {
-		reply = { error: error instanceof Error ? error.message : String(error) };
-		// A refused claim/probe grants nothing; a transport failure can leave
-		// an unanswered claim live until the connection is closed.
-		if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);
+		const transient = isTransientConnectedError(error);
+		const messageText = error instanceof Error ? error.message : String(error);
+		reply = transient ? { error: messageText, transient: true } : { error: messageText };
+		// A refused claim/probe grants nothing; a transport failure or daemon shutdown/restart
+		// can leave an unanswered claim live until the connection is closed.
+		if (!(error instanceof DaemonRejectedError) || transient || message.method === "release") disconnect(error);
 	}
 	replies.postMessage(reply);
 	Atomics.add(state, 0, 1);
