@@ -16,8 +16,10 @@ const ACK_TIMEOUT_MS = 30_000;
 
 interface Lease {
 	owner: string;
+	pid: number;
 	profile: string;
 	refs: number;
+	holder?: string;
 	session?: SessionOwnerInfo;
 }
 
@@ -236,6 +238,10 @@ export class SessionLeasesModule implements DaemonModule {
 			if (raw.session !== undefined && !sessionInfo(raw.session, key)) {
 				throw new Error("Invalid session owner information");
 			}
+			if (raw.holder !== undefined && !nonempty(raw.holder)) {
+				throw new Error("Invalid session lease holder");
+			}
+			const holder = raw.holder;
 			if (method === "updateOwner") {
 				if (!raw.session || !reentrant) throw new Error("No such session owner on this connection and profile");
 				if (this.#fences.size) throw new Error("Cannot update session owner information during a project move");
@@ -250,14 +256,34 @@ export class SessionLeasesModule implements DaemonModule {
 				}
 			}
 			if (lease) {
-				if (!reentrant) return false;
-				if (raw.session && this.#fences.size && !sameOwnerInfo(lease.session, raw.session)) {
-					throw new Error("Cannot update session owner information during a project move");
+				if (reentrant) {
+					if (raw.session && this.#fences.size && !sameOwnerInfo(lease.session, raw.session)) {
+						throw new Error("Cannot update session owner information during a project move");
+					}
+					lease.refs++;
+					if (raw.session) lease.session = raw.session;
+					if (holder && !lease.holder) lease.holder = holder;
+				} else if (
+					lease.profile === profile &&
+					lease.pid === client.pid &&
+					lease.holder !== undefined &&
+					holder !== undefined &&
+					lease.holder === holder &&
+					!this.#isMoveParticipant(lease.owner)
+				) {
+					if (raw.session && this.#fences.size && !sameOwnerInfo(lease.session, raw.session)) {
+						throw new Error("Cannot update session owner information during a project move");
+					}
+					const previousOwner = lease.owner;
+					lease.owner = owner;
+					lease.refs = 1;
+					if (raw.session) lease.session = raw.session;
+					this.#pruneIdleListener(previousOwner);
+				} else {
+					return false;
 				}
-				lease.refs++;
-				if (raw.session) lease.session = raw.session;
 			} else {
-				this.#claims.set(key, { owner, profile, refs: 1, session: raw.session });
+				this.#claims.set(key, { owner, pid: client.pid, profile, refs: 1, holder, session: raw.session });
 			}
 			return true;
 		}
@@ -300,6 +326,28 @@ export class SessionLeasesModule implements DaemonModule {
 			default:
 				throw new Error(`Unknown session-leases method: ${method}`);
 		}
+	}
+
+	#isMoveParticipant(owner: string): boolean {
+		for (const move of this.#moves.values()) {
+			if (move.coordinator === owner || move.participants.has(owner)) return true;
+		}
+		return false;
+	}
+
+	#pruneIdleListener(owner: string): void {
+		if (this.#isMoveParticipant(owner)) return;
+		for (const lease of this.#claims.values()) {
+			if (lease.owner === owner) return;
+		}
+		const listener = this.#listeners.get(owner);
+		if (!listener) return;
+		this.#listeners.delete(owner);
+		if (listener.invitation) this.#invitations.delete(listener.invitation);
+		for (const settle of listener.pending.values()) settle("writer replaced");
+		const tunnel = listener.tunnel;
+		listener.tunnel = undefined;
+		tunnel?.close();
 	}
 
 	#phaseError(move: Move): Error {
