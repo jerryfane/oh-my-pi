@@ -452,3 +452,398 @@ describe("session lease daemon shutdown and restart recovery", () => {
 		}
 	});
 });
+
+interface SlowReleaseMockOptions {
+	/** Specific lease key whose first `release` should stall past LeaseBridge's request timeout. */
+	stallKey: string;
+	/** Delay (ms) after old connection closes before reaping its claims (0 = immediate, -1 = never reap). */
+	reapDelayMs: number;
+	/** If true, honor same-pid + matching secret holder reclaim even before the old connection is reaped. */
+	supportHolderReclaim?: boolean;
+}
+
+/**
+ * Mock IPC daemon that speaks the real session-leases wire protocol, stalls the first
+ * `release` request for `stallKey` (forcing LeaseBridge's request timeout), and tracks
+ * whether the timed-out worker actually closed its IpcConnection instead of leaking it on Worker.terminate().
+ */
+async function spawnSlowReleaseMockDaemon(options: SlowReleaseMockOptions) {
+	const endpoint = daemonEndpoint();
+	await fsp.writeFile(daemonTokenPath(), "test-token", { mode: 0o600 });
+	const script = `
+import { IpcServer } from "@oh-my-pi/pi-natives";
+const [endpoint, protoVersion, capKind, capVersion, stallKey, reapDelayMsStr, supportHolderStr] = process.argv.slice(-7);
+const reapDelayMs = Number(reapDelayMsStr);
+const supportHolder = supportHolderStr === "1";
+let nextConnId = 1;
+const connections = new Set();
+const claims = new Map(); // key -> { owner, pid, profile, holder, refs }
+let stalledReleaseOnce = false;
+let stalledOwner = null;
+
+const server = await IpcServer.listen(endpoint, { framing: "lines" }, connection => {
+	const connId = "conn-" + (nextConnId++);
+	connections.add(connection);
+	let welcomed = false;
+	let isTunnel = false;
+	let clientPid = 0;
+
+	connection.start(
+		line => {
+			if (isTunnel) return;
+			if (!welcomed) {
+				welcomed = true;
+				try {
+					const hello = JSON.parse(line);
+					clientPid = hello?.client?.pid ?? 0;
+				} catch {}
+				connection.send(
+					JSON.stringify({
+						v: Number(protoVersion),
+						daemon: { pid: process.pid, build: "99.99.99+slow-release-mock", startedAt: 1 },
+						caps: { [capKind]: Number(capVersion) },
+					}),
+				);
+				return;
+			}
+			const req = JSON.parse(line);
+			if (req.op === "open") {
+				connection.send(JSON.stringify({ id: req.id, ok: true, result: { unit: { id: "room-unit" }, existed: true } }));
+				return;
+			}
+			if (req.op === "attach") {
+				isTunnel = true;
+				connection.send(JSON.stringify({ id: req.id, ok: true, result: {} }));
+				connection.upgradeRaw(() => {});
+				return;
+			}
+			if (req.op === "call" && req.module === capKind) {
+				const method = req.method;
+				const params = req.params || {};
+				if (method === "listen") {
+					connection.send(JSON.stringify({ id: req.id, ok: true, result: { result: "chan-" + connId } }));
+					return;
+				}
+				if (method === "probe") {
+					const ids = Array.isArray(params.ids) ? params.ids : [];
+					const res = ids.map(id => claims.has("session:" + id));
+					connection.send(JSON.stringify({ id: req.id, ok: true, result: { result: res } }));
+					return;
+				}
+				if (method === "claim") {
+					const existing = claims.get(params.key);
+					if (existing) {
+						const reentrant = existing.owner === connId && existing.profile === params.profile;
+						const reclaimable =
+							supportHolder &&
+							!reentrant &&
+							existing.pid === clientPid &&
+							existing.profile === params.profile &&
+							typeof existing.holder === "string" &&
+							existing.holder.length > 0 &&
+							existing.holder === params.holder;
+						if (reentrant) {
+							existing.refs++;
+							connection.send(JSON.stringify({ id: req.id, ok: true, result: { result: true } }));
+							return;
+						}
+						if (reclaimable) {
+							existing.owner = connId;
+							existing.refs = 1;
+							process.stdout.write("RECLAIMED:" + params.key + "\\n");
+							connection.send(JSON.stringify({ id: req.id, ok: true, result: { result: true } }));
+							return;
+						}
+						process.stdout.write("CLAIM_FALSE:" + params.key + "\\n");
+						connection.send(JSON.stringify({ id: req.id, ok: true, result: { result: false } }));
+						return;
+					}
+					claims.set(params.key, {
+						owner: connId,
+						pid: clientPid,
+						profile: params.profile,
+						holder: typeof params.holder === "string" && params.holder.length > 0 ? params.holder : undefined,
+						refs: 1,
+					});
+					process.stdout.write("CLAIMED:" + connId + ":" + params.key + "\\n");
+					connection.send(JSON.stringify({ id: req.id, ok: true, result: { result: true } }));
+					return;
+				}
+				if (method === "release") {
+					if (!stalledReleaseOnce && params.key === stallKey) {
+						stalledReleaseOnce = true;
+						stalledOwner = connId;
+						process.stdout.write("STALLED_RELEASE:" + connId + ":" + params.key + "\\n");
+						// Intentionally do not reply so LeaseBridge.request("release") times out.
+						return;
+					}
+					const existing = claims.get(params.key);
+					if (existing && existing.owner === connId && existing.profile === params.profile) {
+						if (--existing.refs === 0) claims.delete(params.key);
+					}
+					connection.send(JSON.stringify({ id: req.id, ok: true, result: { result: null } }));
+					return;
+				}
+				if (method === "updateOwner") {
+					connection.send(JSON.stringify({ id: req.id, ok: true, result: { result: null } }));
+					return;
+				}
+			}
+			connection.send(JSON.stringify({ id: req.id, ok: false, error: "Unsupported mock op" }));
+		},
+		() => {
+			connections.delete(connection);
+			if (connId === stalledOwner) {
+				process.stdout.write("STALLED_CONN_CLOSED:" + connId + "\\n");
+			}
+			const reap = () => {
+				for (const [key, entry] of claims) {
+					if (entry.owner === connId) claims.delete(key);
+				}
+				if (connId === stalledOwner) {
+					process.stdout.write("STALLED_CONN_REAPED:" + connId + "\\n");
+				}
+			};
+			if (reapDelayMs === 0) reap();
+			else if (reapDelayMs > 0) setTimeout(reap, reapDelayMs);
+		},
+	);
+});
+process.stdout.write("READY\\n");
+for await (const _ of console) {}
+for (const conn of connections) conn.destroy();
+await server.close();
+`;
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"-e",
+			script,
+			endpoint,
+			String(DAEMON_PROTOCOL_VERSION),
+			SESSION_LEASES_CAPABILITY.kind,
+			String(SESSION_LEASES_CAPABILITY.version),
+			options.stallKey,
+			String(options.reapDelayMs),
+			options.supportHolderReclaim ? "1" : "0",
+		],
+		{ env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+	);
+	let ready = false;
+	const events: string[] = [];
+	let stderrText = "";
+	const decoder = new TextDecoder();
+	void (async () => {
+		let buf = "";
+		for await (const chunk of child.stdout) {
+			buf += decoder.decode(chunk, { stream: true });
+			const lines = buf.split("\n");
+			buf = lines.pop() ?? "";
+			for (const line of lines) {
+				if (line === "READY") ready = true;
+				else if (line) events.push(line);
+			}
+		}
+	})();
+	void new Response(child.stderr).text().then(text => {
+		stderrText = text;
+	});
+	await waitFor(
+		() => ready || (child.exitCode !== null ? new Error(stderrText || "mock exited") : false),
+		"slow-release mock daemon ready",
+		10_000,
+	);
+	if (!ready) throw new Error(`Slow-release mock daemon failed to start: ${stderrText}`);
+	return {
+		events,
+		async close() {
+			try {
+				child.stdin.end();
+			} catch {
+				// Already closed.
+			}
+			const exited = await Promise.race([child.exited, Bun.sleep(2_000).then(() => null)]);
+			if (exited === null) {
+				child.kill("SIGKILL");
+				await child.exited;
+			}
+			await fsp.rm(endpoint, { force: true });
+			await fsp.rm(daemonTokenPath(), { force: true });
+		},
+	};
+}
+
+describe("session lease slow release timeout and same-owner reclaim recovery", () => {
+	it("slow release timeout closes worker IpcConnection cleanly and re-enrolls managed leases after slow daemon reap", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-slow-release-");
+		const profile = dir.path();
+		const subFile = dir.join("subagent.jsonl");
+		// Older-daemon simulation (supportHolderReclaim: false) with 1.5s delayed reap after old socket closes.
+		const mock = await spawnSlowReleaseMockDaemon({
+			stallKey: `publish:${subFile}`,
+			reapDelayMs: 1_500,
+			supportHolderReclaim: false,
+		});
+		const storage = new FileSessionStorage(profile);
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			manager.appendCustomEntry("turn-1-before-timeout", { turn: 1 });
+			await manager.ensureOnDisk();
+			manager.appendCustomEntry("turn-1-persisted", { turn: 1 });
+			manager.flushSync();
+			const sessionId = manager.getSessionId();
+			const sessionFile = manager.getSessionFile()!;
+			expect(fs.readFileSync(sessionFile, "utf-8")).toContain("turn-1-persisted");
+
+			// Acquire a secondary publish lease (like a subagent or rewrite temp writer) whose release stalls past timeout.
+			const subLease = claimLease(profile, `publish:${subFile}`, { share: true, managed: true });
+			expect(subLease).not.toBeNull();
+
+			// Releasing subLease stalls past LeaseBridge's 10s request timeout -> bridge closes cleanly without crashing release().
+			expect(() => subLease!.release()).not.toThrow();
+
+			// Layer 1 proof: the timed-out worker MUST actually close its started IpcConnection (not leak it on terminate()).
+			await waitFor(
+				() => mock.events.some(e => e.startsWith("STALLED_CONN_CLOSED:")),
+				"timed-out worker IpcConnection closed on daemon",
+				5_000,
+			);
+
+			// During the 1.5s slow-reap window, writes MUST remain fail-closed (no unlocked writes!).
+			expect(mock.events.some(e => e.startsWith("STALLED_CONN_REAPED:"))).toBe(false);
+			expect(() => {
+				manager.appendCustomEntry("during-slow-reap", { phase: "reaping" });
+				manager.flushSync();
+			}).toThrow("connection was lost");
+			expect(fs.readFileSync(sessionFile, "utf-8")).not.toContain("during-slow-reap");
+
+			// Wait for the daemon to finish reaping the old connection and for retry to re-enroll the managed leases.
+			await waitFor(
+				() => mock.events.some(e => e.startsWith("STALLED_CONN_REAPED:")),
+				"daemon reaped old connection",
+				5_000,
+			);
+			await waitFor(
+				() =>
+					mock.events.filter(e => e.startsWith("CLAIMED:") && e.endsWith(`:session:${sessionId}`)).length >= 2 &&
+					mock.events.filter(e => e.startsWith("CLAIMED:") && e.endsWith(`:publish:${sessionFile}`)).length >= 2,
+				"managed leases re-enrolled on successor connection after slow daemon reap",
+				10_000,
+			);
+
+			// Turn 2 triggers #rewriteSynchronously, persisting both the buffered downtime entry and Turn 2!
+			manager.appendCustomEntry("turn-2-after-reap", { turn: 2 });
+			manager.flushSync();
+			const disk = fs.readFileSync(sessionFile, "utf-8");
+			expect(disk).toContain("turn-1-persisted");
+			expect(disk).toContain("during-slow-reap");
+			expect(disk).toContain("turn-2-after-reap");
+			// Verify we actually saw at least one transient CLAIM_FALSE before recovery.
+			expect(mock.events.some(e => e.startsWith("CLAIM_FALSE:"))).toBe(true);
+		} finally {
+			await manager.close();
+			await mock.close();
+		}
+	});
+
+	it("same-process secret holder reclaims immediately even if old connection has not yet been reaped", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-holder-reclaim-");
+		const profile = dir.path();
+		const subFile = dir.join("subagent-holder.jsonl");
+		// reapDelayMs: -1 => old claims are NEVER reaped by disconnect; only secret-holder reclaim can succeed!
+		const mock = await spawnSlowReleaseMockDaemon({
+			stallKey: `publish:${subFile}`,
+			reapDelayMs: -1,
+			supportHolderReclaim: true,
+		});
+		const storage = new FileSessionStorage(profile);
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			manager.appendCustomEntry("holder-turn-1", { turn: 1 });
+			await manager.ensureOnDisk();
+			const sessionFile = manager.getSessionFile()!;
+
+			const subLease = claimLease(profile, `publish:${subFile}`, { share: true, managed: true });
+			expect(subLease).not.toBeNull();
+			expect(() => subLease!.release()).not.toThrow();
+
+			await waitFor(
+				() => mock.events.some(e => e.startsWith("RECLAIMED:session:")),
+				"same-owner secret holder reclaim on daemon",
+				10_000,
+			);
+
+			manager.appendCustomEntry("holder-turn-2", { turn: 2 });
+			manager.flushSync();
+			const disk = fs.readFileSync(sessionFile, "utf-8");
+			expect(disk).toContain("holder-turn-1");
+			expect(disk).toContain("holder-turn-2");
+		} finally {
+			await manager.close();
+			await mock.close();
+		}
+	});
+
+	it("slow release timeout still fails closed once the bounded reclaim grace window expires", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-bounded-reclaim-");
+		const profile = dir.path();
+		const subFile = dir.join("subagent-bounded.jsonl");
+		const prevGrace = process.env.OMP_TEST_LEASE_RECLAIM_GRACE_MS;
+		process.env.OMP_TEST_LEASE_RECLAIM_GRACE_MS = "1200";
+		// reapDelayMs: -1 and supportHolderReclaim: false => claim stays false forever (simulates stuck/contested key).
+		const mock = await spawnSlowReleaseMockDaemon({
+			stallKey: `publish:${subFile}`,
+			reapDelayMs: -1,
+			supportHolderReclaim: false,
+		});
+		const storage = new FileSessionStorage(profile);
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			manager.appendCustomEntry("bounded-turn-1", { turn: 1 });
+			await manager.ensureOnDisk();
+			const sessionFile = manager.getSessionFile()!;
+
+			const subLease = claimLease(profile, `publish:${subFile}`, { share: true, managed: true });
+			expect(subLease).not.toBeNull();
+			expect(() => subLease!.release()).not.toThrow();
+
+			// Phase 1: during the bounded grace window, writes MUST fail closed (never write unlocked).
+			expect(() => {
+				manager.appendCustomEntry("during-grace-probe", { probe: true });
+				manager.flushSync();
+			}).toThrow("connection was lost");
+			expect(fs.readFileSync(sessionFile, "utf-8")).not.toContain("during-grace-probe");
+
+			// Phase 2: once the bounded grace window expires, enrollment MUST give up and fail closed with "Another writer holds".
+			const probeFile = dir.join("after-grace.jsonl");
+			await waitFor(
+				() => {
+					try {
+						const handle = claimLease(profile, `publish:${probeFile}`, { share: true, managed: true });
+						handle?.release();
+						return false;
+					} catch (error) {
+						return error instanceof Error && error.message.includes("Another writer holds");
+					}
+				},
+				"bounded reclaim grace expiry fails closed with Another writer holds",
+				10_000,
+			);
+			expect(() => {
+				manager.appendCustomEntry("after-grace-probe", { probe: true });
+				manager.flushSync();
+			}).toThrow();
+			const disk = fs.readFileSync(sessionFile, "utf-8");
+			expect(disk).not.toContain("during-grace-probe");
+			expect(disk).not.toContain("after-grace-probe");
+		} finally {
+			if (prevGrace === undefined) delete process.env.OMP_TEST_LEASE_RECLAIM_GRACE_MS;
+			else process.env.OMP_TEST_LEASE_RECLAIM_GRACE_MS = prevGrace;
+			await manager.close().catch(() => undefined);
+			await mock.close();
+		}
+	});
+});

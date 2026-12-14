@@ -335,3 +335,58 @@ it("orphaned committed publication retries failed adoption before thawing", asyn
 	await setImmediate();
 	expect((await f.begin(other)).owners[0].file).toBe("/new/bucket/a");
 });
+
+it("reclaims a lease for the same pid and matching secret holder across connections, while blocking foreign holders and active move participants", async () => {
+	const f = fixture();
+	const key = "session:reclaim-a";
+	const secret = "holder-secret-1";
+	const session = { id: "reclaim-a", file: "/old/journals/reclaim-a", cwd: "/old" };
+	const writerTunnel = await f.listen(writer);
+	expect(await f.call(writer, "claim", { profile, key, session, holder: secret })).toBe(true);
+
+	// Different/missing holder on the SAME pid must still be refused.
+	expect(await f.call(other, "claim", { profile, key })).toBe(false);
+	expect(await f.call(other, "claim", { profile, key, holder: "wrong-secret" })).toBe(false);
+	// Same holder on a DIFFERENT pid must be refused.
+	expect(await f.call(cli, "claim", { profile, key, holder: secret })).toBe(false);
+	// Same pid + same holder on a DIFFERENT profile must be refused.
+	expect(await f.call(other, "claim", { profile: "/other", key, holder: secret })).toBe(false);
+
+	// Same pid + same profile + matching secret holder rebinds ownership to the new connection.
+	let oldTunnelClosed = false;
+	const origClose = writerTunnel.close.bind(writerTunnel);
+	writerTunnel.close = () => {
+		oldTunnelClosed = true;
+		origClose();
+	};
+	expect(await f.call(other, "claim", { profile, key, session, holder: secret })).toBe(true);
+	expect(oldTunnelClosed).toBe(true);
+
+	// Disconnecting the old connection MUST NOT drop the reclaimed lease now owned by `other`.
+	f.module.disconnected(writer);
+	expect(await f.call(cli, "probe", { profile, ids: ["reclaim-a"] })).toEqual([true]);
+	expect(await f.call(cli, "claim", { profile, key })).toBe(false);
+
+	// Active move participant must NOT be preempted even with the matching secret holder.
+	const otherTunnel = await f.listen(other);
+	const move = await f.begin(cli);
+	const freezeDone = f.call(cli, "freeze", { token: move.token, ids: ["reclaim-a"] });
+	await f.ack(other, await otherTunnel.next("freeze"));
+	await freezeDone;
+	const third: ModuleClient = { ...writer, connectionId: "third" };
+	await expect(f.call(third, "claim", { profile, key, session, holder: secret })).rejects.toThrow("in progress");
+	// Also refuse non-session publish key reclaim while the old connection is a move participant.
+	const pubKey = "publish:/old/journals/reclaim-a";
+	expect(await f.call(other, "claim", { profile, key: pubKey, holder: "pub-secret" })).toBe(true);
+	expect(await f.call(third, "claim", { profile, key: pubKey, holder: "pub-secret" })).toBe(false);
+
+	const endDone = f.call(cli, "endMove", { token: move.token });
+	await f.ack(other, await otherTunnel.next("thaw"));
+	await endDone;
+
+	// Once thawed, publish key can reclaim cleanly across connections.
+	expect(await f.call(third, "claim", { profile, key: pubKey, holder: "pub-secret" })).toBe(true);
+	await f.call(third, "release", { profile, key: pubKey });
+	await f.call(other, "release", { profile, key });
+	expect(await f.call(cli, "probe", { profile, ids: ["reclaim-a"] })).toEqual([false]);
+});
