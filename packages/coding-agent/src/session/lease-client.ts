@@ -13,7 +13,7 @@ import type * as LiveProjectMove from "./live-project-move";
 import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
 
 export type LeaseRequest =
-	| { method: "claim"; params: { profile: string; key: string; session?: SessionOwnerInfo } }
+	| { method: "claim"; params: { profile: string; key: string; session?: SessionOwnerInfo; holder?: string } }
 	| { method: "release"; params: { profile: string; key: string } }
 	| { method: "updateOwner"; params: { profile: string; key: string; session: SessionOwnerInfo } }
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
@@ -21,8 +21,24 @@ export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { 
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
 	| ({ type: "request" } & LeaseRequest)
-	| { type: "ack"; id: string; error?: string };
-export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveControl } | { type: "lost"; error: string };
+	| { type: "ack"; id: string; error?: string }
+	| { type: "close" };
+export type LeaseWorkerEvent =
+	| { type: "control"; id: string; control: MoveControl }
+	| { type: "lost"; error: string }
+	| { type: "closed" };
+
+const REQUEST_TIMEOUT_MS = 10_000;
+const WORKER_CLOSE_TIMEOUT_MS = 2_000;
+const DEFAULT_RECLAIM_GRACE_MS = 15_000;
+
+function reclaimGraceMs(): number {
+	if (isBunTestRuntime()) {
+		const override = Number(process.env.OMP_TEST_LEASE_RECLAIM_GRACE_MS);
+		if (Number.isFinite(override) && override > 0) return override;
+	}
+	return DEFAULT_RECLAIM_GRACE_MS;
+}
 
 class TransientLeaseError extends Error {}
 
@@ -58,6 +74,8 @@ class LeaseBridge {
 	readonly #replies: MessagePort;
 	#controls: Promise<void> = Promise.resolve();
 	#closed = false;
+	#terminated = false;
+	#terminateTimer: Timer | undefined;
 	#hasFrozenMove = false;
 
 	constructor(
@@ -74,15 +92,32 @@ class LeaseBridge {
 		this.#replies = port1;
 		this.#worker.addEventListener("message", (event: MessageEvent<LeaseWorkerEvent>) => {
 			const message = event.data;
+			if (message.type === "closed") {
+				this.#terminateWorker();
+				return;
+			}
 			if (message.type === "lost") this.close();
 			else this.#controls = this.#controls.then(() => this.#apply(message.id, message.control));
 		});
-		this.#worker.addEventListener("close", () => this.close());
+		this.#worker.addEventListener("close", () => {
+			this.#terminated = true;
+			this.close();
+		});
 		this.#worker.addEventListener("error", () => this.close());
 		this.#worker.postMessage(
 			{ type: "init", replies: port2, state: this.#state, dir, tcp } satisfies LeaseWorkerInput,
 			[port2],
 		);
+	}
+
+	#terminateWorker(): void {
+		if (this.#terminated) return;
+		this.#terminated = true;
+		if (this.#terminateTimer) {
+			clearTimeout(this.#terminateTimer);
+			this.#terminateTimer = undefined;
+		}
+		this.#worker.terminate();
 	}
 
 	async #apply(id: string, control: MoveControl): Promise<void> {
@@ -107,18 +142,34 @@ class LeaseBridge {
 		}
 	}
 
-	close(): void {
+	close(options?: { timedOut?: boolean }): void {
 		if (this.#closed) return;
 		this.#closed = true;
 		Atomics.store(this.#state, 1, 1);
 		if (bridges.get(this.endpoint) === this) bridges.delete(this.endpoint);
 		this.#replies.close();
-		this.#worker.terminate();
+		if (!this.#terminated) {
+			try {
+				// Ask the worker to destroy its started native IpcConnections before terminating
+				// so the daemon sees EOF immediately instead of holding leaked sockets until exit.
+				this.#worker.postMessage({ type: "close" } satisfies LeaseWorkerInput);
+				this.#terminateTimer = setTimeout(() => this.#terminateWorker(), WORKER_CLOSE_TIMEOUT_MS).unref();
+			} catch {
+				this.#terminateWorker();
+			}
+		} else if (this.#terminateTimer) {
+			clearTimeout(this.#terminateTimer);
+			this.#terminateTimer = undefined;
+		}
 		// Do not invent a thaw on transport loss: the coordinator might already
 		// have published paths this realm has not received.
 		if (!this.#hasFrozenMove) {
+			const reclaimUntil = options?.timedOut ? Date.now() + reclaimGraceMs() : undefined;
 			for (const held of heldKeys.values()) {
 				if (held.client === this && held.managed && !held.error) {
+					if (reclaimUntil !== undefined) {
+						held.reclaimUntil = Math.max(held.reclaimUntil ?? 0, reclaimUntil);
+					}
 					// Keep `held.client = this` (lost) so writes still fail closed until
 					// a successor daemon accepts re-enrollment.
 					watchOffline(held, this.endpoint);
@@ -141,12 +192,12 @@ class LeaseBridge {
 		const seen = Atomics.load(this.#state, 0);
 		Atomics.store(this.#state, 2, 0);
 		this.#worker.postMessage({ type: "request", ...request } satisfies LeaseWorkerInput);
-		if (Atomics.wait(this.#state, 0, seen, 10_000) === "timed-out") {
+		if (Atomics.wait(this.#state, 0, seen, REQUEST_TIMEOUT_MS) === "timed-out") {
 			const handoff = Atomics.load(this.#state, 2);
 			if (!handoff || Atomics.wait(this.#state, 0, seen, handoff) === "timed-out") {
 				// The daemon could still have acquired a lease. Closing its connection reclaims it.
-				this.close();
-				throw new Error(`Session lease ${request.method} timed out`);
+				this.close({ timedOut: true });
+				throw new TransientLeaseError(`Session lease ${request.method} timed out`);
 			}
 		}
 		const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
@@ -188,12 +239,14 @@ export interface LeaseHandle {
 interface HeldLease {
 	key: string;
 	profile: string;
+	holder?: string;
 	session?: SessionOwnerInfo;
 	client?: LeaseBridge;
 	share: boolean;
 	managed: boolean;
 	refs: number;
 	rawHolders: number;
+	reclaimUntil?: number;
 	error?: Error;
 }
 const heldKeys = new Map<string, HeldLease>();
@@ -224,10 +277,19 @@ function enrollOffline(client: LeaseBridge): void {
 		try {
 			const granted = client.request({
 				method: "claim",
-				params: { profile: lease.profile, key: lease.key, session: lease.session },
+				params: { profile: lease.profile, key: lease.key, session: lease.session, holder: lease.holder },
 			});
 			if (granted === null) return; // Endpoint present but still no running daemon (or shutting down).
-			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
+			if (!granted) {
+				if (lease.reclaimUntil !== undefined && Date.now() < lease.reclaimUntil) {
+					// Our own previous connection timed out and may still be reaping on an
+					// overloaded or older daemon. Keep the lease in `offline` (writes remain
+					// fail-closed via the lost client) and retry until the grace window expires.
+					continue;
+				}
+				throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
+			}
+			lease.reclaimUntil = undefined;
 			lease.client = client;
 		} catch (error) {
 			if (isTransientDaemonError(error)) {
@@ -311,14 +373,16 @@ export function claimLease(
 			enrollOffline(client);
 			assertProfile(profile);
 		}
-		const granted = client?.request({ method: "claim", params: { profile, key, session } });
-		if (granted === false) return null;
-		if (granted !== true && hasLostOfflineLease(profile)) {
+		if (hasLostOfflineLease(profile)) {
 			throw new Error("Session lease daemon connection was lost");
 		}
+		const holder = share ? crypto.randomUUID() : undefined;
+		const granted = client?.request({ method: "claim", params: { profile, key, session, holder } });
+		if (granted === false) return null;
 		held = {
 			key,
 			profile,
+			holder,
 			session,
 			client: granted === true ? client : undefined,
 			refs: 1,

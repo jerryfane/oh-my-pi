@@ -20,7 +20,17 @@ let state: Int32Array;
 let daemon: DaemonClient | undefined;
 let listener: DaemonTunnel | undefined;
 let lost = false;
+let closedByHost = false;
 let nextProbeAt = 0;
+
+function closeTransport(): void {
+	const activeListener = listener;
+	const activeDaemon = daemon;
+	listener = undefined;
+	daemon = undefined;
+	activeListener?.close();
+	activeDaemon?.close();
+}
 
 // A dead control channel invalidates *all* claims from this connection. The
 // host tests the shared flag before each managed append, even mid-event-loop.
@@ -28,12 +38,13 @@ function disconnect(error: unknown): void {
 	if (lost) return;
 	lost = true;
 	Atomics.store(state, 1, 1);
-	listener?.close();
-	daemon?.close();
-	host.postMessage({
-		type: "lost",
-		error: error instanceof Error ? error.message : String(error),
-	} satisfies LeaseWorkerEvent);
+	closeTransport();
+	if (!closedByHost) {
+		host.postMessage({
+			type: "lost",
+			error: error instanceof Error ? error.message : String(error),
+		} satisfies LeaseWorkerEvent);
+	}
 }
 
 function isTransientProbeError(error: unknown): boolean {
@@ -74,12 +85,18 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 	if (!daemon) {
 		if (performance.now() < nextProbeAt) return null;
 		try {
-			daemon = await probeDaemon({
+			const probed = await probeDaemon({
 				strict: true,
 				capability: SESSION_LEASES_CAPABILITY,
 				onHandoff: waitMs => Atomics.store(state, 2, waitMs),
 			});
+			if (lost) {
+				probed?.close();
+				throw new Error("Session lease daemon connection was lost");
+			}
+			daemon = probed;
 		} catch (error) {
+			if (lost) throw new Error("Session lease daemon connection was lost");
 			if (isTransientProbeError(error)) {
 				// Daemon is shutting down or restarting; back off briefly without poisoning the bridge.
 				nextProbeAt = performance.now() + 250;
@@ -95,8 +112,15 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 	}
 	if (request.method === "claim" && !listener) {
 		const channel = await daemon.call<string>(SESSION_LEASES_KIND, "listen", {});
+		if (lost) throw new Error("Session lease daemon connection was lost");
 		const { unit } = await daemon.open({ kind: SESSION_LEASES_KIND, scope: { kind: "global" }, key: "room" });
-		listener = await daemon.attach(unit.id, channel);
+		if (lost) throw new Error("Session lease daemon connection was lost");
+		const attached = await daemon.attach(unit.id, channel);
+		if (lost) {
+			attached.close();
+			throw new Error("Session lease daemon connection was lost");
+		}
+		listener = attached;
 		const decoder = new JsonLineDecoder();
 		listener.start(chunk => {
 			try {
@@ -134,6 +158,7 @@ async function request(message: LeaseRequest): Promise<void> {
 		// can leave an unanswered claim live until the connection is closed.
 		if (!(error instanceof DaemonRejectedError) || transient || message.method === "release") disconnect(error);
 	}
+	if (closedByHost) return;
 	replies.postMessage(reply);
 	Atomics.add(state, 0, 1);
 	Atomics.notify(state, 0);
@@ -151,6 +176,13 @@ function receive(data: unknown): void {
 			return;
 		case "request":
 			void request(message);
+			return;
+		case "close":
+			closedByHost = true;
+			lost = true;
+			Atomics.store(state, 1, 1);
+			closeTransport();
+			host.postMessage({ type: "closed" } satisfies LeaseWorkerEvent);
 			return;
 		case "ack":
 			if (!lost) {
