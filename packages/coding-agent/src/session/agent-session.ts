@@ -4259,9 +4259,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#evalToolSession?.agentOutputManager;
 	}
 
-	/** The owner's topics with this session's restored, or `undefined` when disabled or a subagent. */
+	/** The owner's topics with this session's restored, or `undefined` when disabled, disposed, or a subagent. */
 	async getTopicsHost(): Promise<TopicsHost | undefined> {
-		return this.#topics?.host(this.sessionManager.getSessionFile() ?? null);
+		if (this.#isDisposed) return undefined;
+		return this.#topics?.host(() => this.sessionManager.getSessionFile() ?? null);
 	}
 
 	getAgentId(): string | undefined {
@@ -8430,6 +8431,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	beginDispose(): void {
 		this.#independentMoveWriter.assertWritable();
 		this.#isDisposed = true;
+		this.#topics?.dispose();
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
 		for (const dispose of this.#disposers.splice(0)) dispose();
@@ -15088,16 +15090,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
 		await this.abort();
-		await this.#suspendTopicsScope(previousSessionId, previousSessionFile);
-		this.#cancelOwnAsyncJobs();
-		this.#maintenance.cancelSpeculation();
-		this.#maintenance.resetColdCompactionState();
-		this.#closeAllProviderSessions("new session");
-		await this.#bash.flushPending();
-		this.#flushExcludedRows();
-		const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
+		let topicsTransition: Disposable | undefined = this.#topics?.beginTransition();
 		let sessionTransitioned = false;
 		try {
+			await this.#suspendTopicsScope(previousSessionId, previousSessionFile);
+			this.#cancelOwnAsyncJobs();
+			this.#maintenance.cancelSpeculation();
+			this.#maintenance.resetColdCompactionState();
+			this.#closeAllProviderSessions("new session");
+			await this.#bash.flushPending();
+			this.#flushExcludedRows();
+			const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
@@ -15118,6 +15121,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...options,
 					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
 				});
+				topicsTransition?.[Symbol.dispose]();
+				topicsTransition = undefined;
 				await this.#secrets.load([]);
 				this.#restoreSamplingOverrides();
 				this.ttsrManager?.resetSession();
@@ -15207,6 +15212,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releasePersistedBrowserTabs();
 			return true;
 		} finally {
+			topicsTransition?.[Symbol.dispose]();
 			try {
 				if (advisorRecordersDetached) {
 					if (sessionTransitioned) this.#advisors.resetSessionState();
@@ -15290,6 +15296,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Work admitted during the hook or flush awaits would be copied mid-flight.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let advisorRecordersDetached = false;
+		let topicsTransition: Disposable | undefined;
 		try {
 			advisorRecordersDetached = true;
 			// Fork keeps the conversation, but still needs a quiet artifact boundary:
@@ -15305,6 +15312,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (previousSessionFile) {
 					this.#promptGeneration++;
 					this.#epochs.end();
+					topicsTransition = this.#topics?.beginTransition();
 				}
 				forkResult = await this.sessionManager.fork(this.getSubagentTreeSpend());
 			} catch (error) {
@@ -15318,6 +15326,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#bash.markSessionTransition(bashTransition);
 			await this.#finishBashTransition(bashTransition, true);
 			await this.#suspendTopicsScope(previousSessionId, previousSessionFile);
+			topicsTransition?.[Symbol.dispose]();
+			topicsTransition = undefined;
 			// The fork clones the transcript and keeps this recovery state running
 			// under a fresh id, so the work already produced is still this session's.
 			this.#recovery.reanchorServedAttribution(previousSessionId);
@@ -15349,6 +15359,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			return true;
 		} finally {
+			topicsTransition?.[Symbol.dispose]();
 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
 		}
 	}
@@ -17371,6 +17382,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let previousSessionClaim: SessionClaimHandle | undefined;
 		let claimTaken = false;
 		let uiTeardown: SessionUiTeardown | undefined;
+		let topicsTransition: Disposable | undefined;
 		try {
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
@@ -17384,6 +17396,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// failure or refusal never leaves a window where another process can claim it.
 			previousSessionClaim = this.sessionManager.takeSessionClaim();
 			claimTaken = true;
+			if (switchingToDifferentSession) {
+				topicsTransition = this.#topics?.beginTransition();
+			}
 			await this.sessionManager.setSessionFile(sessionPath);
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
@@ -17463,6 +17478,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (switchingToDifferentSession) {
 				await this.#suspendTopicsScope(previousSessionState.sessionId, previousSessionFile);
 				this.#cancelOwnAsyncJobs();
+				topicsTransition?.[Symbol.dispose]();
+				topicsTransition = undefined;
 			}
 			this.#maintenance.cancelSpeculation();
 			this.#maintenance.resetColdCompactionState();
@@ -17624,12 +17641,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#finishBashTransition(bashTransition, true);
 			return true;
 		} catch (error) {
+			const rolledBackSessionId = this.sessionManager.getSessionId();
+			const rolledBackSessionFile = this.sessionFile;
+			const needRollbackTopicsSuspend =
+				switchingToDifferentSession &&
+				!topicsTransition &&
+				(rolledBackSessionId !== previousSessionState.sessionId ||
+					rolledBackSessionFile !== previousSessionState.sessionFile);
+			if (needRollbackTopicsSuspend) {
+				topicsTransition = this.#topics?.beginTransition();
+			}
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
 			// only while the file the rollback returns to still holds the outgoing session.
 			if (claimTaken) {
 				this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
 			}
 			this.sessionManager.restoreState(previousSessionState);
+			if (needRollbackTopicsSuspend) {
+				await this.#suspendTopicsScope(rolledBackSessionId, rolledBackSessionFile);
+			}
+			topicsTransition?.[Symbol.dispose]();
+			topicsTransition = undefined;
 			uiTeardown?.rollback();
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();
@@ -17731,6 +17763,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#bash.finishSessionTransition(bashTransition, false);
 			if (error === SESSION_CWD_CHANGE_REJECTED) return false;
 			throw error;
+		} finally {
+			topicsTransition?.[Symbol.dispose]();
 		}
 	}
 
@@ -17856,15 +17890,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#usagePreflightReadyForNextModelCall = false;
 
 		const bashTransition = this.#bash.beginSessionTransition();
-		await this.#suspendTopicsScope(previousSessionId, previousSessionFile);
-		this.#cancelOwnAsyncJobs();
-		this.#maintenance.cancelSpeculation();
-		this.#abortAutolearnCapture();
-		await this.#drainAutolearnCapture();
-
+		let topicsTransition: Disposable | undefined = this.#topics?.beginTransition();
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
 		try {
+			await this.#suspendTopicsScope(previousSessionId, previousSessionFile);
+			this.#cancelOwnAsyncJobs();
+			this.#maintenance.cancelSpeculation();
+			this.#abortAutolearnCapture();
+			await this.#drainAutolearnCapture();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
@@ -17899,6 +17933,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					});
 					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
+				topicsTransition?.[Symbol.dispose]();
+				topicsTransition = undefined;
 				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#recordActivation();
 				this.#recordModelPreset();
@@ -17944,6 +17980,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#reconcileModeAfterTransition();
 			return true;
 		} finally {
+			topicsTransition?.[Symbol.dispose]();
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
@@ -18011,15 +18048,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#bash.flushPending();
 		await this.sessionManager.flush();
 		const bashTransition = this.#bash.beginSessionTransition();
-		await this.#suspendTopicsScope(sessionId, previousSessionFile);
-		this.#cancelOwnAsyncJobs();
-		this.#maintenance.cancelSpeculation();
-		this.#abortAutolearnCapture();
-		await this.#drainAutolearnCapture();
-
+		let topicsTransition: Disposable | undefined = this.#topics?.beginTransition();
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
 		try {
+			await this.#suspendTopicsScope(sessionId, previousSessionFile);
+			this.#cancelOwnAsyncJobs();
+			this.#maintenance.cancelSpeculation();
+			this.#abortAutolearnCapture();
+			await this.#drainAutolearnCapture();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
@@ -18031,6 +18068,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
+				topicsTransition?.[Symbol.dispose]();
+				topicsTransition = undefined;
 				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
@@ -18078,6 +18117,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			return { cancelled: false, sessionFile: this.sessionFile };
 		} finally {
+			topicsTransition?.[Symbol.dispose]();
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();

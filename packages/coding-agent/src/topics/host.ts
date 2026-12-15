@@ -20,6 +20,7 @@ import topicOrganiseTemplate from "../prompts/system/topic-organise.md" with { t
 import type { AgentSession } from "../session/agent-session";
 import type { SessionEntry } from "../session/session-entries";
 import type { ToolSession } from "../tools";
+import type { VibeWorkerIdentity } from "../vibe/runtime";
 import type { WorkerChange, WorkerSummary } from "../vibe/worker-scope";
 import { type FirstTurnOutcome, type InboxEpoch, StaleTranscriptError, throwIfStale } from "../session/inbox-epoch";
 import { sessionInbox, type TopicsInbox } from "./inbox";
@@ -118,7 +119,7 @@ export interface TopicsHost {
 	/** Queue one Inbox turn that reviews the history and suggests topics. */
 	organise(args: { by: string }): Promise<{ queued: boolean }>;
 	/** Restore persisted topics of the current session (startup, session switch). */
-	restore(): Promise<number>;
+	restore(options?: { isStale?: () => boolean }): Promise<number>;
 	onChange(listener: (change: TopicChange) => void): () => void;
 	/** Stop taking agents' messages to the topics; the topics themselves are kept. */
 	dispose(): void;
@@ -144,9 +145,10 @@ interface InFlight<T> {
 	promise: Promise<T>;
 }
 
-/** A spawned topic, and how its first request went (the runtime reports it on every exit). */
+/** A spawned topic, its exact worker identity, and how its first request went (the runtime reports it on every exit). */
 interface StartedTopic {
 	id: string;
+	identity: VibeWorkerIdentity;
 	firstTurn: Promise<FirstTurnOutcome>;
 }
 
@@ -278,14 +280,19 @@ export function createTopicsHost(session: ToolSession, options: TopicsHostOption
 		emitSuggestion(data.id, data.state === "accepted" ? "suggestion-accepted" : "suggestion-dismissed", admission);
 	};
 
-	/** End a topic whose first turn was cancelled or failed (best effort: only its own transcript can record it). */
-	const endTopic = async (id: string, admission: Admission | undefined, turn: Promise<unknown> | undefined) => {
+	/** End a topic whose first turn was cancelled or failed (best effort: scoped strictly to its exact spawned record). */
+	const endTopic = async (
+		id: string,
+		identity: VibeWorkerIdentity,
+		admission: Admission | undefined,
+		turn: Promise<unknown> | undefined,
+	) => {
 		await turn?.catch(() => {});
-		await registry.kill(session, id).catch(error =>
+		await registry.kill(session, id, identity).catch(error =>
 			logger.debug("topics: could not end a cancelled topic", {
 				id,
 				error: error instanceof Error ? error.message : String(error),
-				parentSessionId: admission?.scope.parentSessionId,
+				parentSessionId: admission?.scope.parentSessionId ?? identity.scope.parentSessionId,
 			}),
 		);
 	};
@@ -318,7 +325,7 @@ export function createTopicsHost(session: ToolSession, options: TopicsHostOption
 		}
 		const firstTurn = Promise.withResolvers<FirstTurnOutcome>();
 		if (!seed) firstTurn.resolve({ kind: "started" });
-		const { id, jobId } = await registry.spawn(session, {
+		const { id, jobId, scope, token } = await registry.spawn(session, {
 			cli: TOPIC_CLI,
 			name: args.name ?? title,
 			prompt: args.message,
@@ -344,11 +351,12 @@ export function createTopicsHost(session: ToolSession, options: TopicsHostOption
 					}
 				: {}),
 		});
+		const identity: VibeWorkerIdentity = { scope, token };
 		if (signal?.aborted) {
-			void endTopic(id, seed?.admission, session.asyncJobManager?.getJob(jobId)?.promise);
+			void endTopic(id, identity, seed?.admission, session.asyncJobManager?.getJob(jobId)?.promise);
 			throw new StaleTranscriptError();
 		}
-		return { id, firstTurn: firstTurn.promise };
+		return { id, identity, firstTurn: firstTurn.promise };
 	};
 
 	/**
@@ -421,7 +429,7 @@ export function createTopicsHost(session: ToolSession, options: TopicsHostOption
 				code: outcome.code,
 				error: outcome.error,
 			});
-			await endTopic(started.id, admission, undefined);
+			await endTopic(started.id, started.identity, admission, undefined);
 			topic.release?.();
 			await reportStartFailed(
 				admission,
@@ -438,7 +446,7 @@ export function createTopicsHost(session: ToolSession, options: TopicsHostOption
 				id: started.id,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			void endTopic(started.id, admission, undefined);
+			void endTopic(started.id, started.identity, admission, undefined);
 			throw error;
 		}
 	};
@@ -666,7 +674,7 @@ export function createTopicsHost(session: ToolSession, options: TopicsHostOption
 				};
 			});
 		},
-		restore: () => registry.rehydrate(session),
+		restore: restoreOptions => registry.rehydrate(session, restoreOptions),
 		onChange(listener) {
 			suggestionListeners.add(listener);
 			const unsubscribe = registry.onChange(change => {
@@ -699,6 +707,11 @@ export function topicsHostFactory(
  * A top-level session's topics host: created on first use and disposed with
  * the session, its persisted topics restored once per parent session file,
  * so a session switch restores the new session's topics.
+ *
+ * Restores are fenced across session transitions (swap + suspend critical
+ * sections) and serialized/deduped by transition epoch so concurrent callers
+ * never restore a destination session while outgoing refs are still live, nor
+ * re-restore an outgoing session after its scope was suspended.
  */
 export class SessionTopics {
 	readonly #create: () => TopicsHost;
@@ -706,28 +719,112 @@ export class SessionTopics {
 	#host: TopicsHost | undefined;
 	/** Parent session file whose persisted topics were last restored (`undefined` = never). */
 	#restoredFor: string | null | undefined;
+	/** Monotonic epoch bumped on every transition fence, reset, or dispose to invalidate in-flight restores. */
+	#epoch = 0;
+	#disposed = false;
+	#transitionDepth = 0;
+	#transitionSettled: Promise<void> | undefined;
+	#resolveTransition: (() => void) | undefined;
+	#restoring: { epoch: number; sessionFile: string | null; promise: Promise<number> } | undefined;
 
 	constructor(create: () => TopicsHost, addDisposer: (dispose: () => void) => void) {
 		this.#create = create;
 		this.#addDisposer = addDisposer;
 	}
 
+	/**
+	 * Fence topics restoration across a session transition's swap + suspend critical section.
+	 * Invalidates any in-flight restore immediately and holds new {@link host} calls until released.
+	 */
+	beginTransition(): Disposable {
+		this.#epoch += 1;
+		this.#restoredFor = undefined;
+		if (this.#transitionDepth++ === 0) {
+			const settled = Promise.withResolvers<void>();
+			this.#transitionSettled = settled.promise;
+			this.#resolveTransition = settled.resolve;
+		}
+		let released = false;
+		return {
+			[Symbol.dispose]: () => {
+				if (released) return;
+				released = true;
+				if (--this.#transitionDepth === 0) {
+					const resolve = this.#resolveTransition;
+					this.#transitionSettled = undefined;
+					this.#resolveTransition = undefined;
+					resolve?.();
+				}
+			},
+		};
+	}
+
 	/** Forget the last restored parent session so the next {@link host} call rehydrates from disk. */
 	resetRestored(): void {
+		this.#epoch += 1;
 		this.#restoredFor = undefined;
 	}
 
-	/** The host, with the topics of `sessionFile` restored. */
-	async host(sessionFile: string | null): Promise<TopicsHost> {
+	/** Permanently stop restoration once the owning session begins disposal. */
+	dispose(): void {
+		this.#disposed = true;
+		this.#epoch += 1;
+		this.#restoredFor = undefined;
+		const resolve = this.#resolveTransition;
+		this.#transitionSettled = undefined;
+		this.#resolveTransition = undefined;
+		resolve?.();
+	}
+
+	#ensureHost(): TopicsHost {
 		if (!this.#host) {
 			const host = this.#create();
 			this.#host = host;
 			this.#addDisposer(() => host.dispose());
 		}
-		if (this.#restoredFor !== sessionFile) {
-			await this.#host.restore();
-			this.#restoredFor = sessionFile;
-		}
 		return this.#host;
+	}
+
+	/** The host, with the topics of the active session file restored (or `undefined` once disposed). */
+	async host(sessionFileOrGetter: string | null | (() => string | null)): Promise<TopicsHost | undefined> {
+		const readSessionFile =
+			typeof sessionFileOrGetter === "function" ? sessionFileOrGetter : () => sessionFileOrGetter;
+		while (true) {
+			if (this.#disposed) return undefined;
+			if (this.#transitionSettled) {
+				await this.#transitionSettled;
+				continue;
+			}
+			const host = this.#ensureHost();
+			const sessionFile = readSessionFile();
+			const epoch = this.#epoch;
+			if (this.#restoredFor === sessionFile) {
+				return host;
+			}
+			if (this.#restoring) {
+				const inFlight = this.#restoring;
+				if (inFlight.epoch === epoch && inFlight.sessionFile === sessionFile) {
+					await inFlight.promise;
+				} else {
+					await inFlight.promise.catch(() => {});
+				}
+				continue;
+			}
+			const restorePromise = host.restore({ isStale: () => this.#disposed || this.#epoch !== epoch });
+			const entry = { epoch, sessionFile, promise: restorePromise };
+			this.#restoring = entry;
+			try {
+				await restorePromise;
+				if (this.#disposed) return undefined;
+				if (this.#epoch === epoch && !this.#transitionSettled && readSessionFile() === sessionFile) {
+					this.#restoredFor = sessionFile;
+					return host;
+				}
+			} finally {
+				if (this.#restoring === entry) {
+					this.#restoring = undefined;
+				}
+			}
+		}
 	}
 }
