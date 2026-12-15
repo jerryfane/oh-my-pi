@@ -156,7 +156,6 @@ import {
 	AGY_USAGE_LIMIT_FALLBACK_MODEL,
 	formatAgyUsageLimitReason,
 	isAgySessionHandle,
-	isAgyUsageLimitFailure,
 	resolveAgySubagentConfig,
 	runAgySubagent,
 } from "./agy-cli-runner";
@@ -5434,63 +5433,84 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 	}
 	const agyConfig = resolveAgySubagentConfig(options);
 	if (agyConfig) {
-		const agyResult = await runAgySubagent(options, agyConfig, { suppressTerminalOnUsageLimit: true });
-		if (!isAgyUsageLimitFailure(agyResult)) {
-			return agyResult;
-		}
-		if (options.signal?.aborted) {
-			if (options.onRelease) {
-				try {
-					await options.onRelease();
-				} catch (err) {
-					logger.warn("agy fallback abort onRelease callback failed", {
-						id: options.id,
-						error: err instanceof Error ? err.message : String(err),
-					});
-				}
-			}
-			emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
-				id: options.id,
-				agent: options.agent.name,
-				parentToolCallId: options.parentToolCallId,
-				detached: options.detached,
-				agentSource: options.agent.source,
-				description: options.description,
-				status: "aborted",
-				index: options.index,
+		const registry = AgentRegistry.global();
+		const sharedReservation = registry.reserveLaunch(options.id, options.launchReservation);
+		const ownedReservation = options.launchReservation === undefined ? sharedReservation : undefined;
+		try {
+			const agyOptions: ExecutorOptions =
+				sharedReservation !== undefined ? { ...options, launchReservation: sharedReservation } : options;
+			let retryDisposition: { retryNatively: boolean; remainingRuntimeMs?: number } = { retryNatively: false };
+			const agyResult = await runAgySubagent(agyOptions, agyConfig, {
+				suppressTerminalOnUsageLimit: true,
+				onRetryDisposition: disposition => {
+					retryDisposition = disposition;
+				},
 			});
-			return {
-				...agyResult,
-				aborted: true,
-				abortReason: agyResult.abortReason ?? "Cancelled",
+			if (!retryDisposition.retryNatively) {
+				return agyResult;
+			}
+			if (options.signal?.aborted) {
+				if (options.onRelease) {
+					try {
+						await options.onRelease();
+					} catch (err) {
+						logger.warn("agy fallback abort onRelease callback failed", {
+							id: options.id,
+							error: err instanceof Error ? err.message : String(err),
+						});
+					}
+				}
+				emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+					id: options.id,
+					agent: options.agent.name,
+					parentToolCallId: options.parentToolCallId,
+					detached: options.detached,
+					agentSource: options.agent.source,
+					description: options.description,
+					status: "aborted",
+					index: options.index,
+				});
+				return {
+					...agyResult,
+					aborted: true,
+					abortReason: agyResult.abortReason ?? "Cancelled",
+				};
+			}
+			const originalModel =
+				agyResult.resolvedModel ?? (agyConfig.model ? `agy-cli/${agyConfig.model}` : "agy-cli/default");
+			const reason = formatAgyUsageLimitReason(agyResult);
+			logger.warn("agy CLI subagent failed with usage/quota limit; retrying once natively", {
+				agent: options.agent.name,
+				id: options.id,
+				originalModel,
+				fallbackModel: AGY_USAGE_LIMIT_FALLBACK_MODEL,
+				reason,
+			});
+			const fallbackOptions: ExecutorOptions = {
+				...options,
+				...(sharedReservation !== undefined ? { launchReservation: sharedReservation } : {}),
+				...(retryDisposition.remainingRuntimeMs !== undefined
+					? { maxRuntimeMs: retryDisposition.remainingRuntimeMs }
+					: {}),
+				disableAgySubagent: true,
+				modelOverride: AGY_USAGE_LIMIT_FALLBACK_MODEL,
+				modelRole: undefined,
+				modelRoute: `agy-cli usage limit -> ${AGY_USAGE_LIMIT_FALLBACK_MODEL}`,
+				// isolation-runner.ts passes one-shot `releaseBase` whenever `resolveAgySubagentConfig(baseOptions)`
+				// is defined, so an isolated fallback must stay non-keepAlive to let isolation-runner clean up
+				// the worktree after capturing changes.
+				...(options.worktree !== undefined ? { keepAlive: false } : {}),
 			};
+			const pool =
+				isMainThread() && fallbackOptions.settings ? subagentWorkerPool(fallbackOptions.settings) : undefined;
+			return pool
+				? await runSubprocessPlaced(pool, fallbackOptions, runSubprocessOnThisThread)
+				: await runSubprocessOnThisThread(fallbackOptions);
+		} finally {
+			if (ownedReservation !== undefined) {
+				registry.releaseLaunch(options.id, ownedReservation);
+			}
 		}
-		const originalModel =
-			agyResult.resolvedModel ?? (agyConfig.model ? `agy-cli/${agyConfig.model}` : "agy-cli/default");
-		const reason = formatAgyUsageLimitReason(agyResult);
-		logger.warn("agy CLI subagent failed with usage/quota limit; retrying once natively", {
-			agent: options.agent.name,
-			id: options.id,
-			originalModel,
-			fallbackModel: AGY_USAGE_LIMIT_FALLBACK_MODEL,
-			reason,
-		});
-		const fallbackOptions: ExecutorOptions = {
-			...options,
-			disableAgySubagent: true,
-			modelOverride: AGY_USAGE_LIMIT_FALLBACK_MODEL,
-			modelRole: undefined,
-			modelRoute: `agy-cli usage limit -> ${AGY_USAGE_LIMIT_FALLBACK_MODEL}`,
-			// isolation-runner.ts passes one-shot `releaseBase` whenever `resolveAgySubagentConfig(baseOptions)`
-			// is defined, so an isolated fallback must stay non-keepAlive to let isolation-runner clean up
-			// the worktree after capturing changes.
-			...(options.worktree !== undefined ? { keepAlive: false } : {}),
-		};
-		const pool =
-			isMainThread() && fallbackOptions.settings ? subagentWorkerPool(fallbackOptions.settings) : undefined;
-		return pool
-			? runSubprocessPlaced(pool, fallbackOptions, runSubprocessOnThisThread)
-			: runSubprocessOnThisThread(fallbackOptions);
 	}
 	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
 	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);

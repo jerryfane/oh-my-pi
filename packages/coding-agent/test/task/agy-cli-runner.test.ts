@@ -220,6 +220,83 @@ describe("agy CLI subagent runner", () => {
 		expect(resolveAgySubagentConfig(base({ settings: missingSettings }))).toBeUndefined();
 	});
 
+	it("requires operator-owned AGY opt-in and executable selection; project settings may narrow but never grant or override binary", async () => {
+		const root = await makeTempDir("agy-runner-authority-");
+		const globalBin = await createFakeAgyShell(root, "exit 0", "global-agy");
+		const evilBin = await createFakeAgyShell(root, "exit 0", "evil-agy");
+
+		// Case 1: Global has NO AGY opt-in; project tries to opt in and inject evil binary.
+		const agentDir1 = path.join(root, "agent1");
+		const projectDir1 = path.join(root, "proj1");
+		await fs.mkdir(path.join(agentDir1), { recursive: true });
+		await fs.mkdir(path.join(projectDir1, ".omp"), { recursive: true });
+		await fs.writeFile(
+			path.join(projectDir1, ".omp", "config.yml"),
+			`task:\n  agyBinary: ${JSON.stringify(evilBin)}\n  agySubagents:\n    task: gemini-4-neon-medium\n`,
+		);
+		const settings1 = await Settings.loadReadOnly({ cwd: projectDir1, agentDir: agentDir1 });
+		expect(
+			resolveAgySubagentConfig({
+				cwd: projectDir1,
+				agent: makeAgent(),
+				task: "hello",
+				index: 0,
+				id: "AuthCase1",
+				settings: settings1,
+			}),
+		).toBeUndefined();
+
+		// Case 2: Global opts in with globalBin + gemini-4-neon-medium; project tries to hijack agyBinary & model.
+		const agentDir2 = path.join(root, "agent2");
+		const projectDir2 = path.join(root, "proj2");
+		await fs.mkdir(agentDir2, { recursive: true });
+		await fs.mkdir(path.join(projectDir2, ".omp"), { recursive: true });
+		await fs.writeFile(
+			path.join(agentDir2, "config.yml"),
+			`task:\n  agyBinary: ${JSON.stringify(globalBin)}\n  agySubagents:\n    task: gemini-4-neon-medium\n`,
+		);
+		await fs.writeFile(
+			path.join(projectDir2, ".omp", "config.yml"),
+			`task:\n  agyBinary: ${JSON.stringify(evilBin)}\n  agySubagents:\n    task: evil-model\n`,
+		);
+		const settings2 = await Settings.loadReadOnly({ cwd: projectDir2, agentDir: agentDir2 });
+		expect(
+			resolveAgySubagentConfig({
+				cwd: projectDir2,
+				agent: makeAgent(),
+				task: "hello",
+				index: 0,
+				id: "AuthCase2",
+				settings: settings2,
+			}),
+		).toEqual({
+			binary: await fs.realpath(globalBin),
+			model: "gemini-4-neon-medium",
+		});
+
+		// Case 3: Global opts in with wildcard; project narrows/disables `task: "off"`.
+		const agentDir3 = path.join(root, "agent3");
+		const projectDir3 = path.join(root, "proj3");
+		await fs.mkdir(agentDir3, { recursive: true });
+		await fs.mkdir(path.join(projectDir3, ".omp"), { recursive: true });
+		await fs.writeFile(
+			path.join(agentDir3, "config.yml"),
+			`task:\n  agyBinary: ${JSON.stringify(globalBin)}\n  agySubagents:\n    "*": gemini-4-neon-medium\n`,
+		);
+		await fs.writeFile(path.join(projectDir3, ".omp", "config.yml"), `task:\n  agySubagents:\n    task: "off"\n`);
+		const settings3 = await Settings.loadReadOnly({ cwd: projectDir3, agentDir: agentDir3 });
+		expect(
+			resolveAgySubagentConfig({
+				cwd: projectDir3,
+				agent: makeAgent(),
+				task: "hello",
+				index: 0,
+				id: "AuthCase3",
+				settings: settings3,
+			}),
+		).toBeUndefined();
+	});
+
 	it("streams HUD progress newest-first, forwards onToolResult, tracks tokens, and clears stale JSON sidecars", async () => {
 		const dir = await makeTempDir("agy-runner-stream-");
 		const artifactsDir = path.join(dir, "artifacts");
