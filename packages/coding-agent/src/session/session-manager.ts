@@ -38,7 +38,7 @@ import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
-import { isTransientLeaseError } from "./lease-client";
+import { isTransientDaemonError } from "./lease-client";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
@@ -1620,11 +1620,7 @@ export class SessionManager {
 	 * reaps. Returns `true` when this call acquired a new claim (so callers can roll it back
 	 * if startup fails later).
 	 */
-	async claimSessionForStartup(options?: {
-		timeoutMs?: number;
-		liveHolderGraceMs?: number;
-		signal?: AbortSignal;
-	}): Promise<boolean> {
+	async claimSessionForStartup(): Promise<boolean> {
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
 		if (!this.#persist || !sessionFile) return false;
@@ -1637,9 +1633,6 @@ export class SessionManager {
 				managed: true,
 				draftCwd: this.#cwd,
 				draftDirectories: this.#additionalDirectories,
-				timeoutMs: options?.timeoutMs,
-				liveHolderGraceMs: options?.liveHolderGraceMs,
-				signal: options?.signal,
 			});
 			this.#sessionClaim = {
 				sessionId,
@@ -2751,7 +2744,7 @@ export class SessionManager {
 			try {
 				this.#claimSession();
 			} catch (err) {
-				if (!isTransientLeaseError(err)) throw err;
+				if (!isTransientDaemonError(err)) throw err;
 				logger.warn("Deferring initial session lease claim after transient daemon error", {
 					sessionId: this.#sessionId,
 					error: err instanceof Error ? err.message : String(err),

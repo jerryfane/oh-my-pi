@@ -373,14 +373,14 @@ describe("startup session lease claim resilience", () => {
 		}
 	});
 
-	it("fails closed with a clear message naming the live holder pid when another live process genuinely holds the session", async () => {
+	it("falls back to the base open-elsewhere sibling flow when another live process genuinely holds the session", async () => {
 		await using _daemon = await IsolatedDaemon.running();
 		await using kit = new LeanSessionKit("omp-startup-live-holder-");
 		const profile = kit.dir.path();
 		const { id, file } = await createPersistedSession(kit.dir, profile);
 
 		const prevLiveGrace = process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS;
-		process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS = "600";
+		process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS = "400";
 		const storageModule = path.join(import.meta.dir, "../../src/session/session-storage.ts");
 		const holder = Bun.spawn(
 			[
@@ -406,6 +406,48 @@ release?.();`,
 
 			const storage = new FileSessionStorage(profile);
 			const manager = await SessionManager.open(file, kit.dir.path(), storage, { suppressBreadcrumb: true });
+			const notices: SessionPersistenceNotice[] = [];
+			manager.onPersistenceNotice(notice => notices.push(notice));
+
+			// Startup must succeed (no crash/error) and move to an open-elsewhere sibling on first write.
+			const session = await kit.start({ sessionManager: manager, bindProcessState: false });
+			recordSessionActivation(session.sessionManager);
+			session.sessionManager.appendCustomEntry("sibling-turn", { ok: true });
+			session.sessionManager.flushSync();
+
+			const sibling = session.sessionFile!;
+			expect(sibling).not.toBe(file);
+			expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
+			expect(fs.readFileSync(file, "utf-8")).toBe(beforeText);
+			expect(fs.readFileSync(sibling, "utf-8")).toContain("sibling-turn");
+		} finally {
+			if (prevLiveGrace === undefined) delete process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS;
+			else process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS = prevLiveGrace;
+			await kit.disposeSessions();
+			holder.stdin.end();
+			await holder.exited;
+		}
+	});
+
+	it("fails closed with SessionLeaseClaimError when a dead holder is never reaped before the startup budget expires", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		await using kit = new LeanSessionKit("omp-startup-dead-budget-");
+		const profile = kit.dir.path();
+		const { id, file } = await createPersistedSession(kit.dir, profile);
+
+		const prevStartupTimeout = process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS;
+		process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS = "700";
+		// Dead PID (999_996) that the mock daemon never reaps -> must fail closed after bounded budget.
+		const mock = await spawnStartupClaimMockDaemon({
+			targetKey: `session:${id}`,
+			preheldPid: 999_996,
+			releaseAfterMs: -1,
+			supportOwnerRpc: true,
+		});
+		try {
+			const beforeText = fs.readFileSync(file, "utf-8");
+			const storage = new FileSessionStorage(profile);
+			const manager = await SessionManager.open(file, kit.dir.path(), storage, { suppressBreadcrumb: true });
 			let caught: unknown;
 			try {
 				await kit.start({ sessionManager: manager, bindProcessState: false });
@@ -414,19 +456,16 @@ release?.();`,
 			} finally {
 				await manager.close();
 			}
-
 			expect(caught).toBeInstanceOf(SessionLeaseClaimError);
-			expect((caught as SessionLeaseClaimError).reason).toBe("held-by-live-process");
-			expect((caught as SessionLeaseClaimError).holderPid).toBe(holder.pid);
-			expect((caught as Error).message).toContain(`pid ${holder.pid}`);
-			// No unlocked writes and no sibling files created.
+			expect((caught as SessionLeaseClaimError).reason).toBe("timeout");
+			expect((caught as SessionLeaseClaimError).holderPid).toBe(999_996);
+			expect(mock.events.filter(e => e.startsWith(`CLAIM_FALSE:session:${id}`)).length).toBeGreaterThanOrEqual(2);
 			expect(fs.readFileSync(file, "utf-8")).toBe(beforeText);
 			expect(fs.readdirSync(kit.dir.path()).filter(f => f.endsWith(".jsonl"))).toEqual([path.basename(file)]);
 		} finally {
-			if (prevLiveGrace === undefined) delete process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS;
-			else process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS = prevLiveGrace;
-			holder.stdin.end();
-			await holder.exited;
+			if (prevStartupTimeout === undefined) delete process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS;
+			else process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS = prevStartupTimeout;
+			await mock.close();
 		}
 	});
 
@@ -543,15 +582,17 @@ release?.();`,
 		}
 	});
 
-	it("falls back cleanly on an older daemon without `owner` RPC: retries until reap and fails closed when budget expires", async () => {
+	it("falls back cleanly to open-elsewhere on an older daemon without `owner` RPC after brief grace instead of hanging", async () => {
 		await using _daemon = await IsolatedDaemon.create();
 		await using kit = new LeanSessionKit("omp-startup-legacy-daemon-");
 		const profile = kit.dir.path();
 		const { id, file } = await createPersistedSession(kit.dir, profile);
 
+		const prevLiveGrace = process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS;
 		const prevStartupTimeout = process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS;
-		process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS = "700";
-		// Older daemon (supportOwnerRpc: false) that never reaps -> must fail closed after bounded budget.
+		process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS = "400";
+		process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS = "10000";
+		// Older daemon (supportOwnerRpc: false) still holding key -> must NOT hang for 10s; falls back to open-elsewhere after 400ms grace.
 		const mock = await spawnStartupClaimMockDaemon({
 			targetKey: `session:${id}`,
 			preheldPid: 999_997,
@@ -559,22 +600,29 @@ release?.();`,
 			supportOwnerRpc: false,
 		});
 		try {
+			const beforeText = fs.readFileSync(file, "utf-8");
 			const storage = new FileSessionStorage(profile);
 			const manager = await SessionManager.open(file, kit.dir.path(), storage, { suppressBreadcrumb: true });
-			let caught: unknown;
-			try {
-				await kit.start({ sessionManager: manager, bindProcessState: false });
-			} catch (error) {
-				caught = error;
-			} finally {
-				await manager.close();
-			}
-			expect(caught).toBeInstanceOf(SessionLeaseClaimError);
-			expect((caught as SessionLeaseClaimError).reason).toBe("timeout");
+			const notices: SessionPersistenceNotice[] = [];
+			manager.onPersistenceNotice(notice => notices.push(notice));
+
+			const started = Date.now();
+			const session = await kit.start({ sessionManager: manager, bindProcessState: false });
+			const elapsed = Date.now() - started;
+			recordSessionActivation(session.sessionManager);
+			session.sessionManager.flushSync();
+
+			expect(elapsed).toBeLessThan(5_000);
+			expect(session.sessionFile).not.toBe(file);
+			expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: session.sessionFile! }]);
+			expect(fs.readFileSync(file, "utf-8")).toBe(beforeText);
 			expect(mock.events.filter(e => e.startsWith(`CLAIM_FALSE:session:${id}`)).length).toBeGreaterThanOrEqual(2);
 		} finally {
+			if (prevLiveGrace === undefined) delete process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS;
+			else process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS = prevLiveGrace;
 			if (prevStartupTimeout === undefined) delete process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS;
 			else process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS = prevStartupTimeout;
+			await kit.disposeSessions();
 			await mock.close();
 		}
 	});

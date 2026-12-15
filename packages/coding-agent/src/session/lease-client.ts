@@ -11,7 +11,12 @@ import { DAEMON_RESTARTING, DAEMON_SHUTTING_DOWN } from "../daemon/client";
 import { daemonDir, daemonEndpoint } from "../daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
 import type * as LiveProjectMove from "./live-project-move";
-import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
+import {
+	PROJECT_MOVE_IN_PROGRESS_PREFIX,
+	SESSION_LEASES_KIND,
+	type MoveControl,
+	type SessionOwnerInfo,
+} from "./move-control";
 
 export interface LeaseOwnerSnapshot {
 	pid: number;
@@ -38,16 +43,22 @@ export type LeaseWorkerEvent =
 	| { type: "lost"; error: string }
 	| { type: "closed" };
 
-const DEFAULT_WORKER_BOOT_TIMEOUT_MS = 20_000;
-const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_SYNC_WORKER_BOOT_TIMEOUT_MS = 10_000;
+const DEFAULT_SYNC_REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_ASYNC_WORKER_BOOT_TIMEOUT_MS = 20_000;
+const DEFAULT_ASYNC_REQUEST_TIMEOUT_MS = 15_000;
 const WORKER_CLOSE_TIMEOUT_MS = 2_000;
 const DEFAULT_RECLAIM_GRACE_MS = 15_000;
-/** Default bounded startup wait across daemon timeouts, restarts, and slow reaps (2.5 minutes). */
+/** Default bounded startup wait across daemon timeouts, restarts, and dead-PID slow reaps (2.5 minutes). */
 const DEFAULT_STARTUP_CLAIM_TIMEOUT_MS = 150_000;
-/** Default grace period when the daemon reports another live PID holding the session (covers slow shutdown). */
-const DEFAULT_LIVE_HOLDER_GRACE_MS = 15_000;
-const DEFAULT_INITIAL_BACKOFF_MS = 100;
-const DEFAULT_MAX_BACKOFF_MS = 2_000;
+/**
+ * Default grace window when `claim` returns `false` and the holder is another live process
+ * (or unknown on a pre-PR daemon without `owner` RPC), covering slow shutdown before falling back
+ * to the base `open-elsewhere` sibling flow.
+ */
+const DEFAULT_LIVE_HOLDER_GRACE_MS = 5_000;
+const INITIAL_BACKOFF_MS = 100;
+const MAX_BACKOFF_MS = 2_000;
 
 function testMsOverride(envKey: string, fallback: number): number {
 	if (isBunTestRuntime()) {
@@ -57,12 +68,20 @@ function testMsOverride(envKey: string, fallback: number): number {
 	return fallback;
 }
 
-function workerBootTimeoutMs(): number {
-	return testMsOverride("OMP_TEST_LEASE_WORKER_BOOT_TIMEOUT_MS", DEFAULT_WORKER_BOOT_TIMEOUT_MS);
+function syncWorkerBootTimeoutMs(): number {
+	return testMsOverride("OMP_TEST_LEASE_WORKER_BOOT_TIMEOUT_MS", DEFAULT_SYNC_WORKER_BOOT_TIMEOUT_MS);
 }
 
-function requestTimeoutMs(): number {
-	return testMsOverride("OMP_TEST_LEASE_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS);
+function asyncWorkerBootTimeoutMs(): number {
+	return testMsOverride("OMP_TEST_LEASE_WORKER_BOOT_TIMEOUT_MS", DEFAULT_ASYNC_WORKER_BOOT_TIMEOUT_MS);
+}
+
+function syncRequestTimeoutMs(): number {
+	return testMsOverride("OMP_TEST_LEASE_REQUEST_TIMEOUT_MS", DEFAULT_SYNC_REQUEST_TIMEOUT_MS);
+}
+
+function asyncRequestTimeoutMs(): number {
+	return testMsOverride("OMP_TEST_LEASE_REQUEST_TIMEOUT_MS", DEFAULT_ASYNC_REQUEST_TIMEOUT_MS);
 }
 
 function reclaimGraceMs(): number {
@@ -73,70 +92,39 @@ function startupClaimTimeoutMs(): number {
 	return testMsOverride("OMP_TEST_LEASE_STARTUP_TIMEOUT_MS", DEFAULT_STARTUP_CLAIM_TIMEOUT_MS);
 }
 
-function liveHolderGraceMsDefault(): number {
+function liveHolderGraceMs(): number {
 	return testMsOverride("OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS", DEFAULT_LIVE_HOLDER_GRACE_MS);
 }
 
 class TransientLeaseError extends Error {}
 
-export type SessionLeaseClaimFailureReason = "held-by-live-process" | "timeout";
-
-/** Structured error raised when a bounded startup lease claim fails closed. */
+/** Structured error raised when a bounded startup lease claim fails closed after exhausting its budget. */
 export class SessionLeaseClaimError extends Error {
 	readonly key: string;
-	readonly reason: SessionLeaseClaimFailureReason;
+	readonly reason = "timeout" as const;
 	readonly holderPid?: number;
 	readonly elapsedMs: number;
 
-	constructor(
-		key: string,
-		reason: SessionLeaseClaimFailureReason,
-		options: { holderPid?: number; elapsedMs: number; detail?: string; cause?: unknown },
-	) {
+	constructor(key: string, options: { holderPid?: number; elapsedMs: number; detail?: string; cause?: unknown }) {
 		const label = key.startsWith("session:") ? `Session ${key.slice(8)}` : `Lease ${key}`;
 		const seconds = Math.max(1, Math.round(options.elapsedMs / 1_000));
-		const message =
-			reason === "held-by-live-process" && options.holderPid
-				? `${label} is held by another live omp process (pid ${options.holderPid}) after waiting ${seconds}s.`
-				: options.detail
-					? `Could not claim ${label.toLowerCase()} after ${seconds}s: ${options.detail}.`
-					: `Could not claim ${label.toLowerCase()} after ${seconds}s.`;
+		const message = options.detail
+			? `Could not claim ${label.toLowerCase()} after ${seconds}s: ${options.detail}.`
+			: `Could not claim ${label.toLowerCase()} after ${seconds}s.`;
 		super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
 		this.name = "SessionLeaseClaimError";
 		this.key = key;
-		this.reason = reason;
 		this.holderPid = options.holderPid;
 		this.elapsedMs = options.elapsedMs;
 	}
 }
 
-export function isTransientLeaseError(error: unknown): boolean {
-	return isTransientDaemonError(error);
-}
-
 function isRetryableClaimError(error: unknown): boolean {
 	if (isTransientDaemonError(error)) return true;
-	return error instanceof Error && error.message.startsWith("Another project move is in progress for ");
+	return error instanceof Error && error.message.startsWith(PROJECT_MOVE_IN_PROGRESS_PREFIX);
 }
 
-function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-	if (signal?.aborted) return Promise.reject(new Error("Session lease claim aborted"));
-	if (ms <= 0) return Promise.resolve();
-	const { promise, resolve, reject } = Promise.withResolvers<void>();
-	const onAbort = () => {
-		clearTimeout(timer);
-		reject(new Error("Session lease claim aborted"));
-	};
-	const timer = setTimeout(() => {
-		signal?.removeEventListener("abort", onAbort);
-		resolve();
-	}, ms);
-	timer.unref?.();
-	signal?.addEventListener("abort", onAbort, { once: true });
-	return promise;
-}
-
-function isTransientDaemonError(error: unknown): boolean {
+export function isTransientDaemonError(error: unknown): boolean {
 	if (error instanceof TransientLeaseError) return true;
 	if (
 		hasFsCode(error, "ECONNRESET") ||
@@ -326,7 +314,7 @@ class LeaseBridge {
 		this.assertConnected();
 		// Wait for cold Worker boot separately so Worker startup under load never consumes the RPC budget.
 		if (Atomics.load(this.#state, 3) === 0) {
-			const booted = Atomics.wait(this.#state, 3, 0, workerBootTimeoutMs());
+			const booted = Atomics.wait(this.#state, 3, 0, syncWorkerBootTimeoutMs());
 			if (booted === "timed-out" || this.lost) {
 				this.close({ timedOut: true });
 				throw new TransientLeaseError(`Session lease ${request.method} timed out`);
@@ -335,7 +323,7 @@ class LeaseBridge {
 		const seen = Atomics.load(this.#state, 0);
 		Atomics.store(this.#state, 2, 0);
 		this.#worker.postMessage({ type: "request", ...request } satisfies LeaseWorkerInput);
-		if (Atomics.wait(this.#state, 0, seen, requestTimeoutMs()) === "timed-out") {
+		if (Atomics.wait(this.#state, 0, seen, syncRequestTimeoutMs()) === "timed-out") {
 			const handoff = Atomics.load(this.#state, 2);
 			if (!handoff || Atomics.wait(this.#state, 0, seen, handoff) === "timed-out") {
 				// The daemon could still have acquired a lease. Closing its connection reclaims it.
@@ -352,39 +340,28 @@ class LeaseBridge {
 		return reply.result;
 	}
 
-	async #waitForReadyAsync(signal?: AbortSignal): Promise<void> {
+	async #waitForReadyAsync(): Promise<void> {
 		if (Atomics.load(this.#state, 3) === 1) return;
 		this.assertConnected();
-		if (signal?.aborted) throw new Error("Session lease claim aborted");
-		const bootTimeout = workerBootTimeoutMs();
 		const { promise: guard, reject } = Promise.withResolvers<never>();
-		const onAbort = () => reject(new Error("Session lease claim aborted"));
 		const timer = setTimeout(() => {
 			this.close({ timedOut: true });
 			reject(new TransientLeaseError("Session lease worker startup timed out"));
-		}, bootTimeout);
+		}, asyncWorkerBootTimeoutMs());
 		timer.unref?.();
-		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
 			await Promise.race([this.#ready.promise, guard]);
 		} finally {
 			clearTimeout(timer);
-			signal?.removeEventListener("abort", onAbort);
 		}
 	}
 
-	async requestAsync(
-		request: LeaseRequest,
-		options?: { timeoutMs?: number; signal?: AbortSignal },
-	): Promise<LeaseReplyResult> {
+	async requestAsync(request: LeaseRequest, timeoutMs = asyncRequestTimeoutMs()): Promise<LeaseReplyResult> {
 		this.assertConnected();
-		const signal = options?.signal;
-		await this.#waitForReadyAsync(signal);
+		await this.#waitForReadyAsync();
 		this.assertConnected();
-		if (signal?.aborted) throw new Error("Session lease claim aborted");
 
 		const id = crypto.randomUUID();
-		const timeout = options?.timeoutMs ?? requestTimeoutMs();
 		Atomics.store(this.#state, 2, 0);
 
 		const { promise, resolve, reject } = Promise.withResolvers<LeaseReplyResult>();
@@ -395,7 +372,6 @@ class LeaseBridge {
 				clearTimeout(timer);
 				timer = undefined;
 			}
-			signal?.removeEventListener("abort", onAbort);
 			this.#pendingAsync.delete(id);
 		};
 		const settleResolve = (value: LeaseReplyResult) => {
@@ -406,7 +382,6 @@ class LeaseBridge {
 			cleanup();
 			reject(error);
 		};
-		const onAbort = () => settleReject(new Error("Session lease claim aborted"));
 		const armTimeout = (ms: number) => {
 			timer = setTimeout(() => {
 				if (!extendedForHandoff) {
@@ -424,8 +399,7 @@ class LeaseBridge {
 		};
 
 		this.#pendingAsync.set(id, { resolve: settleResolve, reject: settleReject });
-		signal?.addEventListener("abort", onAbort, { once: true });
-		armTimeout(timeout);
+		armTimeout(timeoutMs);
 		try {
 			this.#worker.postMessage({ type: "asyncRequest", id, ...request } satisfies LeaseWorkerInput);
 		} catch (error) {
@@ -496,33 +470,50 @@ function failEnrollment(lease: HeldLease, error: unknown): void {
 	logger.error("Could not enroll an offline session lease", { error: lease.error.message });
 }
 
+function applyOfflineClaimOutcome(
+	lease: HeldLease,
+	client: LeaseBridge,
+	granted: LeaseReplyResult,
+): "stop" | "keep" | "done" {
+	if (granted === null) return "stop"; // Endpoint present but still no running daemon (or shutting down).
+	if (!granted) {
+		if (lease.reclaimUntil !== undefined && Date.now() < lease.reclaimUntil) {
+			// Our own previous connection timed out and may still be reaping on an
+			// overloaded or older daemon. Keep the lease in `offline` (writes remain
+			// fail-closed via the lost client) and retry until the grace window expires.
+			return "keep";
+		}
+		throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
+	}
+	lease.reclaimUntil = undefined;
+	lease.client = client;
+	return "done";
+}
+
+function handleOfflineClaimError(lease: HeldLease, client: LeaseBridge, error: unknown): "stop" | "done" {
+	if (isTransientDaemonError(error)) {
+		if (client.lost) client.close();
+		return "stop";
+	}
+	failEnrollment(lease, error);
+	return "done";
+}
+
 function enrollOffline(client: LeaseBridge): void {
 	for (const [lease, endpoint] of offline) {
 		if (endpoint !== client.endpoint) continue;
+		let outcome: "stop" | "keep" | "done";
 		try {
 			const granted = client.request({
 				method: "claim",
 				params: { profile: lease.profile, key: lease.key, session: lease.session, holder: lease.holder },
 			});
-			if (granted === null) return; // Endpoint present but still no running daemon (or shutting down).
-			if (!granted) {
-				if (lease.reclaimUntil !== undefined && Date.now() < lease.reclaimUntil) {
-					// Our own previous connection timed out and may still be reaping on an
-					// overloaded or older daemon. Keep the lease in `offline` (writes remain
-					// fail-closed via the lost client) and retry until the grace window expires.
-					continue;
-				}
-				throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
-			}
-			lease.reclaimUntil = undefined;
-			lease.client = client;
+			outcome = applyOfflineClaimOutcome(lease, client, granted);
 		} catch (error) {
-			if (isTransientDaemonError(error)) {
-				if (client.lost) client.close();
-				return;
-			}
-			failEnrollment(lease, error);
+			outcome = handleOfflineClaimError(lease, client, error);
 		}
+		if (outcome === "stop") return;
+		if (outcome === "keep") continue;
 		offline.delete(lease);
 	}
 	stopEmptyRetry();
@@ -569,40 +560,55 @@ function tryReenrollLost(lease: HeldLease): void {
 	if (fresh && !fresh.lost) enrollOffline(fresh);
 }
 
-async function enrollOfflineAsync(
-	client: LeaseBridge,
-	options?: { timeoutMs?: number; signal?: AbortSignal },
-): Promise<void> {
+async function enrollOfflineAsync(client: LeaseBridge, timeoutMs: number): Promise<void> {
 	for (const [lease, endpoint] of Array.from(offline)) {
 		if (endpoint !== client.endpoint || !offline.has(lease)) continue;
+		let outcome: "stop" | "keep" | "done";
 		try {
 			const granted = await client.requestAsync(
 				{
 					method: "claim",
 					params: { profile: lease.profile, key: lease.key, session: lease.session, holder: lease.holder },
 				},
-				options,
+				timeoutMs,
 			);
-			if (granted === null) return;
-			if (!granted) {
-				if (lease.reclaimUntil !== undefined && Date.now() < lease.reclaimUntil) {
-					continue;
-				}
-				throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
-			}
-			lease.reclaimUntil = undefined;
-			lease.client = client;
+			outcome = applyOfflineClaimOutcome(lease, client, granted);
 		} catch (error) {
-			if (options?.signal?.aborted) throw error;
-			if (isTransientDaemonError(error)) {
-				if (client.lost) client.close();
-				return;
-			}
-			failEnrollment(lease, error);
+			outcome = handleOfflineClaimError(lease, client, error);
 		}
+		if (outcome === "stop") return;
+		if (outcome === "keep") continue;
 		offline.delete(lease);
 	}
 	stopEmptyRetry();
+}
+
+function registerHeldLease(
+	profile: string,
+	key: string,
+	options: {
+		holder?: string;
+		session?: SessionOwnerInfo;
+		client?: LeaseBridge;
+		share: boolean;
+		managed: boolean;
+		endpoint: string;
+	},
+): HeldLease {
+	const held: HeldLease = {
+		key,
+		profile,
+		holder: options.holder,
+		session: options.session,
+		client: options.client,
+		refs: 1,
+		rawHolders: 0,
+		share: options.share,
+		managed: options.managed,
+	};
+	heldKeys.set(key, held);
+	if (!held.client && (key.startsWith("session:") || options.managed)) watchOffline(held, options.endpoint);
+	return held;
 }
 
 function createLeaseHandle(profile: string, key: string, claim: HeldLease, raw: boolean): LeaseHandle {
@@ -675,85 +681,70 @@ export function claimLease(
 		const holder = share ? crypto.randomUUID() : undefined;
 		const granted = client?.request({ method: "claim", params: { profile, key, session, holder } });
 		if (granted === false) return null;
-		held = {
-			key,
-			profile,
+		held = registerHeldLease(profile, key, {
 			holder,
 			session,
 			client: granted === true ? client : undefined,
-			refs: 1,
-			rawHolders: 0,
 			share,
 			managed: Boolean(managed),
-		};
-		heldKeys.set(key, held);
-		if (!held.client && (key.startsWith("session:") || managed)) watchOffline(held, target.endpoint);
+			endpoint: target.endpoint,
+		});
 	}
 	return createLeaseHandle(profile, key, held, session !== undefined && !managed);
 }
 
-export interface ClaimLeaseRetryOptions {
-	share: boolean;
-	session?: SessionOwnerInfo;
-	managed?: boolean;
-	/** Total bounded wait budget across timeouts, daemon restarts, and slow reaps (default: 150_000ms). */
-	timeoutMs?: number;
-	/**
-	 * Grace window while another provably live PID holds the key (e.g. an old process flushing
-	 * exit diagnostics before exiting). Once that PID exits, waiting continues up to `timeoutMs`.
-	 */
-	liveHolderGraceMs?: number;
-	initialBackoffMs?: number;
-	maxBackoffMs?: number;
-	attemptTimeoutMs?: number;
-	signal?: AbortSignal;
-	checkPidAlive?: (pid: number) => boolean;
-}
+type OwnerProbeResult =
+	| { status: "owner"; owner: LeaseOwnerSnapshot }
+	| { status: "none" }
+	| { status: "unsupported" }
+	| { status: "error" };
 
 async function probeLeaseOwnerAsync(
 	client: LeaseBridge,
 	profile: string,
 	key: string,
-	options?: { timeoutMs?: number; signal?: AbortSignal },
-): Promise<LeaseOwnerSnapshot | null> {
-	if (client.lost) return null;
+	timeoutMs: number,
+): Promise<OwnerProbeResult> {
+	if (client.lost) return { status: "error" };
 	try {
-		const result = await client.requestAsync({ method: "owner", params: { profile, key } }, options);
+		const result = await client.requestAsync({ method: "owner", params: { profile, key } }, timeoutMs);
+		if (result === null) return { status: "none" };
 		if (result && typeof result === "object" && !Array.isArray(result) && "pid" in result && "profile" in result) {
-			return result;
+			return { status: "owner", owner: result };
 		}
-		return null;
+		return { status: "error" };
 	} catch (error) {
-		if (options?.signal?.aborted) throw error;
-		// Older daemons do not implement `owner`, or the connection dropped concurrently.
-		return null;
+		if (error instanceof Error && error.message.includes("Unknown session-leases method")) {
+			return { status: "unsupported" };
+		}
+		return { status: "error" };
 	}
 }
 
 /**
  * Acquire a lease asynchronously with bounded exponential backoff across transient daemon errors,
- * timeouts, restarts, slow-releasing previous holders, and slow daemon connection reaps.
- * Fails closed with {@link SessionLeaseClaimError} only when another provably live process keeps
- * holding the key past `liveHolderGraceMs` or when the total bounded `timeoutMs` budget expires.
+ * timeouts, restarts, temporary project-move fences, slow-releasing previous holders, and slow
+ * daemon connection reaps.
+ *
+ * Returns `null` (falling back to the base `open-elsewhere` sibling flow) when another live
+ * process continues holding the key past the brief live-holder grace window (or on a pre-PR
+ * daemon without the `owner` RPC). Throws {@link SessionLeaseClaimError} only when transient
+ * daemon errors or an unreaped dead-PID lease exhaust the bounded startup budget.
  */
 export async function claimLeaseWithRetry(
 	profile: string,
 	key: string,
-	options: ClaimLeaseRetryOptions,
-): Promise<LeaseHandle> {
-	const { share, session, managed, signal } = options;
-	const timeoutMs = options.timeoutMs ?? startupClaimTimeoutMs();
-	const liveHolderGraceMs = Math.min(options.liveHolderGraceMs ?? liveHolderGraceMsDefault(), timeoutMs);
-	const initialBackoffMs = options.initialBackoffMs ?? DEFAULT_INITIAL_BACKOFF_MS;
-	const maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
-	const checkAlive = options.checkPidAlive ?? isPidAlive;
+	{ share, session, managed }: { share: boolean; session?: SessionOwnerInfo; managed?: boolean },
+): Promise<LeaseHandle | null> {
+	const timeoutMs = startupClaimTimeoutMs();
+	const graceMs = Math.min(liveHolderGraceMs(), timeoutMs);
 	const startedAt = Date.now();
 	const deadline = startedAt + timeoutMs;
 	// Reuse one holder secret across retry attempts so a timed-out attempt whose claim actually
 	// landed on the daemon can be reclaimed cleanly on the successor connection.
 	const holder = share ? crypto.randomUUID() : undefined;
 	const raw = session !== undefined && !managed;
-	let backoffMs = initialBackoffMs;
+	let backoffMs = INITIAL_BACKOFF_MS;
 	let attempt = 0;
 	let lastLogAt = 0;
 	let liveHolderSince: number | undefined;
@@ -777,12 +768,11 @@ export async function claimLeaseWithRetry(
 
 	const nextDelay = (remainingMs: number): number => {
 		const jittered = Math.round(backoffMs * (0.85 + Math.random() * 0.3));
-		backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
+		backoffMs = Math.min(MAX_BACKOFF_MS, backoffMs * 2);
 		return Math.max(10, Math.min(jittered, remainingMs));
 	};
 
 	for (;;) {
-		if (signal?.aborted) throw new Error("Session lease claim aborted");
 		assertProfile(profile);
 		attempt++;
 
@@ -791,28 +781,26 @@ export async function claimLeaseWithRetry(
 			if (share && existing.share && existing.profile === profile) {
 				if (managed) existing.managed = true;
 				if (existing.client?.lost) {
-					if (!existing.managed) {
-						existing.client.assertConnected();
-					}
+					if (!existing.managed) existing.client.assertConnected();
 					existing.client.close();
 					const target = daemonTarget();
 					const fresh = bridge(target);
 					if (fresh && !fresh.lost) {
 						const remaining = deadline - Date.now();
-						const perAttempt = Math.min(options.attemptTimeoutMs ?? requestTimeoutMs(), Math.max(250, remaining));
-						await enrollOfflineAsync(fresh, { timeoutMs: perAttempt, signal });
+						const perAttempt = Math.min(asyncRequestTimeoutMs(), Math.max(250, remaining));
+						await enrollOfflineAsync(fresh, perAttempt);
 						assertProfile(profile);
 					}
 					if (existing.client?.lost) {
 						const now = Date.now();
 						if (now >= deadline) {
-							throw new SessionLeaseClaimError(key, "timeout", {
+							throw new SessionLeaseClaimError(key, {
 								elapsedMs: now - startedAt,
 								detail: "daemon connection remained unavailable",
 							});
 						}
 						maybeLogWait("transient", "re-enrolling lost lease");
-						await sleepAbortable(nextDelay(deadline - now), signal);
+						await Bun.sleep(nextDelay(deadline - now));
 						continue;
 					}
 				}
@@ -825,46 +813,35 @@ export async function claimLeaseWithRetry(
 				}
 				return createLeaseHandle(profile, key, existing, raw);
 			}
-			// Incompatible local holder (e.g. in-process GC reservation): wait up to liveHolderGraceMs.
+			// Incompatible local holder (e.g. in-process GC reservation): wait briefly, then fall back cleanly.
 			const now = Date.now();
 			liveHolderSince ??= now;
 			lastHolderPid = process.pid;
-			if (now - liveHolderSince >= liveHolderGraceMs || now >= deadline) {
-				throw new SessionLeaseClaimError(key, "held-by-live-process", {
-					holderPid: process.pid,
-					elapsedMs: now - startedAt,
-				});
-			}
+			if (now - liveHolderSince >= graceMs || now >= deadline) return null;
 			maybeLogWait("held", "held by incompatible local reservation");
-			const remaining = Math.min(deadline - now, liveHolderSince + liveHolderGraceMs - now);
-			await sleepAbortable(nextDelay(remaining), signal);
+			const remaining = Math.min(deadline - now, liveHolderSince + graceMs - now);
+			await Bun.sleep(nextDelay(remaining));
 			continue;
 		}
 
 		const target = daemonTarget();
 		const client = bridge(target);
 		if (!client) {
-			const offlineHeld: HeldLease = {
-				key,
-				profile,
+			const offlineHeld = registerHeldLease(profile, key, {
 				holder,
 				session,
 				client: undefined,
-				refs: 1,
-				rawHolders: 0,
 				share,
 				managed: Boolean(managed),
-			};
-			heldKeys.set(key, offlineHeld);
-			if (key.startsWith("session:") || managed) watchOffline(offlineHeld, target.endpoint);
+				endpoint: target.endpoint,
+			});
 			return createLeaseHandle(profile, key, offlineHeld, raw);
 		}
 
-		const attemptRemaining = deadline - Date.now();
-		const perAttempt = Math.min(options.attemptTimeoutMs ?? requestTimeoutMs(), Math.max(250, attemptRemaining));
+		const perAttempt = Math.min(asyncRequestTimeoutMs(), Math.max(250, deadline - Date.now()));
 		try {
 			if (offline.size) {
-				await enrollOfflineAsync(client, { timeoutMs: perAttempt, signal });
+				await enrollOfflineAsync(client, perAttempt);
 				assertProfile(profile);
 			}
 			if (hasLostOfflineLease(profile)) {
@@ -872,7 +849,7 @@ export async function claimLeaseWithRetry(
 			}
 			const granted = await client.requestAsync(
 				{ method: "claim", params: { profile, key, session, holder } },
-				{ timeoutMs: perAttempt, signal },
+				perAttempt,
 			);
 			if (granted === true || granted === null) {
 				// Re-check heldKeys in case another async caller in this realm won the same key during await.
@@ -888,60 +865,54 @@ export async function claimLeaseWithRetry(
 					}
 					continue;
 				}
-				const held: HeldLease = {
-					key,
-					profile,
+				const held = registerHeldLease(profile, key, {
 					holder,
 					session,
 					client: granted === true ? client : undefined,
-					refs: 1,
-					rawHolders: 0,
 					share,
 					managed: Boolean(managed),
-				};
-				heldKeys.set(key, held);
-				if (!held.client && (key.startsWith("session:") || managed)) watchOffline(held, target.endpoint);
+					endpoint: target.endpoint,
+				});
 				return createLeaseHandle(profile, key, held, raw);
 			}
 			// `granted === false`: held by another connection on the daemon.
-			const owner = await probeLeaseOwnerAsync(client, profile, key, {
-				timeoutMs: Math.min(perAttempt, 2_000),
-				signal,
-			});
+			const probe = await probeLeaseOwnerAsync(client, profile, key, Math.min(perAttempt, 2_000));
 			const now = Date.now();
-			const ownerIsLiveOther = owner !== null && owner.pid > 0 && owner.pid !== process.pid && checkAlive(owner.pid);
-			lastHolderPid = owner?.pid;
-			if (ownerIsLiveOther) {
+			const ownerPid = probe.status === "owner" ? probe.owner.pid : undefined;
+			lastHolderPid = ownerPid;
+			// Treat another live PID (or any foreign-PID-namespace TCP holder, or a pre-PR daemon
+			// without `owner` RPC) as a live holder: wait the brief grace window in case it is
+			// shutting down, then return `null` so startup falls back to the base open-elsewhere flow.
+			const treatedAsLiveHolder =
+				probe.status === "unsupported" ||
+				(probe.status === "owner" &&
+					ownerPid !== undefined &&
+					ownerPid > 0 &&
+					ownerPid !== process.pid &&
+					(Boolean(target.tcp) || isPidAlive(ownerPid)));
+			if (treatedAsLiveHolder) {
 				liveHolderSince ??= now;
-				if (now - liveHolderSince >= liveHolderGraceMs || now >= deadline) {
-					throw new SessionLeaseClaimError(key, "held-by-live-process", {
-						holderPid: owner.pid,
-						elapsedMs: now - startedAt,
-					});
-				}
-				maybeLogWait("held", `held by pid ${owner.pid}`);
-				const remaining = Math.min(deadline - now, liveHolderSince + liveHolderGraceMs - now);
-				await sleepAbortable(nextDelay(remaining), signal);
+				if (now - liveHolderSince >= graceMs || now >= deadline) return null;
+				maybeLogWait("held", ownerPid ? `held by pid ${ownerPid}` : "held on daemon without owner inspection");
+				const remaining = Math.min(deadline - now, liveHolderSince + graceMs - now);
+				await Bun.sleep(nextDelay(remaining));
 				continue;
 			}
-			// Holder is dead, our own stale connection, or unknown (older daemon): wait for reap up to full deadline.
+			// Holder is provably dead, our own stale connection, or just cleared: wait for reap up to full deadline.
 			liveHolderSince = undefined;
 			if (now >= deadline) {
-				throw new SessionLeaseClaimError(key, "timeout", {
-					holderPid: owner?.pid,
+				throw new SessionLeaseClaimError(key, {
+					holderPid: ownerPid,
 					elapsedMs: now - startedAt,
-					detail: owner?.pid
-						? `previous holder (pid ${owner.pid}) was not reaped by the daemon`
+					detail: ownerPid
+						? `previous holder (pid ${ownerPid}) was not reaped by the daemon`
 						: "lease remained held and was not reaped by the daemon",
 				});
 			}
-			maybeLogWait(
-				"reaping",
-				owner?.pid ? `waiting for daemon to reap pid ${owner.pid}` : "waiting for daemon reap",
-			);
-			await sleepAbortable(nextDelay(deadline - now), signal);
+			maybeLogWait("reaping", ownerPid ? `waiting for daemon to reap pid ${ownerPid}` : "waiting for daemon reap");
+			await Bun.sleep(nextDelay(deadline - now));
 		} catch (error) {
-			if (error instanceof SessionLeaseClaimError || signal?.aborted) throw error;
+			if (error instanceof SessionLeaseClaimError) throw error;
 			if (!isRetryableClaimError(error)) throw error;
 			lastError = error;
 			liveHolderSince = undefined;
@@ -949,14 +920,14 @@ export async function claimLeaseWithRetry(
 			const now = Date.now();
 			const detail = error instanceof Error ? error.message : String(error);
 			if (now >= deadline) {
-				throw new SessionLeaseClaimError(key, "timeout", {
+				throw new SessionLeaseClaimError(key, {
 					elapsedMs: now - startedAt,
 					detail,
 					cause: lastError,
 				});
 			}
 			maybeLogWait("transient", detail);
-			await sleepAbortable(nextDelay(deadline - now), signal);
+			await Bun.sleep(nextDelay(deadline - now));
 		}
 	}
 }

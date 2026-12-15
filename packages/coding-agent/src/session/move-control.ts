@@ -6,6 +6,9 @@ export const SESSION_LEASES_KIND = "session-leases";
 /** Only this module version can coordinate journal ownership and project moves. */
 export const SESSION_LEASES_CAPABILITY = { kind: SESSION_LEASES_KIND, version: 1 };
 
+/** Prefix of the daemon's temporary project-move fence error (shared so clients classify it without brittle string copies). */
+export const PROJECT_MOVE_IN_PROGRESS_PREFIX = "Another project move is in progress for ";
+
 export interface ProjectPathMove {
 	from: string;
 	to: string;

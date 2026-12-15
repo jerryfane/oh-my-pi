@@ -19,16 +19,19 @@ let replies: MessagePort;
 let state: Int32Array;
 let daemon: DaemonClient | undefined;
 let listener: DaemonTunnel | undefined;
+let connecting: Promise<DaemonClient | undefined> | undefined;
+let listening: Promise<void> | undefined;
 let lost = false;
 let closedByHost = false;
 let nextProbeAt = 0;
-let queue: Promise<void> = Promise.resolve();
 
 function closeTransport(): void {
 	const activeListener = listener;
 	const activeDaemon = daemon;
 	listener = undefined;
 	daemon = undefined;
+	connecting = undefined;
+	listening = undefined;
 	activeListener?.close();
 	activeDaemon?.close();
 }
@@ -81,12 +84,11 @@ function isTransientConnectedError(error: unknown): boolean {
 	);
 }
 
-async function call(
-	request: LeaseRequest,
-): Promise<boolean | boolean[] | { pid: number; profile: string } | null | undefined> {
-	if (lost) throw new Error("Session lease daemon connection was lost");
-	if (!daemon) {
-		if (performance.now() < nextProbeAt) return null;
+async function ensureDaemon(): Promise<DaemonClient | undefined> {
+	if (daemon) return daemon;
+	if (connecting) return connecting;
+	if (performance.now() < nextProbeAt) return undefined;
+	const attempt = (async () => {
 		try {
 			const probed = await probeDaemon({
 				strict: true,
@@ -97,28 +99,42 @@ async function call(
 				probed?.close();
 				throw new Error("Session lease daemon connection was lost");
 			}
+			if (!probed) {
+				// A legacy daemon can stay up for hours; don't handshake on every append.
+				nextProbeAt = performance.now() + 1_000;
+				return undefined;
+			}
 			daemon = probed;
+			return probed;
 		} catch (error) {
 			if (lost) throw new Error("Session lease daemon connection was lost");
 			if (isTransientProbeError(error)) {
 				// Daemon is shutting down or restarting; back off briefly without poisoning the bridge.
 				nextProbeAt = performance.now() + 250;
-				return null;
+				return undefined;
 			}
 			throw error;
 		}
-		if (!daemon) {
-			// A legacy daemon can stay up for hours; don't handshake on every append.
-			nextProbeAt = performance.now() + 1_000;
-			return null;
-		}
-	}
-	if (request.method === "claim" && !listener) {
-		const channel = await daemon.call<string>(SESSION_LEASES_KIND, "listen", {});
+	})().finally(() => {
+		if (connecting === attempt) connecting = undefined;
+	});
+	connecting = attempt;
+	return attempt;
+}
+
+async function ensureListener(activeDaemon: DaemonClient): Promise<void> {
+	if (listener) return;
+	if (listening) return listening;
+	const attempt = (async () => {
+		const channel = await activeDaemon.call<string>(SESSION_LEASES_KIND, "listen", {});
 		if (lost) throw new Error("Session lease daemon connection was lost");
-		const { unit } = await daemon.open({ kind: SESSION_LEASES_KIND, scope: { kind: "global" }, key: "room" });
+		const { unit } = await activeDaemon.open({
+			kind: SESSION_LEASES_KIND,
+			scope: { kind: "global" },
+			key: "room",
+		});
 		if (lost) throw new Error("Session lease daemon connection was lost");
-		const attached = await daemon.attach(unit.id, channel);
+		const attached = await activeDaemon.attach(unit.id, channel);
 		if (lost) {
 			attached.close();
 			throw new Error("Session lease daemon connection was lost");
@@ -135,8 +151,23 @@ async function call(
 				disconnect(error);
 			}
 		}, disconnect);
+	})().finally(() => {
+		if (listening === attempt) listening = undefined;
+	});
+	listening = attempt;
+	return attempt;
+}
+
+async function call(
+	request: LeaseRequest,
+): Promise<boolean | boolean[] | { pid: number; profile: string } | null | undefined> {
+	if (lost) throw new Error("Session lease daemon connection was lost");
+	const activeDaemon = await ensureDaemon();
+	if (!activeDaemon) return null;
+	if (request.method === "claim" && !listener) {
+		await ensureListener(activeDaemon);
 	}
-	const result = await daemon.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
+	const result = await activeDaemon.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
 	if (request.method === "release" || request.method === "updateOwner") return undefined;
 	if (request.method === "claim" && typeof result === "boolean") return result;
 	if (request.method === "owner") {
@@ -176,10 +207,6 @@ async function runCall(message: LeaseRequest): Promise<LeaseReply> {
 	}
 }
 
-function enqueue(work: () => Promise<void>): void {
-	queue = queue.then(work, work);
-}
-
 async function request(message: LeaseRequest): Promise<void> {
 	const reply = await runCall(message);
 	if (closedByHost) return;
@@ -208,10 +235,10 @@ function receive(data: unknown): void {
 			host.postMessage({ type: "ready" } satisfies LeaseWorkerEvent);
 			return;
 		case "request":
-			enqueue(() => request(message));
+			void request(message);
 			return;
 		case "asyncRequest":
-			enqueue(() => asyncRequest(message.id, message));
+			void asyncRequest(message.id, message);
 			return;
 		case "close":
 			closedByHost = true;

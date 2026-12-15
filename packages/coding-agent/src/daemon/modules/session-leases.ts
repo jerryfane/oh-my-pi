@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { errorMessage, isPidAlive, isRecord, logger } from "@oh-my-pi/pi-utils";
 import {
 	type MoveControl,
+	PROJECT_MOVE_IN_PROGRESS_PREFIX,
 	type ProjectPathMove,
 	remapMovePath,
 	SESSION_LEASES_CAPABILITY,
@@ -9,6 +10,7 @@ import {
 	type SessionOwnerInfo,
 } from "../../session/move-control";
 import type { DaemonModule, ModuleClient, ModuleContext, ModuleOpen, ModuleTunnel, ModuleUnit } from "../module";
+import { daemonTcpAddress } from "../paths";
 import type { UnitPolicy } from "../protocol";
 
 const POLICY: UnitPolicy = { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "none" };
@@ -387,7 +389,7 @@ export class SessionLeasesModule implements DaemonModule {
 				`Project move is indeterminate: inspect the incomplete move and paused writers for ${move.profile}`,
 			);
 		}
-		return new Error(`Another project move is in progress for ${move.profile}; retry after its writers thaw`);
+		return new Error(`${PROJECT_MOVE_IN_PROGRESS_PREFIX}${move.profile}; retry after its writers thaw`);
 	}
 
 	async #run(move: Move, operation: () => Promise<void>): Promise<void> {
@@ -584,4 +586,8 @@ export class SessionLeasesModule implements DaemonModule {
 	}
 }
 
-export const sessionLeasesModule = new SessionLeasesModule(ACK_TIMEOUT_MS, isPidAlive);
+// Only check OS PID liveness when serving local IPC (same PID namespace). Over OMP_DAEMON_TCP a
+// live client in another PID namespace (e.g. container on host network) would look dead.
+export const sessionLeasesModule = new SessionLeasesModule(ACK_TIMEOUT_MS, pid =>
+	daemonTcpAddress() ? true : isPidAlive(pid),
+);
