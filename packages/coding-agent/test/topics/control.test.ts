@@ -13,6 +13,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import type { RpcSubagentMessagesResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import {
 	currentTopicsControl,
+	MAX_REQUEST_BYTES,
 	MIN_TOKEN_LENGTH,
 	offerSessionTopicsControl,
 	offerTopicsControl,
@@ -20,6 +21,8 @@ import {
 	TOPICS_CONTROL_CHANNEL,
 	TOPICS_CONTROL_PROTOCOL,
 	TOPICS_CONTROL_REQUEST_CHANNEL,
+	TopicsControlFramer,
+	type ControlFrameEvent,
 	type TopicsControlEndpoint,
 } from "@oh-my-pi/pi-coding-agent/topics/control";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -67,9 +70,10 @@ function fakeHost(sent: Array<{ id: string; message: string }>): TopicsHost {
 	};
 }
 
-/** Minimal line client: send frames, collect parsed reply frames. */
+/** Minimal line client: send frames or raw bytes, collect parsed reply frames. */
 async function connect(socketPath: string): Promise<{
 	send: (frame: object) => void;
+	writeRaw: (bytes: Uint8Array) => void;
 	next: () => Promise<Record<string, unknown>>;
 	closed: Promise<void>;
 	end: () => void;
@@ -78,6 +82,19 @@ async function connect(socketPath: string): Promise<{
 	const waiters: Array<(frame: Record<string, unknown>) => void> = [];
 	const closed = Promise.withResolvers<void>();
 	let buffer = "";
+	const pendingWrites: Uint8Array[] = [];
+	const flushWrites = (sock: { write(data: Uint8Array): number }): void => {
+		while (pendingWrites.length > 0) {
+			const head = pendingWrites[0]!;
+			const written = sock.write(head);
+			if (written <= 0) return;
+			if (written < head.length) {
+				pendingWrites[0] = head.subarray(written);
+				return;
+			}
+			pendingWrites.shift();
+		}
+	};
 	const socket = await Bun.connect({
 		unix: socketPath,
 		socket: {
@@ -93,13 +110,21 @@ async function connect(socketPath: string): Promise<{
 					else frames.push(frame);
 				}
 			},
+			drain(sock) {
+				flushWrites(sock);
+			},
 			close() {
 				closed.resolve();
 			},
 		},
 	});
+	const writeRaw = (bytes: Uint8Array): void => {
+		pendingWrites.push(bytes);
+		flushWrites(socket);
+	};
 	return {
-		send: frame => socket.write(`${JSON.stringify(frame)}\n`),
+		send: frame => writeRaw(Buffer.from(`${JSON.stringify(frame)}\n`, "utf8")),
+		writeRaw,
 		next: () => {
 			const queued = frames.shift();
 			if (queued) return Promise.resolve(queued);
@@ -360,6 +385,251 @@ describe("topics control socket", () => {
 				topics: async () => undefined,
 			}),
 		).rejects.toThrow("at least");
+	});
+
+	it("reassembles split multi-byte UTF-8 sequences across socket writes without corruption", async () => {
+		const client = await connect(socketPath);
+		client.send({ type: "hello", token: TOKEN });
+		await client.next();
+
+		const encoded = Buffer.from(
+			`${JSON.stringify({ id: "utf8", type: "topics_send", topicId: "Diokan", message: "Révision" })}\n`,
+			"utf8",
+		);
+		const leadByte = encoded.indexOf(0xc3);
+		expect(leadByte).toBeGreaterThan(-1);
+		expect(encoded[leadByte + 1]).toBe(0xa9);
+
+		// Split UTF-8 `é` (0xc3 0xa9) right between its two bytes across two separate socket reads.
+		client.writeRaw(encoded.subarray(0, leadByte + 1));
+		await Bun.sleep(20);
+		client.writeRaw(encoded.subarray(leadByte + 1));
+
+		expect(await client.next()).toMatchObject({
+			id: "utf8",
+			success: true,
+			data: { topicId: "Diokan", mode: "turn" },
+		});
+		expect(sent).toEqual([{ id: "Diokan", message: "Révision" }]);
+		client.end();
+	});
+
+	it("closes a client whose multi-byte frame exceeds MAX_REQUEST_BYTES in raw bytes", async () => {
+		const client = await connect(socketPath);
+		client.send({ type: "hello", token: TOKEN });
+		await client.next();
+
+		// 550,000 copies of `é`: JS UTF-16 `.length` is ~550k (< 1 MiB), but raw UTF-8 length is ~1.1 MiB (> 1 MiB).
+		const oversized = Buffer.from(
+			`${JSON.stringify({ id: "big-utf8", type: "topics_send", topicId: "Diokan", message: "é".repeat(550_000) })}\n`,
+			"utf8",
+		);
+		expect(oversized.length).toBeGreaterThan(MAX_REQUEST_BYTES);
+		client.writeRaw(oversized);
+
+		const outcome = await Promise.race([
+			client.closed.then(() => "closed" as const),
+			client.next().then(frame => ({ frame })),
+			Bun.sleep(1_000).then(() => "timeout" as const),
+		]);
+		expect(outcome).toBe("closed");
+		expect(sent).toEqual([]);
+	});
+
+	it("rejects invalid UTF-8 bytes without decoding replacement characters", async () => {
+		const client = await connect(socketPath);
+		client.send({ type: "hello", token: TOKEN });
+		await client.next();
+
+		const malformed = Buffer.concat([
+			Buffer.from('{"id":"bad-utf8","type":"topics_send","topicId":"Diokan","message":"', "utf8"),
+			Buffer.from([0xff, 0xfe]),
+			Buffer.from('"}\n', "utf8"),
+		]);
+		client.writeRaw(malformed);
+
+		expect(await client.next()).toEqual({ type: "error", error: "Frame is not valid UTF-8." });
+		expect(sent).toEqual([]);
+
+		// Authenticated connection survives one malformed frame and serves subsequent valid commands.
+		client.send({ id: "after", type: "topics_list" });
+		expect(await client.next()).toMatchObject({ id: "after", success: true, data: { topics: [{ id: "Diokan" }] } });
+		client.end();
+
+		// Unauthenticated invalid UTF-8 closes the connection.
+		const unauth = await connect(socketPath);
+		unauth.writeRaw(Buffer.from([0xff, 0xfe, 0x0a]));
+		expect(await unauth.next()).toEqual({ type: "error", error: "Frame is not valid UTF-8." });
+		await unauth.closed;
+	});
+
+	it("does not subscribe a client that disconnects while topics host lookup is pending", async () => {
+		stop?.();
+		const listeners = new Set<(change: TopicChange) => void>();
+		const host: TopicsHost = {
+			...fakeHost(sent),
+			onChange(listener) {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+		};
+		const lookupStarted = Promise.withResolvers<void>();
+		const lookupReady = Promise.withResolvers<TopicsHost | undefined>();
+		stop = await startTopicsControl({
+			path: socketPath,
+			token: TOKEN,
+			topics: async () => {
+				lookupStarted.resolve();
+				return lookupReady.promise;
+			},
+		});
+
+		const client = await connect(socketPath);
+		client.send({ type: "hello", token: TOKEN });
+		await client.next();
+
+		client.send({ id: "sub", type: "subscribe" });
+		await lookupStarted.promise;
+
+		// Disconnect before `options.topics()` resolves.
+		client.end();
+		await client.closed;
+		await Bun.sleep(20);
+
+		lookupReady.resolve(host);
+		await Bun.sleep(20);
+		expect(listeners.size).toBe(0);
+	});
+});
+
+describe("TopicsControlFramer property tests", () => {
+	function mulberry32(seed: number): () => number {
+		let state = seed >>> 0;
+		return () => {
+			state = (state + 0x6d2b79f5) >>> 0;
+			let t = Math.imul(state ^ (state >>> 15), 1 | state);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 0x1_0000_0000;
+		};
+	}
+
+	const VALID_ATOMS = ["a", "Z", "0", " ", "é", "ü", "Ω", "€", "中", "日", "😀", "🚀", "𝄞", '{"k":"Révision"}'];
+	const INVALID_SEQUENCES: ReadonlyArray<readonly number[]> = [
+		[0x80], // lone continuation byte
+		[0xc3], // truncated 2-byte sequence
+		[0xe2, 0x82], // truncated 3-byte sequence
+		[0xf0, 0x9f, 0x98], // truncated 4-byte sequence
+		[0xc0, 0xaf], // overlong slash
+		[0xed, 0xa0, 0x80], // UTF-16 high surrogate
+		[0xff, 0xfe], // invalid lead bytes
+	];
+
+	it("preserves exact UTF-8, rejects invalid UTF-8 and oversized frames across 350 seeded randomized streams", () => {
+		const rand = mulberry32(0x2026_1215);
+		const randInt = (min: number, max: number) => min + Math.floor(rand() * (max - min + 1));
+
+		for (let trial = 0; trial < 350; trial++) {
+			const maxBytes = randInt(12, 96);
+			const framer = new TopicsControlFramer(maxBytes);
+			const frameCount = randInt(1, 8);
+			const rawParts: Uint8Array[] = [];
+			const expected: ControlFrameEvent[] = [];
+			let overflowed = false;
+
+			for (let f = 0; f < frameCount; f++) {
+				const roll = rand();
+				let payload: Uint8Array;
+				let expectedEvent: ControlFrameEvent | undefined;
+
+				if (roll < 0.12) {
+					// Empty or whitespace-only line (ignored unless > maxBytes).
+					const spaces = " ".repeat(randInt(0, Math.min(6, maxBytes)));
+					payload = Buffer.from(spaces + (rand() < 0.5 ? "\r" : ""), "utf8");
+					if (payload.length > maxBytes) {
+						expectedEvent = { kind: "too-large" };
+					}
+				} else if (roll < 0.3) {
+					// Invalid UTF-8 embedded inside otherwise valid UTF-8, within maxBytes.
+					const prefix = Buffer.from(rand() < 0.5 ? "Ré" : "", "utf8");
+					const bad = Buffer.from(INVALID_SEQUENCES[randInt(0, INVALID_SEQUENCES.length - 1)]!);
+					const suffix = Buffer.from(rand() < 0.5 ? "v" : "", "utf8");
+					payload = Buffer.concat([prefix, bad, suffix]);
+					if (payload.length > maxBytes) payload = bad.subarray(0, maxBytes);
+					expectedEvent = { kind: "invalid-utf8" };
+				} else if (roll < 0.45) {
+					// Oversized multi-byte frame exceeding maxBytes in raw bytes (even when UTF-16 length <= maxBytes).
+					const char = rand() < 0.5 ? "é" : "😀";
+					const charBytes = Buffer.byteLength(char, "utf8");
+					const count = Math.floor(maxBytes / charBytes) + randInt(1, 3);
+					payload = Buffer.from(char.repeat(count), "utf8");
+					expectedEvent = { kind: "too-large" };
+				} else {
+					// Valid UTF-8 frame, including exact-maxBytes boundary hits.
+					let text = "";
+					if (roll > 0.85) {
+						// Pack right up to maxBytes using multi-byte characters.
+						while (Buffer.byteLength(text, "utf8") < maxBytes) {
+							const next = VALID_ATOMS[randInt(0, VALID_ATOMS.length - 1)]!;
+							if (Buffer.byteLength(text + next, "utf8") > maxBytes) break;
+							text += next;
+						}
+					} else {
+						const parts = randInt(1, 6);
+						for (let p = 0; p < parts; p++) {
+							const next = VALID_ATOMS[randInt(0, VALID_ATOMS.length - 1)]!;
+							if (Buffer.byteLength(text + next, "utf8") > maxBytes - 1) break;
+							text += next;
+						}
+					}
+					const cr = rand() < 0.25 && Buffer.byteLength(text, "utf8") + 1 <= maxBytes ? "\r" : "";
+					payload = Buffer.from(text + cr, "utf8");
+					const trimmed = (text + cr).trim();
+					if (trimmed.length > 0) expectedEvent = { kind: "line", line: trimmed };
+				}
+
+				rawParts.push(payload, new Uint8Array([0x0a]));
+				if (!overflowed && expectedEvent) {
+					expected.push(expectedEvent);
+					if (expectedEvent.kind === "too-large") overflowed = true;
+				}
+			}
+
+			// Optional unterminated trailing bytes (either within cap or overflowing).
+			if (!overflowed && rand() < 0.3) {
+				const tail = Buffer.from("é".repeat(Math.floor(maxBytes / 2) + 2), "utf8");
+				rawParts.push(tail);
+				expected.push({ kind: "too-large" });
+			}
+
+			const stream = Buffer.concat(rawParts);
+			const actual: ControlFrameEvent[] = [];
+			let offset = 0;
+			while (offset < stream.length) {
+				// Mix 1-byte splits, small multi-byte splits, empty chunks, and large coalesced chunks.
+				const step =
+					rand() < 0.35 ? 1 : rand() < 0.5 ? 0 : randInt(2, Math.max(2, Math.min(24, stream.length - offset)));
+				const slice = new Uint8Array(stream.subarray(offset, offset + step));
+				actual.push(...framer.push(slice));
+				// Mutate the passed buffer in place to prove the framer never retains aliases to socket buffers.
+				slice.fill(0xff);
+				offset += step;
+			}
+
+			expect(actual).toEqual(expected);
+			for (const event of actual) {
+				if (event.kind === "line") expect(event.line).not.toContain("\uFFFD");
+			}
+		}
+	});
+
+	it("accepts multiple coalesced frames in one chunk when each frame fits maxBytes", () => {
+		const framer = new TopicsControlFramer(16);
+		const chunk = Buffer.from("0123456789abcdef\nRévision0123456\n", "utf8");
+		expect(chunk.length).toBeGreaterThan(16);
+		expect(framer.push(chunk)).toEqual([
+			{ kind: "line", line: "0123456789abcdef" },
+			{ kind: "line", line: "Révision0123456" },
+		]);
 	});
 });
 

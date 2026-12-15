@@ -161,6 +161,52 @@ interface Measured {
 	tokens: number;
 }
 
+/** Plain structured-cloneable snapshot of a {@link TopicSeed}, for crossing worker-thread RPC links. */
+export interface TopicSeedData {
+	readonly selection: {
+		readonly reason: string;
+		readonly older: readonly SeedMessage[];
+		readonly recent: readonly SeedMessage[];
+	};
+	readonly summary: string | undefined;
+}
+
+function isSeedMessage(value: unknown): value is SeedMessage {
+	if (typeof value !== "object" || value === null) return false;
+	const role: unknown = Reflect.get(value, "role");
+	const text: unknown = Reflect.get(value, "text");
+	const cut: unknown = Reflect.get(value, "cut");
+	return (
+		(role === "user" || role === "assistant") &&
+		typeof text === "string" &&
+		(cut === undefined || (typeof cut === "number" && Number.isFinite(cut) && cut >= 0))
+	);
+}
+
+function cloneSeedMessage(message: SeedMessage): SeedMessage {
+	return message.cut === undefined
+		? { role: message.role, text: message.text }
+		: { role: message.role, text: message.text, cut: message.cut };
+}
+
+function isTopicSeedData(value: unknown): value is TopicSeedData {
+	if (typeof value !== "object" || value === null) return false;
+	const selection: unknown = Reflect.get(value, "selection");
+	const summary: unknown = Reflect.get(value, "summary");
+	if (typeof selection !== "object" || selection === null) return false;
+	if (summary !== undefined && typeof summary !== "string") return false;
+	const reason: unknown = Reflect.get(selection, "reason");
+	const older: unknown = Reflect.get(selection, "older");
+	const recent: unknown = Reflect.get(selection, "recent");
+	return (
+		typeof reason === "string" &&
+		Array.isArray(older) &&
+		older.every(isSeedMessage) &&
+		Array.isArray(recent) &&
+		recent.every(isSeedMessage)
+	);
+}
+
 /**
  * A topic's seed: its full text, and shorter forms for a request it does not fit. Shortening leaves out the
  * oldest verbatim messages first (the newest stays), then the summary of the older ones, then cuts the newest
@@ -177,6 +223,29 @@ export class TopicSeed implements TranscriptPreamble {
 		const unsummarised = selection.older.length > 0 && !summary ? selection.older.length : 0;
 		this.#full = { summary, unsummarised, omitted: 0, recent: selection.recent };
 		this.text = renderSeed(selection, this.#full);
+	}
+
+	/** Plain structured-cloneable snapshot for reconstructing this seed on another thread. */
+	toData(): TopicSeedData {
+		return {
+			selection: {
+				reason: this.#selection.reason,
+				older: this.#selection.older.map(cloneSeedMessage),
+				recent: this.#selection.recent.map(cloneSeedMessage),
+			},
+			summary: this.#full.summary,
+		};
+	}
+
+	/** Rebuild a {@link TopicSeed} from wire data produced by {@link toData}. */
+	static fromData(data: unknown): TopicSeed {
+		if (!isTopicSeedData(data)) throw new Error("topic-seed: malformed wire value");
+		const selection: SeedSelection = {
+			reason: data.selection.reason,
+			older: data.selection.older.map(cloneSeedMessage),
+			recent: data.selection.recent.map(cloneSeedMessage),
+		};
+		return new TopicSeed(selection, data.summary);
 	}
 
 	fit(maxTokens: number, count: (text: string) => number): { text: string; tokens: number } {
