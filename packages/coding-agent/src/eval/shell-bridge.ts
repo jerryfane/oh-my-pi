@@ -16,6 +16,7 @@ import { TOOL_TIMEOUTS } from "../tools/tool-timeouts";
 import { shellJobLaunch, shellJobNotice, validateShellJobTimeout } from "../exec/shell-job-controller";
 import { ToolError } from "../tools/tool-errors";
 import { bashInterception } from "../tools/bash-interceptor";
+import { resolveBashOffload } from "../tools/bash-offload";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { recordEvalChange } from "./touch-log";
@@ -114,12 +115,24 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	const requested = timeout ?? (session.strictJobScope ? TOOL_TIMEOUTS.bash.default : 0);
 	const seconds = maxTimeout > 0 ? Math.min(requested || maxTimeout, maxTimeout) : requested;
 	const deadline = seconds > 0 ? new ShellDeadline(seconds * 1000) : undefined;
-	const result = await executeBash(command, {
+	const evalEnv = {
+		...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
+		PI_TOOL_CALL_ID: options.parentToolCallId ?? "",
+	};
+	const offload = resolveBashOffload({
+		command,
 		cwd: session.cwd,
-		env: {
-			...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
-			PI_TOOL_CALL_ID: options.parentToolCallId ?? "",
-		},
+		settings: session.settings,
+		toolCommands: new Set(names),
+		env: { ...process.env, ...evalEnv },
+		pty: false,
+		isService: false,
+		isVirtualCwd: false,
+	});
+	const execCommand = offload.offloaded ? offload.command : command;
+	const result = await executeBash(execCommand, {
+		cwd: session.cwd,
+		env: evalEnv,
 		timeout: seconds * 1000,
 		deadline,
 		backgroundJobs: shellJobLaunch(session, {

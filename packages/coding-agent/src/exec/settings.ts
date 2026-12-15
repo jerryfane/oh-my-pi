@@ -28,7 +28,25 @@ export interface BashApprovalPatternRule {
 	env?: string[];
 }
 
+/**
+ * One heavy-command offload rule (`bashOffload.rules`).
+ * Simple non-interactive, non-piped, non-redirected commands matching `pattern` inside a git
+ * checkout are wrapped in `fleet-job run` with automatic local fallback on exit code 3.
+ */
+export interface BashOffloadRule {
+	pattern: string;
+	flags?: string;
+	cpu?: number;
+	memGb?: number;
+	diskGb?: number;
+	needs?: string[];
+	out?: string[];
+	waitMax?: string;
+}
+
 const EMPTY_BASH_PATTERNS: BashApprovalPatternRule[] = [];
+const EMPTY_BASH_OFFLOAD_RULES: BashOffloadRule[] = [];
+const DEFAULT_BASH_OFFLOAD_BYPASS_ENV: string[] = ["FLEET_JOB_LOCAL"];
 
 const EMPTY_STRING_ARRAY: string[] = [];
 
@@ -206,6 +224,66 @@ export const cfgBashInterceptorPatterns = register({
 	type: "array",
 	default: DEFAULT_BASH_INTERCEPTOR_RULES,
 	pathScoped: { valuesKey: "patterns", itemType: "object" },
+	merge: "prepend",
+});
+
+// Heavy-command remote offload (opt-in, fail-open via fleet-job)
+export const cfgBashOffloadEnabled = register({
+	id: "bashOffload.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Bash Remote Offload",
+		description:
+			"Route matching heavy bash commands through fleet-job run with automatic local fallback on exit 3 or when unavailable",
+	},
+});
+
+export const cfgBashOffloadBinary = register({
+	id: "bashOffload.binary",
+	type: "string",
+	default: "fleet-job",
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Bash Offload Binary",
+		description: "Executable name or path used for heavy-command offload (default: fleet-job)",
+	},
+});
+
+export const cfgBashOffloadRole = register({
+	id: "bashOffload.role",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Bash Offload Role",
+		description:
+			"Optional --role override passed to fleet-job (defaults to GITMOOT_ORG_ROLE or fleet-job auto-detection)",
+	},
+});
+
+export const cfgBashOffloadBypassEnv = register({
+	id: "bashOffload.bypassEnv",
+	type: "array",
+	default: DEFAULT_BASH_OFFLOAD_BYPASS_ENV,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Bash Offload Bypass Env Vars",
+		description:
+			"Truthy leading or session environment variables that bypass remote offload and force local execution",
+	},
+});
+
+export const cfgBashOffloadRules = register({
+	id: "bashOffload.rules",
+	type: "array",
+	default: EMPTY_BASH_OFFLOAD_RULES,
+	pathScoped: { valuesKey: "rules", itemType: "object" },
 	merge: "prepend",
 });
 
