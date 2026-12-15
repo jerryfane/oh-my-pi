@@ -712,6 +712,7 @@ type OwnerProbeResult =
 	| { status: "owner"; owner: LeaseOwnerSnapshot }
 	| { status: "none" }
 	| { status: "unsupported" }
+	| { status: "transient"; error: unknown }
 	| { status: "error" };
 
 async function probeLeaseOwnerAsync(
@@ -720,7 +721,9 @@ async function probeLeaseOwnerAsync(
 	key: string,
 	timeoutMs: number,
 ): Promise<OwnerProbeResult> {
-	if (client.lost) return { status: "error" };
+	if (client.lost) {
+		return { status: "transient", error: new TransientLeaseError("Session lease daemon connection was lost") };
+	}
 	try {
 		const result = await client.requestAsync({ method: "owner", params: { profile, key } }, timeoutMs);
 		if (result === null) return { status: "none" };
@@ -729,7 +732,17 @@ async function probeLeaseOwnerAsync(
 		}
 		return { status: "error" };
 	} catch (error) {
-		if (error instanceof Error && error.message.includes("Unknown session-leases method")) {
+		if (isTransientDaemonError(error) || client.lost) {
+			return { status: "transient", error };
+		}
+		// Pre-PR #47 daemons (e.g. 19.5.1) fall through `SessionLeasesModule.call()` to the move-token
+		// guard and reject `owner` with "No such move on this connection"; other daemons without
+		// `owner` may reject with "Unknown session-leases method".
+		if (
+			error instanceof Error &&
+			(error.message.includes("Unknown session-leases method") ||
+				error.message.includes("No such move on this connection"))
+		) {
 			return { status: "unsupported" };
 		}
 		return { status: "error" };
@@ -892,23 +905,34 @@ export async function claimLeaseWithRetry(
 			}
 			// `granted === false`: held by another connection on the daemon.
 			const probe = await probeLeaseOwnerAsync(client, profile, key, Math.min(perAttempt, 2_000));
+			if (probe.status === "transient") {
+				throw probe.error;
+			}
 			const now = Date.now();
 			const ownerPid = probe.status === "owner" ? probe.owner.pid : undefined;
 			lastHolderPid = ownerPid;
-			// Treat another live PID (or any foreign-PID-namespace TCP holder, or a pre-PR daemon
-			// without `owner` RPC) as a live holder: wait the brief grace window in case it is
-			// shutting down, then return `null` so startup falls back to the base open-elsewhere flow.
-			const treatedAsLiveHolder =
-				probe.status === "unsupported" ||
+			// Only spin past the brief live-holder grace window when we have positive evidence
+			// that the holder is dead, our own stale connection, or already cleared. In every
+			// other case (another live PID, foreign TCP PID, pre-PR daemon without `owner` RPC,
+			// or any inconclusive probe rejection), wait at most `graceMs` and return `null`
+			// so startup falls back cleanly to the base `open-elsewhere` sibling flow.
+			const provablyReaping =
+				probe.status === "none" ||
 				(probe.status === "owner" &&
 					ownerPid !== undefined &&
 					ownerPid > 0 &&
-					ownerPid !== process.pid &&
-					(Boolean(target.tcp) || isPidAlive(ownerPid)));
-			if (treatedAsLiveHolder) {
+					(ownerPid === process.pid || (!target.tcp && !isPidAlive(ownerPid))));
+			if (!provablyReaping) {
 				liveHolderSince ??= now;
 				if (now - liveHolderSince >= graceMs || now >= deadline) return null;
-				maybeLogWait("held", ownerPid ? `held by pid ${ownerPid}` : "held on daemon without owner inspection");
+				maybeLogWait(
+					"held",
+					ownerPid
+						? `held by pid ${ownerPid}`
+						: probe.status === "unsupported"
+							? "held on daemon without owner inspection"
+							: "held on daemon (owner probe inconclusive)",
+				);
 				const remaining = Math.min(deadline - now, liveHolderSince + graceMs - now);
 				await Bun.sleep(nextDelay(remaining));
 				continue;

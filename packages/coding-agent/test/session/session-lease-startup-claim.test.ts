@@ -26,6 +26,8 @@ interface StartupClaimMockOptions {
 	reapDelayMs?: number;
 	/** Whether the mock implements the additive `owner` RPC method. */
 	supportOwnerRpc?: boolean;
+	/** Error string returned for `owner` RPC when `supportOwnerRpc` is false (defaults to real 19.5.1 daemon error). */
+	ownerErrorMessage?: string;
 	/** Target lease key to stall/pre-hold. */
 	targetKey: string;
 	/** Optional second key (e.g. publish key) also pre-held by the same dying old holder. */
@@ -135,7 +137,13 @@ const server = await IpcServer.listen(cfg.endpoint, { framing: "lines" }, connec
 				}
 				if (method === "owner") {
 					if (!cfg.supportOwnerRpc) {
-						connection.send(JSON.stringify({ id: req.id, ok: false, error: "Unknown session-leases method: owner" }));
+						connection.send(
+							JSON.stringify({
+								id: req.id,
+								ok: false,
+								error: cfg.ownerErrorMessage || "No such move on this connection",
+							}),
+						);
 						return;
 					}
 					const existing = claims.get(params.key);
@@ -220,6 +228,7 @@ await server.close();
 		releaseAfterMs: options.releaseAfterMs,
 		reapDelayMs: options.reapDelayMs ?? 0,
 		supportOwnerRpc: options.supportOwnerRpc ?? true,
+		ownerErrorMessage: options.ownerErrorMessage ?? "No such move on this connection",
 		targetKey: options.targetKey,
 		publishKey: options.publishKey,
 		publishExtraHoldMs: options.publishExtraHoldMs ?? 0,
@@ -602,12 +611,14 @@ release?.();`,
 		const prevStartupTimeout = process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS;
 		process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS = "400";
 		process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS = "10000";
-		// Older daemon (supportOwnerRpc: false) still holding key -> must NOT hang for 10s; falls back to open-elsewhere after 400ms grace.
+		// Older 19.5.1 daemon (supportOwnerRpc: false -> returns "No such move on this connection") still holding key
+		// must NOT hang for 10s; falls back to open-elsewhere after 400ms grace.
 		const mock = await spawnStartupClaimMockDaemon({
 			targetKey: `session:${id}`,
 			preheldPid: 999_997,
 			releaseAfterMs: -1,
 			supportOwnerRpc: false,
+			ownerErrorMessage: "No such move on this connection",
 		});
 		try {
 			const beforeText = fs.readFileSync(file, "utf-8");
@@ -705,6 +716,50 @@ run.catch(err => {
 			expect(stdout).toContain("STARTUP_CLAIM_OK");
 			expect(mock.events).toContain(`CLAIMED:conn-1:session:${id}`);
 		} finally {
+			await mock.close();
+		}
+	});
+
+	it("falls back cleanly to open-elsewhere after brief grace when owner probe returns an unexpected error instead of spinning to full deadline", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		await using kit = new LeanSessionKit("omp-startup-owner-error-");
+		const profile = kit.dir.path();
+		const { id, file } = await createPersistedSession(kit.dir, profile);
+
+		const prevLiveGrace = process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS;
+		const prevStartupTimeout = process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS;
+		process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS = "400";
+		process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS = "10000";
+		const mock = await spawnStartupClaimMockDaemon({
+			targetKey: `session:${id}`,
+			preheldPid: 999_996,
+			releaseAfterMs: -1,
+			supportOwnerRpc: false,
+			ownerErrorMessage: "Unexpected daemon owner error",
+		});
+		try {
+			const beforeText = fs.readFileSync(file, "utf-8");
+			const storage = new FileSessionStorage(profile);
+			const manager = await SessionManager.open(file, kit.dir.path(), storage, { suppressBreadcrumb: true });
+			const notices: SessionPersistenceNotice[] = [];
+			manager.onPersistenceNotice(notice => notices.push(notice));
+
+			const started = Date.now();
+			const session = await kit.start({ sessionManager: manager, bindProcessState: false });
+			const elapsed = Date.now() - started;
+			recordSessionActivation(session.sessionManager);
+			session.sessionManager.flushSync();
+
+			expect(elapsed).toBeLessThan(3_000);
+			expect(session.sessionFile).not.toBe(file);
+			expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: session.sessionFile! }]);
+			expect(fs.readFileSync(file, "utf-8")).toBe(beforeText);
+		} finally {
+			if (prevLiveGrace === undefined) delete process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS;
+			else process.env.OMP_TEST_LEASE_LIVE_HOLDER_GRACE_MS = prevLiveGrace;
+			if (prevStartupTimeout === undefined) delete process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS;
+			else process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS = prevStartupTimeout;
+			await kit.disposeSessions();
 			await mock.close();
 		}
 	});
