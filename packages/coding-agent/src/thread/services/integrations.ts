@@ -21,6 +21,9 @@
  *   once per extension that worker-thread subagents run without it. Model providers such factories
  *   register in a worker are dropped by the worker's model-registry mirror: the parent bound the same
  *   prepared extensions to main's registry, which the mirror follows (see `./auth`).
+ * - **Topic seeds** (`"topic-seed"`): a {@link TopicSeed} crosses as plain structured-clone data
+ *   (`toData()` / `TopicSeed.fromData()`) and is rebuilt as a live `TopicSeed` on the receiving
+ *   thread so synchronous `fit()` runs locally without extra RPC hops.
  *
  * Main-side values that are plain functions (no type to match a codec on) are converted by
  * {@link bridgeIntegrationOptions} before an `ExecutorOptions` object crosses a link.
@@ -44,6 +47,7 @@ import { isMainThread } from "../identity";
 import type { MainThreadLink, WorkerThreadLink } from "../protocol";
 import { type RpcCodec, type RpcServe, rpcSync } from "../rpc";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
+import { TopicSeed } from "../../topics/seed";
 import { trackWorkerSubscription } from "./support";
 import type { ThreadService, WorkerPeer } from "../services";
 import { MCP_MANAGER_KIND, type McpManagerProtocol, type McpToolsReply, RemoteMCPManager } from "./mcp-remote";
@@ -54,6 +58,8 @@ import { toolContextCodec } from "./tool-context";
 export const LOCAL_PROTOCOL_OPTIONS_KIND = "local-protocol-options";
 /** Codec kind of `PreparedExtension`. */
 export const PREPARED_EXTENSION_KIND = "prepared-extension";
+/** Codec kind of `TopicSeed`. */
+export const TOPIC_SEED_KIND = "topic-seed";
 
 /** Boot globals of {@link integrationsThreadService}. */
 export interface IntegrationsThreadGlobals {
@@ -134,8 +140,9 @@ export function toWorkerCustomTool<TParams extends TSchema, TDetails>(
  *   call this inside the parent's `execute_tool task` context).
  *
  * Everything else in this module's scope crosses automatically through codecs and exported
- * classes (`mcpManager`, `localProtocolOptions`, `preloadedPreparedExtensions`, tool contexts);
- * `perCallModelGrants` crosses intact (its `settings` becomes the worker's live mirror).
+ * classes (`mcpManager`, `localProtocolOptions`, `preloadedPreparedExtensions`, `launchPreamble`,
+ * tool contexts); `perCallModelGrants` crosses intact (its `settings` becomes the worker's live
+ * mirror).
  */
 export function bridgeIntegrationOptions(options: ExecutorOptions): ExecutorOptions {
 	const bridged: ExecutorOptions = { ...options };
@@ -292,6 +299,17 @@ const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
 			factory: data.loadable ? threadLocalFactory(data.resolvedPath) : null,
 		};
 	},
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Topic seeds
+// ─────────────────────────────────────────────────────────────────────────────
+
+const topicSeedCodec: RpcCodec<TopicSeed> = {
+	kind: TOPIC_SEED_KIND,
+	is: (value): value is TopicSeed => value instanceof TopicSeed,
+	encode: seed => seed.toData(),
+	decode: data => TopicSeed.fromData(data),
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -459,6 +477,7 @@ function registerCodecs(link: MainThreadLink | WorkerThreadLink): void {
 	link.codec(toolContextCodec);
 	link.codec(localProtocolOptionsCodec);
 	link.codec(preparedExtensionCodec);
+	link.codec(topicSeedCodec);
 }
 
 /** MCP, tool-context, local-protocol and prepared-extension bridging for subagent workers. */

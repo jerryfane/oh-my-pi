@@ -26,7 +26,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { resolveModelCompactionSettings } from "@oh-my-pi/pi-coding-agent/session/model-compaction-threshold";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { buildTopicSeed, type TopicSeed, topicSeedFloor } from "@oh-my-pi/pi-coding-agent/topics/seed";
+import { buildTopicSeed, TopicSeed, topicSeedFloor } from "@oh-my-pi/pi-coding-agent/topics/seed";
 import { requireSeedRoom } from "@oh-my-pi/pi-coding-agent/topics/seed-room";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -201,5 +201,29 @@ describe("a bound prompt's preamble in context sizing (#18, #19 review)", () => 
 		expect(() => requireSeedRoom(session, { ...model, contextWindow: uncut - 1 }, floor)).toThrow(
 			expect.objectContaining({ code: "seed_too_large" }),
 		);
+	});
+
+	it("serializes and validates TopicSeed plain-data snapshots without sharing mutable arrays", async () => {
+		const seed = await topicSeed();
+		const snapshot = seed.toData();
+		const rebuilt = TopicSeed.fromData(structuredClone(snapshot));
+		expect(rebuilt.text).toBe(seed.text);
+		expect(rebuilt.toData()).toEqual(snapshot);
+
+		// Mutating the returned snapshot must not affect the original seed.
+		(snapshot.selection.recent as Array<{ role: "user" | "assistant"; text: string }>)[0]!.text = "mutated";
+		expect(seed.toData().selection.recent[0]!.text).toBe(OLDER);
+
+		for (const malformed of [
+			null,
+			{},
+			{ selection: null, summary: undefined },
+			{ selection: { reason: 42, older: [], recent: [] }, summary: undefined },
+			{ selection: { reason: "", older: [{ role: "system", text: "x" }], recent: [] }, summary: undefined },
+			{ selection: { reason: "", older: [], recent: [{ role: "user", text: "x", cut: -1 }] }, summary: undefined },
+			{ selection: { reason: "", older: [], recent: [] }, summary: 123 },
+		]) {
+			expect(() => TopicSeed.fromData(malformed)).toThrow("topic-seed: malformed wire value");
+		}
 	});
 });
