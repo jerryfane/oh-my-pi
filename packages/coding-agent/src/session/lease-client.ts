@@ -306,11 +306,6 @@ class LeaseBridge {
 		return Atomics.load(this.#state, 1) !== 0;
 	}
 
-	/** The daemon connection is gone; the daemon dropped every claim made through it. */
-	get lost(): boolean {
-		return Atomics.load(this.#state, 1) !== 0;
-	}
-
 	assertConnected(): void {
 		if (this.lost) throw new Error("Session lease daemon connection was lost");
 	}

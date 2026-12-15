@@ -2409,7 +2409,7 @@ export class SessionTools {
 	 * again). Derived from the committed head, the live roster and the last notice, and told once per
 	 * difference.
 	 */
-	takePendingToolRosterNotice(): CustomMessage<ToolRosterNoticeDetails> | undefined {
+	takePendingToolRosterNotice(batch?: NoticeBatch): CustomMessage<ToolRosterNoticeDetails> | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!head) return undefined;
 		// Held drift a fold may now absorb (a forced event since, a cold cache) folds before this
@@ -2445,11 +2445,16 @@ export class SessionTools {
 			(name, index, names) =>
 				names.indexOf(name) === index && declared.has(name) && liveSet.has(name) && !changedSet.has(name),
 		);
-		this.#rosterAdvertised = { added, removed, changed };
+		const nextAdvertised = { added, removed, changed };
 		if (added.length === 0 && removed.length === 0 && changed.length === 0 && restored.length === 0) {
+			const apply = () => {
+				this.#rosterAdvertised = nextAdvertised;
+			};
+			if (batch) return batch.add({ notice: undefined, commit: apply });
+			apply();
 			return undefined;
 		}
-		return {
+		const notice: CustomMessage<ToolRosterNoticeDetails> = {
 			role: "custom",
 			customType: TOOL_ROSTER_NOTICE_MESSAGE_TYPE,
 			content: prompt.render(toolRosterNoticePrompt, {
@@ -2463,6 +2468,12 @@ export class SessionTools {
 			display: false,
 			timestamp: Date.now(),
 		};
+		const apply = () => {
+			this.#rosterAdvertised = nextAdvertised;
+		};
+		if (batch) return batch.add({ notice, commit: apply });
+		apply();
+		return notice;
 	}
 
 	/**
