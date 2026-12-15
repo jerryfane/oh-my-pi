@@ -32,6 +32,10 @@ interface StartupClaimMockOptions {
 	publishKey?: string;
 	/** Optional extra delay (ms) to keep `publishKey` held AFTER `targetKey` is reaped (models SessionManager.close order). */
 	publishExtraHoldMs?: number;
+	/** Optional delay (ms) before answering `claim` RPCs (exercises awaiting an in-flight async reply). */
+	claimDelayMs?: number;
+	/** Daemon build string reported in the welcome frame (defaults to a synthetic future build). */
+	daemonBuild?: string;
 }
 
 /**
@@ -100,7 +104,7 @@ const server = await IpcServer.listen(cfg.endpoint, { framing: "lines" }, connec
 				connection.send(
 					JSON.stringify({
 						v: cfg.protoVersion,
-						daemon: { pid: process.pid, build: "99.99.99+startup-claim-mock", startedAt: 1 },
+						daemon: { pid: process.pid, build: cfg.daemonBuild || "99.99.99+startup-claim-mock", startedAt: 1 },
 						caps: { [cfg.capKind]: cfg.capVersion },
 					}),
 				);
@@ -162,15 +166,19 @@ const server = await IpcServer.listen(cfg.endpoint, { framing: "lines" }, connec
 						connection.send(JSON.stringify({ id: req.id, ok: true, result: { result: false } }));
 						return;
 					}
-					claims.set(params.key, {
-						owner: connId,
-						pid: clientPid,
-						profile: params.profile,
-						holder: typeof params.holder === "string" && params.holder.length > 0 ? params.holder : undefined,
-						refs: 1,
-					});
-					process.stdout.write("CLAIMED:" + connId + ":" + params.key + "\\n");
-					connection.send(JSON.stringify({ id: req.id, ok: true, result: { result: true } }));
+					const finishClaim = () => {
+						claims.set(params.key, {
+							owner: connId,
+							pid: clientPid,
+							profile: params.profile,
+							holder: typeof params.holder === "string" && params.holder.length > 0 ? params.holder : undefined,
+							refs: 1,
+						});
+						process.stdout.write("CLAIMED:" + connId + ":" + params.key + "\\n");
+						connection.send(JSON.stringify({ id: req.id, ok: true, result: { result: true } }));
+					};
+					if ((cfg.claimDelayMs ?? 0) > 0) setTimeout(finishClaim, cfg.claimDelayMs);
+					else finishClaim();
 					return;
 				}
 				if (method === "release") {
@@ -215,6 +223,8 @@ await server.close();
 		targetKey: options.targetKey,
 		publishKey: options.publishKey,
 		publishExtraHoldMs: options.publishExtraHoldMs ?? 0,
+		claimDelayMs: options.claimDelayMs ?? 0,
+		daemonBuild: options.daemonBuild ?? "99.99.99+startup-claim-mock",
 	});
 	const child = Bun.spawn([process.execPath, "-e", script, payload], {
 		env: process.env,
@@ -623,6 +633,78 @@ release?.();`,
 			if (prevStartupTimeout === undefined) delete process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS;
 			else process.env.OMP_TEST_LEASE_STARTUP_TIMEOUT_MS = prevStartupTimeout;
 			await kit.disposeSessions();
+			await mock.close();
+		}
+	});
+
+	it("keeps the event loop alive while claimSessionForStartup awaits worker boot and delayed daemon reply, then unrefs cleanly on exit", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("@omp-startup-event-loop-ref-");
+		const profile = dir.path();
+		const { id, file } = await createPersistedSession(dir, profile);
+
+		const mock = await spawnStartupClaimMockDaemon({
+			targetKey: `session:${id}`,
+			claimDelayMs: 300,
+			daemonBuild: "19.5.1",
+			supportOwnerRpc: false,
+		});
+		try {
+			const childScript = path.join(dir.path(), "startup-ref-check.ts");
+			const sessionManagerPath = path.resolve(import.meta.dir, "../../src/session/session-manager.ts");
+			const sessionStoragePath = path.resolve(import.meta.dir, "../../src/session/session-storage.ts");
+			const postmortemPath = path.resolve(import.meta.dir, "../../../utils/src/postmortem.ts");
+			await fsp.writeFile(
+				childScript,
+				`
+import { reportUnsettledEntry } from ${JSON.stringify(postmortemPath)};
+import { SessionManager } from ${JSON.stringify(sessionManagerPath)};
+import { FileSessionStorage } from ${JSON.stringify(sessionStoragePath)};
+
+const [file, profile] = process.argv.slice(2);
+async function main() {
+	const storage = new FileSessionStorage(profile);
+	const manager = await SessionManager.open(file, profile, storage, { suppressBreadcrumb: true });
+	// First claim exercises cold worker boot + delayed daemon RPC reply.
+	const first = await manager.claimSessionForStartup();
+	if (!first) throw new Error("Expected initial startup lease claim to succeed");
+	manager.releaseSessionClaim();
+	// Second claim exercises warm worker + delayed daemon RPC reply (where #waitForReadyAsync returns immediately).
+	const second = await manager.claimSessionForStartup();
+	if (!second) throw new Error("Expected warm-worker startup lease claim to succeed");
+	manager.releaseSessionClaim();
+	console.log("STARTUP_CLAIM_OK");
+}
+
+// Mirror cli.ts: run without top-level await under postmortem drain detection,
+// and let the process exit naturally once main() finishes (verifying the worker unrefs).
+const run = main();
+reportUnsettledEntry(run, () => "launch");
+run.catch(err => {
+	console.error(err instanceof Error ? err.message : String(err));
+	process.exit(1);
+});
+`,
+			);
+
+			const child = Bun.spawn([process.execPath, "run", childScript, file, profile], {
+				cwd: path.resolve(import.meta.dir, "../.."),
+				env: { ...process.env },
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const timeout = setTimeout(() => child.kill(), 15_000);
+			const [exitCode, stdout, stderr] = await Promise.all([
+				child.exited,
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+			]).finally(() => clearTimeout(timeout));
+
+			expect(stderr).not.toContain("event loop drained");
+			expect(exitCode).toBe(0);
+			expect(stdout).toContain("STARTUP_CLAIM_OK");
+			expect(mock.events).toContain(`CLAIMED:conn-1:session:${id}`);
+		} finally {
 			await mock.close();
 		}
 	});

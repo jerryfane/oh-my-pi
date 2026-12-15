@@ -160,6 +160,7 @@ class LeaseBridge {
 		string,
 		{ resolve: (value: LeaseReplyResult) => void; reject: (error: Error) => void }
 	>();
+	#activeAsync = 0;
 	#controls: Promise<void> = Promise.resolve();
 	#closed = false;
 	#terminated = false;
@@ -222,6 +223,13 @@ class LeaseBridge {
 		);
 	}
 
+	/** Ref the worker while any async request is awaiting boot or reply; an idle worker must not hold the process open. */
+	#updateWorkerRef(): void {
+		if (this.#closed || this.#terminated) return;
+		if (this.#activeAsync > 0) this.#worker.ref();
+		else this.#worker.unref();
+	}
+
 	#terminateWorker(): void {
 		if (this.#terminated) return;
 		this.#terminated = true;
@@ -257,6 +265,8 @@ class LeaseBridge {
 	close(options?: { timedOut?: boolean }): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		this.#activeAsync = 0;
+		if (!this.#terminated) this.#worker.unref();
 		Atomics.store(this.#state, 1, 1);
 		if (Atomics.load(this.#state, 3) === 0) {
 			Atomics.store(this.#state, 3, -1);
@@ -348,7 +358,6 @@ class LeaseBridge {
 			this.close({ timedOut: true });
 			reject(new TransientLeaseError("Session lease worker startup timed out"));
 		}, asyncWorkerBootTimeoutMs());
-		timer.unref?.();
 		try {
 			await Promise.race([this.#ready.promise, guard]);
 		} finally {
@@ -358,54 +367,60 @@ class LeaseBridge {
 
 	async requestAsync(request: LeaseRequest, timeoutMs = asyncRequestTimeoutMs()): Promise<LeaseReplyResult> {
 		this.assertConnected();
-		await this.#waitForReadyAsync();
-		this.assertConnected();
-
-		const id = crypto.randomUUID();
-		Atomics.store(this.#state, 2, 0);
-
-		const { promise, resolve, reject } = Promise.withResolvers<LeaseReplyResult>();
-		let timer: Timer | undefined;
-		let extendedForHandoff = false;
-		const cleanup = () => {
-			if (timer) {
-				clearTimeout(timer);
-				timer = undefined;
-			}
-			this.#pendingAsync.delete(id);
-		};
-		const settleResolve = (value: LeaseReplyResult) => {
-			cleanup();
-			resolve(value);
-		};
-		const settleReject = (error: Error) => {
-			cleanup();
-			reject(error);
-		};
-		const armTimeout = (ms: number) => {
-			timer = setTimeout(() => {
-				if (!extendedForHandoff) {
-					const handoff = Atomics.load(this.#state, 2);
-					if (handoff > 0) {
-						extendedForHandoff = true;
-						armTimeout(handoff);
-						return;
-					}
-				}
-				this.close({ timedOut: true });
-				settleReject(new TransientLeaseError(`Session lease ${request.method} timed out`));
-			}, ms);
-			timer.unref?.();
-		};
-
-		this.#pendingAsync.set(id, { resolve: settleResolve, reject: settleReject });
-		armTimeout(timeoutMs);
+		this.#activeAsync++;
+		this.#updateWorkerRef();
 		try {
-			this.#worker.postMessage({ type: "asyncRequest", id, ...request } satisfies LeaseWorkerInput);
-		} catch (error) {
-			settleReject(error instanceof Error ? error : new TransientLeaseError(String(error)));
+			await this.#waitForReadyAsync();
+			this.assertConnected();
+
+			const id = crypto.randomUUID();
+			Atomics.store(this.#state, 2, 0);
+
+			const { promise, resolve, reject } = Promise.withResolvers<LeaseReplyResult>();
+			let timer: Timer | undefined;
+			let extendedForHandoff = false;
+			const cleanup = () => {
+				if (timer) {
+					clearTimeout(timer);
+					timer = undefined;
+				}
+				this.#pendingAsync.delete(id);
+			};
+			const settleResolve = (value: LeaseReplyResult) => {
+				cleanup();
+				resolve(value);
+			};
+			const settleReject = (error: Error) => {
+				cleanup();
+				reject(error);
+			};
+			const armTimeout = (ms: number) => {
+				timer = setTimeout(() => {
+					if (!extendedForHandoff) {
+						const handoff = Atomics.load(this.#state, 2);
+						if (handoff > 0) {
+							extendedForHandoff = true;
+							armTimeout(handoff);
+							return;
+						}
+					}
+					this.close({ timedOut: true });
+					settleReject(new TransientLeaseError(`Session lease ${request.method} timed out`));
+				}, ms);
+			};
+
+			this.#pendingAsync.set(id, { resolve: settleResolve, reject: settleReject });
+			armTimeout(timeoutMs);
+			try {
+				this.#worker.postMessage({ type: "asyncRequest", id, ...request } satisfies LeaseWorkerInput);
+			} catch (error) {
+				settleReject(error instanceof Error ? error : new TransientLeaseError(String(error)));
+			}
+			return await promise;
+		} finally {
+			this.#activeAsync = Math.max(0, this.#activeAsync - 1);
+			this.#updateWorkerRef();
 		}
-		return promise;
 	}
 }
 
