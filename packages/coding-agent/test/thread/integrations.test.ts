@@ -27,6 +27,8 @@ import {
 } from "../../src/thread/services/integrations";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { findRemoteSession } from "../../src/thread/session-directory";
+import { SessionManager } from "../../src/session/session-manager";
+import { buildTopicSeed, SEED_VERBATIM_MESSAGES, TopicSeed } from "../../src/topics/seed";
 import type { IntegrationsProbe } from "../fixtures/integrations-worker";
 import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -259,6 +261,8 @@ describe("integrations thread service", () => {
 			roots,
 			localRoot: resolveLocalRoot(local),
 			approvalTargets: ["a.txt"],
+			launchPreambleIsTopicSeed: false,
+			launchPreambleText: undefined,
 		});
 
 		expect(await probe.localRoot(local)).toBe(resolveLocalRoot(local));
@@ -297,6 +301,73 @@ describe("integrations thread service", () => {
 		// The lost hooks are reported by the parent once, naming the extension, not dropped silently.
 		const reports = warn.mock.calls.filter(([, context]) => context?.extension === inline.path);
 		expect(reports.map(([, context]) => context)).toEqual([{ extension: "<inline-0>", factory: "sdkInlineFactory" }]);
+	}, 20_000);
+
+	it("transfers TopicSeed instances across worker threads with identical text and fit() behavior", async () => {
+		const inbox = SessionManager.inMemory();
+		const ids: string[] = [];
+		for (let i = 0; i < SEED_VERBATIM_MESSAGES + 4; i++) {
+			const text = `Message ${i}: ${"payload segment ".repeat(i === SEED_VERBATIM_MESSAGES + 3 ? 25 : 4)}`;
+			ids.push(
+				i % 2 === 0
+					? inbox.appendMessage({ role: "user", content: text, timestamp: i + 1 })
+					: inbox.appendMessage({
+							role: "assistant",
+							content: [{ type: "text", text }],
+							api: "anthropic-messages",
+							provider: "mock",
+							model: "mock-model",
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "stop",
+							timestamp: i + 1,
+						}),
+			);
+		}
+		const summarised = await buildTopicSeed({
+			entries: inbox.getEntries(),
+			messageIds: ids,
+			reason: "Split out deployment debugging",
+			summarize: async () => "Earlier messages covered staging setup and rollback checks.",
+		});
+		const unsummarised = await buildTopicSeed({
+			entries: inbox.getEntries(),
+			messageIds: ids,
+			reason: "Split out deployment debugging",
+			summarize: async () => undefined,
+		});
+		const count = (text: string) => Math.ceil(text.length / 4);
+		const budgets = [100_000, 600, 250, 120, 60, 0];
+
+		for (const seed of [summarised, unsummarised]) {
+			const expectedFit = budgets.map(budget => seed.fit(budget, count));
+			const remote = await probe.inspectTopicSeed(seed, budgets);
+			expect(remote.isInstance).toBe(true);
+			expect(remote.text).toBe(seed.text);
+			expect(remote.fitted).toEqual(expectedFit);
+			expect(remote.echoed).toBeInstanceOf(TopicSeed);
+			expect(remote.echoed.text).toBe(seed.text);
+			expect(budgets.map(budget => remote.echoed.fit(budget, count))).toEqual(expectedFit);
+		}
+
+		// ExecutorOptions.launchPreamble crosses unchanged through bridgeIntegrationOptions into the worker.
+		const options: ExecutorOptions = {
+			cwd: dir,
+			agent: { name: "probe", description: "probe", systemPrompt: "", source: "bundled" },
+			task: "continue",
+			index: 0,
+			id: "seeded-0",
+			launchPreamble: summarised,
+		};
+		const read = await probe.readOptions(bridgeIntegrationOptions(options));
+		expect(read.launchPreambleIsTopicSeed).toBe(true);
+		expect(read.launchPreambleText).toBe(summarised.text);
 	}, 20_000);
 });
 

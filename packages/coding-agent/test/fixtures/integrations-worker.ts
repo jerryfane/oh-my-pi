@@ -18,6 +18,7 @@ import { authService } from "../../src/thread/services/auth";
 import { integrationsThreadService } from "../../src/thread/services/integrations";
 import { RemoteMCPManager } from "../../src/thread/services/mcp-remote";
 import { settingsThreadService } from "../../src/thread/services/settings";
+import { TopicSeed } from "../../src/topics/seed";
 
 /** Outcome of one tool call made from the worker. */
 export interface ToolCallOutcome {
@@ -65,6 +66,18 @@ export interface IntegrationsProbe {
 		roots: unknown;
 		localRoot: string;
 		approvalTargets: readonly string[] | undefined;
+		launchPreambleIsTopicSeed: boolean;
+		launchPreambleText: string | undefined;
+	}>;
+	/** Inspect a `TopicSeed` received from main and echo it back to verify bidirectional RPC codec round-trip. */
+	inspectTopicSeed(
+		seed: TopicSeed,
+		budgets: number[],
+	): Promise<{
+		isInstance: boolean;
+		text: string;
+		fitted: Array<{ text: string; tokens: number }>;
+		echoed: TopicSeed;
 	}>;
 	/** Read local-protocol getters synchronously, twice with an awaited gap the test fills. */
 	localRoot(options: LocalProtocolOptions): Promise<string>;
@@ -234,7 +247,18 @@ function buildProbe(): IntegrationsProbe {
 			roots: options.extensionRoots?.(),
 			localRoot: options.localProtocolOptions ? resolveLocalRoot(options.localProtocolOptions) : "",
 			approvalTargets: options.customTools?.[0]?.approvalCacheTargets?.({ path: "a.txt" }),
+			launchPreambleIsTopicSeed: options.launchPreamble instanceof TopicSeed,
+			launchPreambleText: options.launchPreamble?.text,
 		}),
+		inspectTopicSeed: async (seed, budgets) => {
+			const count = (text: string) => Math.ceil(text.length / 4);
+			return {
+				isInstance: seed instanceof TopicSeed,
+				text: seed.text,
+				fitted: budgets.map(budget => seed.fit(budget, count)),
+				echoed: seed,
+			};
+		},
 		localRoot: async options => resolveLocalRoot(options),
 		bindExtensions: async (prepared, cwd) => {
 			const result = await bindPreparedExtensions(prepared, cwd);
