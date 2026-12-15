@@ -25,7 +25,8 @@ import { formatTopicBoard } from "./board";
  * ends. Relays are answers, so they never draw another relay.
  */
 async function answerAskers({ id, askers, result, error }: SettledWorkerTurn): Promise<void> {
-	if (askers.length === 0) return;
+	const liveAskers = askers.filter(asker => !asker.replySignal?.aborted);
+	if (liveAskers.length === 0) return;
 	const bus = IrcBus.global();
 	const aborted = result?.aborted === true;
 	const failure = error ?? (result && result.exitCode !== 0 && !aborted ? (result.error ?? "turn failed") : undefined);
@@ -40,7 +41,8 @@ async function answerAskers({ id, askers, result, error }: SettledWorkerTurn): P
 		finalizeError: undefined,
 		alreadyMessaged: false,
 	});
-	for (const asker of askers) {
+	for (const asker of liveAskers) {
+		if (asker.replySignal?.aborted) continue;
 		// The turn already settled: a failed hand-off is logged, never turned into a turn failure.
 		const receipt = await bus
 			.send({ from: id, to: asker.from, body, replyTo: asker.messageId, wakeRelay: true })
@@ -125,6 +127,7 @@ export function routeTopicMessage(
 	session: ToolSession,
 	message: IrcMessage,
 	bus: Pick<IrcBusApi, "unansweredSends">,
+	options?: { captureInboxSignal?: () => AbortSignal | undefined },
 ): IrcRouteDecision {
 	if (!session.getSessionId?.()) return undefined;
 	// The sender's topic: the sender itself, or the topic it works for.
@@ -152,6 +155,7 @@ export function routeTopicMessage(
 	}
 	const sender = message.from === topic.ownerId ? `Inbox (\`${message.from}\`)` : `\`${message.from}\``;
 	const ask = !rideAlong && !reply && message.broadcast !== true;
+	const replySignal = ask && message.from === topic.ownerId ? options?.captureInboxSignal?.() : undefined;
 	const label =
 		message.progress === true
 			? `Progress from ${sender}`
@@ -172,6 +176,7 @@ export function routeTopicMessage(
 			.trim(),
 		from: message.from,
 		...(ask ? { askId: message.id } : {}),
+		...(replySignal ? { replySignal } : {}),
 		...(rideAlong ? { note: true } : {}),
 	};
 	try {

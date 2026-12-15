@@ -59,8 +59,8 @@ export interface WorkerSummary {
 export interface WorkerTurnOrigin {
 	/** Agents whose messages started the turn; empty when the owner did. */
 	startedBy: readonly string[];
-	/** Asks the turn answers when it settles: who asked, and the IRC id of the ask. */
-	askers: readonly { from: string; messageId: string }[];
+	/** Asks the turn answers when it settles: who asked, the IRC id of the ask, and optional reply validity signal. */
+	askers: readonly { from: string; messageId: string; replySignal?: AbortSignal }[];
 }
 
 /** A live worker as other modules see it (see {@link VibeSessionRegistry.worker}). */
@@ -87,6 +87,8 @@ export interface QueuedMessage {
 	from?: string;
 	/** IRC id of an ask, whose sender gets the turn's answer when it settles. */
 	askId?: string;
+	/** Signal bound to the asker's current transcript; when aborted, no reply is delivered to it. */
+	replySignal?: AbortSignal;
 	/** A progress note: rides along with the next turn, never starts one or counts as who started it. */
 	note?: boolean;
 }
