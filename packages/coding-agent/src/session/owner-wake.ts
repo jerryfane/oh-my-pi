@@ -11,6 +11,7 @@ import { type AsyncJobManagerApi, holdsOwnerRun } from "../async/job-manager";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import { RemoteAgentRegistry } from "../thread/services/agents-remote";
 import { RemoteAsyncJobManager } from "../thread/services/async-jobs-remote";
+import { VibeSessionRegistry } from "../vibe/runtime";
 
 /** Main-derived wake inputs of one agent; plain data so it crosses the worker link as is. */
 export interface OwnerWake {
@@ -55,6 +56,7 @@ export function computeOwnerWake(
 		for (const ref of registry.list()) {
 			if (ref.parentId !== agentId || ref.kind !== "sub" || !registry.isRunning(ref)) continue;
 			if (tangents?.has(ref.id) || registry.awaits.blocksOn(ref.id, agentId, 0)) continue;
+			if (VibeSessionRegistry.isIndependentWorkerFor(agentId, ref)) continue;
 			agents.push(ref.id);
 		}
 	}
