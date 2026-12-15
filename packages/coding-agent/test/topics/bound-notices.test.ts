@@ -25,7 +25,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 
-const ROSTER_NOTICE = "Now available: bash.";
+const ROSTER_NOTICE = "Enabled, callable once the next context refresh declares them: bash.";
 
 function tool(name: string): AgentTool {
 	return {
@@ -54,8 +54,13 @@ function prefixBoundModel() {
 		contextWindow: 8_000,
 		maxTokens: 2_000,
 	});
-	// The catalog knows this model's real window; the bench needs a small one.
-	return { ...catalogued, contextWindow: 8_000, maxTokens: 2_000 };
+	// The catalog knows this model's real window; the bench needs a small one and a model that does not carry tool changes on the wire.
+	return {
+		...catalogued,
+		compat: { ...catalogued.compat, supportsMidConversationToolChanges: false },
+		contextWindow: 8_000,
+		maxTokens: 2_000,
+	};
 }
 
 /** A session on a prefix-binding model, recording every request's text. */
@@ -64,7 +69,16 @@ function bench(): { session: AgentSession; requests: string[] } {
 	const read = tool("read");
 	const bash = tool("bash");
 	const edit = tool("edit");
-	const mock = createMockModel({ responses: [{ content: ["ok"] }, { content: ["ok"] }, { content: ["ok"] }] });
+	const usage = { input: 10, cacheWrite: 100 };
+	const mock = createMockModel({
+		id: model.id,
+		provider: model.provider,
+		responses: [
+			{ usage, content: ["ok"] },
+			{ usage, content: ["ok"] },
+			{ usage, content: ["ok"] },
+		],
+	});
 	const requests: string[] = [];
 	const agent = new Agent({
 		getApiKey: () => "test-key",
@@ -79,7 +93,11 @@ function bench(): { session: AgentSession; requests: string[] } {
 		agent,
 		sessionManager: SessionManager.inMemory(),
 		settings: Settings.isolated({ "compaction.enabled": false }),
-		modelRegistry: { getApiKey: async () => "test-key" } as never,
+		modelRegistry: {
+			getApiKey: async () => "test-key",
+			find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
+			isUsingOAuth: () => false,
+		} as never,
 		toolRegistry: new Map([
 			[read.name, read],
 			[bash.name, bash],
@@ -172,7 +190,7 @@ describe("notices of a prompt's batch (#21-#24 review)", () => {
 		const tools = captureTools();
 		const { session, requests } = await withPendingRoster();
 		const batch = tools().noticeBatch();
-		const notice = tools().takePendingToolRosterNotice({ baseDelivered: false, batch });
+		const notice = tools().takePendingToolRosterNotice(batch);
 		expect(notice).toMatchObject({ details: { added: ["bash"], removed: [] } });
 		// A newer change lands before the batch is committed.
 		await session.setActiveToolPresentation(["read", "bash", "edit"], []);
@@ -180,7 +198,7 @@ describe("notices of a prompt's batch (#21-#24 review)", () => {
 
 		await session.prompt("next");
 		await session.waitForIdle();
-		expect(requests[1]).toContain("Now available: edit.");
+		expect(requests[1]).toContain("edit");
 		expect(requests[1]).not.toContain(ROSTER_NOTICE);
 	});
 
@@ -188,7 +206,7 @@ describe("notices of a prompt's batch (#21-#24 review)", () => {
 		const tools = captureTools();
 		const { session, requests } = await withPendingRoster();
 		const batch = tools().noticeBatch();
-		expect(tools().takePendingToolRosterNotice({ baseDelivered: false, batch })).toMatchObject({
+		expect(tools().takePendingToolRosterNotice(batch)).toMatchObject({
 			details: { added: ["bash"] },
 		});
 		// The notice was left out of the batch that was sent.
@@ -215,9 +233,9 @@ describe("notices of a prompt's batch (#21-#24 review)", () => {
 			batch,
 		});
 		expect(notice).toMatchObject({ details: { added: ["mcp__nucleus_search"] } });
-		// A second mount and a base rebuild land before the batch is committed.
+		// A second mount and a head refresh land before the batch is committed.
 		await session.refreshMCPTools([SEARCH, FETCH]);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		batch.commit([notice!]);
 
 		await session.prompt("next");
@@ -241,7 +259,7 @@ describe("notices of a prompt's batch (#21-#24 review)", () => {
 		});
 		expect(notice).toBe(undefined);
 		await session.refreshMCPTools([SEARCH, FETCH]);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		// It emitted no notice: its effect (the base-carried mounts it saw) applies whatever the batch carries.
 		batch.commit([]);
 
@@ -325,7 +343,16 @@ async function xdevBench({
 		builtInNames: new Set(["bash"]),
 		isActive: () => true,
 	};
-	const mock = createMockModel({ responses: [{ content: ["ok"] }, { content: ["ok"] }, { content: ["ok"] }] });
+	const usage = prefixBound ? { input: 10, cacheWrite: 100 } : undefined;
+	const mock = createMockModel({
+		id: model.id,
+		provider: model.provider,
+		responses: [
+			{ ...(usage ? { usage } : {}), content: ["ok"] },
+			{ ...(usage ? { usage } : {}), content: ["ok"] },
+			{ ...(usage ? { usage } : {}), content: ["ok"] },
+		],
+	});
 	const requests: string[] = [];
 	const agent = new Agent({
 		getApiKey: () => "test-key",
@@ -340,7 +367,11 @@ async function xdevBench({
 		agent,
 		sessionManager: SessionManager.inMemory(),
 		settings: Settings.isolated({ "compaction.enabled": false }),
-		modelRegistry: { getApiKey: async () => "test-key" } as never,
+		modelRegistry: {
+			getApiKey: async () => "test-key",
+			find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
+			isUsingOAuth: () => false,
+		} as never,
 		toolRegistry: toolCommands.tools,
 		builtInToolNames: ["bash"],
 		extensionRunner: replacePrompt

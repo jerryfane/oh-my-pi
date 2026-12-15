@@ -12595,7 +12595,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						batch: notices,
 					})
 				: undefined;
-			const toolRosterNotice = isUserQueuedMessage(message) ? this.#tools.takePendingToolRosterNotice() : undefined;
+			const toolRosterNotice = isUserQueuedMessage(message)
+				? this.#tools.takePendingToolRosterNotice(notices)
+				: undefined;
 			const evalPreludeNotice = isUserQueuedMessage(message) ? this.#tools.takeEvalPreludeNotice() : undefined;
 			const mcpInstructionsNotice = isUserQueuedMessage(message)
 				? this.#tools.takeMcpInstructionsNotice()
