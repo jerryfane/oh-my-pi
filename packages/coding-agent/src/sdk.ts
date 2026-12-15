@@ -2398,6 +2398,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		(await logger.time("sessionManager", async () =>
 			SessionManager.create(cwd, await SessionManager.getDefaultSessionDirAsync(cwd, agentDir)),
 		));
+	// Claim the session lease asynchronously with bounded backoff BEFORE any startup write
+	// (setAdditionalDirectories, interrupted-turn recovery, eval state, session_activation)
+	// so transient daemon load, restarts, or slow previous-holder reaps never crash startup.
+	const acquiredStartupClaim = await logger.time("claimSessionLease", () => sessionManager.claimSessionForStartup());
+	if (acquiredStartupClaim) {
+		startupCleanup.defer(() => sessionManager.releaseSessionClaim());
+	}
 	// The process agent dir's journal is resolved on every write. A session
 	// rooted in another agent dir journals its idle recaps in that dir's
 	// history.db, so they never reach the default journal or its archive.

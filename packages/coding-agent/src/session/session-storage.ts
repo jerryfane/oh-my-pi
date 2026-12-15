@@ -8,10 +8,19 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/l
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
+import {
+	claimLease,
+	claimLeaseWithRetry,
+	type LeaseHandle,
+	localLeaseHeld,
+	probeSessionLeases,
+	updateSessionOwner,
+} from "./lease-client";
 export {
 	isSessionLeaseHeld,
+	isTransientDaemonError,
 	probeSessionLeases,
+	SessionLeaseClaimError,
 	tryAcquireSessionLease,
 	type SessionLeaseReport,
 } from "./lease-client";
@@ -264,6 +273,16 @@ export interface SessionStorage {
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
 	): (() => void) | null;
+	/**
+	 * Async startup variant of {@link claimSession} that waits and retries with bounded
+	 * exponential backoff across transient daemon timeouts, restarts, slow-releasing
+	 * previous holders, and slow daemon connection reaps.
+	 */
+	claimSessionAsync?(
+		sessionId: string,
+		sessionPath: string,
+		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
+	): Promise<(() => void) | null>;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
 	updateSessionOwner?(
 		sessionId: string,
@@ -1064,6 +1083,53 @@ export class FileSessionStorage implements SessionStorage {
 			},
 		});
 		return lease?.release ?? null;
+	}
+
+	/**
+	 * Async startup ownership claim: waits and retries with bounded backoff across daemon
+	 * timeouts, restarts, and slow previous-holder reaps, returning `null` when another live
+	 * process continues holding the session so startup falls back to the open-elsewhere sibling flow.
+	 */
+	async claimSessionAsync(
+		sessionId: string,
+		sessionPath: string,
+		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
+	): Promise<(() => void) | null> {
+		const onDisk = readSessionHeaderIdSync(sessionPath);
+		if (onDisk !== undefined && onDisk !== sessionId) return null;
+		const profile = this.profile ?? getSessionsDir();
+		const resolvedPath = path.resolve(sessionPath);
+		const lease = await claimLeaseWithRetry(profile, `session:${sessionId}`, {
+			share: true,
+			managed: options?.managed,
+			session: {
+				id: sessionId,
+				file: resolvedPath,
+				cwd: options?.draftCwd,
+				directories: options?.draftDirectories,
+			},
+		});
+		if (!lease) return null;
+		// `SessionManager.close()` releases `session:<id>` before draining `#closeWriterHandle()`
+		// (which releases `publish:<path>`). On an existing file, ensure the previous writer's
+		// publish lease is also clear before startup writes begin.
+		if (fs.existsSync(resolvedPath)) {
+			try {
+				const publishLease = await claimLeaseWithRetry(profile, `publish:${resolvedPath}`, {
+					share: true,
+					managed: false,
+				});
+				if (!publishLease) {
+					lease.release();
+					return null;
+				}
+				publishLease.release();
+			} catch (error) {
+				lease.release();
+				throw error;
+			}
+		}
+		return lease.release;
 	}
 
 	updateSessionOwner(
