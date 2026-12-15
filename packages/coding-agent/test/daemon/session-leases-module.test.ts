@@ -390,3 +390,78 @@ it("reclaims a lease for the same pid and matching secret holder across connecti
 	await f.call(other, "release", { profile, key });
 	expect(await f.call(cli, "probe", { profile, ids: ["reclaim-a"] })).toEqual([false]);
 });
+
+it("reports claim owner and evicts dead-pid stale claims when not participating in an active move", async () => {
+	const alive = new Set<number>([writer.pid, cli.pid]);
+	const module = new SessionLeasesModule(undefined, pid => alive.has(pid));
+	const ctx = {} as ModuleContext;
+	const room = module.open(ctx, { client: cli, unitId: "room", key: "room", scope: GLOBAL_SCOPE, params: {} });
+	const call = (client: ModuleClient, method: string, params: object) => module.call(ctx, method, params, client);
+
+	const sessionKey = "session:stale-dead";
+	const pubKey = "publish:/old/journals/stale-dead.jsonl";
+	const channel = (await call(writer, "listen", {})) as string;
+	const writerTunnel = new ListenerTunnel(writer);
+	await room.attach(writerTunnel, channel);
+	let tunnelClosed = false;
+	const origClose = writerTunnel.close.bind(writerTunnel);
+	writerTunnel.close = () => {
+		tunnelClosed = true;
+		origClose();
+	};
+
+	expect(
+		await call(writer, "claim", {
+			profile,
+			key: sessionKey,
+			session: { id: "stale-dead", file: "/old/journals/stale-dead.jsonl", cwd: "/old" },
+		}),
+	).toBe(true);
+	expect(await call(writer, "claim", { profile, key: pubKey })).toBe(true);
+
+	// While writer.pid is alive, `owner` reports it and another pid cannot steal it.
+	expect(await call(cli, "owner", { profile, key: sessionKey })).toEqual({ pid: writer.pid, profile });
+	expect(await call(cli, "owner", { profile, key: "session:unclaimed" })).toBeNull();
+	expect(await call(cli, "claim", { profile, key: sessionKey })).toBe(false);
+	expect(await call(cli, "probe", { profile, ids: ["stale-dead"] })).toEqual([true]);
+
+	// Once writer.pid dies (socket EOF lagging), claim evicts ALL of writer's claims and prunes its listener.
+	alive.delete(writer.pid);
+	expect(await call(cli, "claim", { profile, key: sessionKey })).toBe(true);
+	expect(tunnelClosed).toBe(true);
+	expect(await call(cli, "owner", { profile, key: sessionKey })).toEqual({ pid: cli.pid, profile });
+	expect(await call(cli, "owner", { profile, key: pubKey })).toBeNull();
+	expect(await call(cli, "claim", { profile, key: pubKey })).toBe(true);
+
+	// Probe also clears dead-pid stale claims when not participating in an active move.
+	const probeDeadKey = "session:probe-dead";
+	alive.add(writer.pid);
+	expect(await call(writer, "claim", { profile, key: probeDeadKey })).toBe(true);
+	alive.delete(writer.pid);
+	expect(await call(cli, "probe", { profile, ids: ["probe-dead"] })).toEqual([false]);
+	expect(await call(cli, "owner", { profile, key: probeDeadKey })).toBeNull();
+
+	// Active move participants are NEVER evicted even if checkPidAlive returns false.
+	alive.add(writer.pid);
+	const moveKey = "session:move-protected";
+	const moveChan = (await call(writer, "listen", {})) as string;
+	const moveTunnel = new ListenerTunnel(writer);
+	await room.attach(moveTunnel, moveChan);
+	expect(
+		await call(writer, "claim", {
+			profile,
+			key: moveKey,
+			session: { id: "move-protected", file: "/old/journals/move-protected.jsonl", cwd: "/old" },
+		}),
+	).toBe(true);
+	const { token } = (await call(cli, "beginMove", { profile })) as { token: string };
+	const freezeDone = call(cli, "freeze", { token, ids: ["move-protected"] });
+	await call(writer, "ack", { id: (await moveTunnel.next("freeze")).id });
+	await freezeDone;
+	alive.delete(writer.pid);
+	expect(await call(cli, "probe", { profile, ids: ["move-protected"] })).toEqual([true]);
+	expect(await call(cli, "claim", { profile, key: moveKey })).toBe(false);
+	const endDone = call(cli, "endMove", { token });
+	await call(writer, "ack", { id: (await moveTunnel.next("thaw")).id });
+	await endDone;
+});

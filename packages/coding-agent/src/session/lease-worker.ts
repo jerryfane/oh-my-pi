@@ -22,6 +22,7 @@ let listener: DaemonTunnel | undefined;
 let lost = false;
 let closedByHost = false;
 let nextProbeAt = 0;
+let queue: Promise<void> = Promise.resolve();
 
 function closeTransport(): void {
 	const activeListener = listener;
@@ -80,7 +81,9 @@ function isTransientConnectedError(error: unknown): boolean {
 	);
 }
 
-async function call(request: LeaseRequest): Promise<boolean | boolean[] | null | undefined> {
+async function call(
+	request: LeaseRequest,
+): Promise<boolean | boolean[] | { pid: number; profile: string } | null | undefined> {
 	if (lost) throw new Error("Session lease daemon connection was lost");
 	if (!daemon) {
 		if (performance.now() < nextProbeAt) return null;
@@ -136,6 +139,20 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 	const result = await daemon.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
 	if (request.method === "release" || request.method === "updateOwner") return undefined;
 	if (request.method === "claim" && typeof result === "boolean") return result;
+	if (request.method === "owner") {
+		if (result === null) return null;
+		if (
+			typeof result === "object" &&
+			result !== null &&
+			"pid" in result &&
+			typeof result.pid === "number" &&
+			"profile" in result &&
+			typeof result.profile === "string"
+		) {
+			return { pid: result.pid, profile: result.profile };
+		}
+		throw new Error("Invalid daemon session lease owner reply");
+	}
 	if (
 		request.method === "probe" &&
 		Array.isArray(result) &&
@@ -146,22 +163,35 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 	throw new Error(`Invalid daemon session lease ${request.method} reply`);
 }
 
-async function request(message: LeaseRequest): Promise<void> {
-	let reply: LeaseReply;
+async function runCall(message: LeaseRequest): Promise<LeaseReply> {
 	try {
-		reply = { result: await call(message) };
+		return { result: await call(message) };
 	} catch (error) {
 		const transient = isTransientConnectedError(error);
 		const messageText = error instanceof Error ? error.message : String(error);
-		reply = transient ? { error: messageText, transient: true } : { error: messageText };
-		// A refused claim/probe grants nothing; a transport failure or daemon shutdown/restart
+		// A refused claim/probe/owner grants nothing; a transport failure or daemon shutdown/restart
 		// can leave an unanswered claim live until the connection is closed.
 		if (!(error instanceof DaemonRejectedError) || transient || message.method === "release") disconnect(error);
+		return transient ? { error: messageText, transient: true } : { error: messageText };
 	}
+}
+
+function enqueue(work: () => Promise<void>): void {
+	queue = queue.then(work, work);
+}
+
+async function request(message: LeaseRequest): Promise<void> {
+	const reply = await runCall(message);
 	if (closedByHost) return;
 	replies.postMessage(reply);
 	Atomics.add(state, 0, 1);
 	Atomics.notify(state, 0);
+}
+
+async function asyncRequest(id: string, message: LeaseRequest): Promise<void> {
+	const reply = await runCall(message);
+	if (closedByHost) return;
+	host.postMessage({ type: "asyncReply", id, reply } satisfies LeaseWorkerEvent);
 }
 
 function receive(data: unknown): void {
@@ -173,9 +203,15 @@ function receive(data: unknown): void {
 			process.env[DAEMON_DIR_ENV] = message.dir;
 			if (message.tcp) process.env[DAEMON_TCP_ENV] = message.tcp;
 			else delete process.env[DAEMON_TCP_ENV];
+			Atomics.store(state, 3, 1);
+			Atomics.notify(state, 3);
+			host.postMessage({ type: "ready" } satisfies LeaseWorkerEvent);
 			return;
 		case "request":
-			void request(message);
+			enqueue(() => request(message));
+			return;
+		case "asyncRequest":
+			enqueue(() => asyncRequest(message.id, message));
 			return;
 		case "close":
 			closedByHost = true;
