@@ -90,6 +90,7 @@ import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { hostCommandUrls, urlBacking } from "./bash-host-urls";
 import { bashInterception } from "./bash-interceptor";
+import { resolveBashOffload } from "./bash-offload";
 import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { invalidateGithubCacheForBashCommand, invalidateGithubCacheForBashResult } from "./gh-cache-invalidation";
@@ -2301,6 +2302,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			virtualCwd === undefined &&
 			invokedCommand === undefined,
 		);
+
+		if (!pty && !bridgeTerminalAvailable && virtualCwd === undefined && invokedCommand === undefined) {
+			const offload = resolveBashOffload({
+				command,
+				cwd: commandCwd,
+				settings: this.session.settings,
+				toolCommands,
+				env: { ...process.env, ...sessionEnv },
+				pty: false,
+				isService: false,
+				isVirtualCwd: false,
+			});
+			if (offload.offloaded) {
+				pendingNotices.push(offload.notice);
+				command = offload.command;
+			}
+		}
 
 		const autoBgManager = this.session.asyncJobManager;
 		// At the running-job cap, fall through to direct foreground execution
