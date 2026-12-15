@@ -42,11 +42,96 @@ export const TOPICS_CONTROL_PROTOCOL = 1;
 /** Shortest accepted secret; a weak token from a misconfigured host is refused. */
 export const MIN_TOKEN_LENGTH = 32;
 /** One request larger than this closes the connection. */
-const MAX_REQUEST_BYTES = 1024 * 1024;
+export const MAX_REQUEST_BYTES = 1024 * 1024;
 /** Unsent reply bytes beyond this close a client that stopped reading. */
 const MAX_PENDING_OUTPUT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_HELLO_TIMEOUT_MS = 5_000;
 const MAX_UNAUTHENTICATED_CONNECTIONS = 8;
+const LF = 0x0a;
+
+export type ControlFrameEvent =
+	| { readonly kind: "line"; readonly line: string }
+	| { readonly kind: "invalid-utf8" }
+	| { readonly kind: "too-large" };
+
+function concatBytes(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
+	if (chunks.length === 1) return chunks[0]!;
+	const out = new Uint8Array(totalBytes);
+	let offset = 0;
+	for (const chunk of chunks) {
+		out.set(chunk, offset);
+		offset += chunk.length;
+	}
+	return out;
+}
+
+/**
+ * Raw-byte newline (`0x0a`) frame decoder for the topics control socket.
+ * Enforces `maxBytes` on raw frame bytes before decoding UTF-8 strictly
+ * (`fatal: true`), so split multi-byte characters reassemble intact and
+ * invalid UTF-8 is rejected instead of replaced with U+FFFD.
+ */
+export class TopicsControlFramer {
+	readonly #maxBytes: number;
+	readonly #decoder = new TextDecoder("utf-8", { fatal: true });
+	#chunks: Uint8Array[] = [];
+	#bytes = 0;
+	#overflowed = false;
+
+	constructor(maxBytes: number = MAX_REQUEST_BYTES) {
+		this.#maxBytes = maxBytes;
+	}
+
+	push(chunk: Uint8Array): ControlFrameEvent[] {
+		if (this.#overflowed || chunk.length === 0) return [];
+		const events: ControlFrameEvent[] = [];
+		let start = 0;
+		while (start < chunk.length) {
+			const newline = chunk.indexOf(LF, start);
+			const end = newline === -1 ? chunk.length : newline;
+			const sliceLen = end - start;
+			if (this.#bytes + sliceLen > this.#maxBytes) {
+				this.#chunks = [];
+				this.#bytes = 0;
+				this.#overflowed = true;
+				events.push({ kind: "too-large" });
+				return events;
+			}
+			if (newline === -1) {
+				if (sliceLen > 0) {
+					// Copy out of the incoming socket buffer so later reads cannot alias these bytes.
+					this.#chunks.push(new Uint8Array(chunk.subarray(start, end)));
+					this.#bytes += sliceLen;
+				}
+				break;
+			}
+			let frameBytes: Uint8Array;
+			if (this.#chunks.length === 0) {
+				frameBytes = chunk.subarray(start, end);
+			} else {
+				if (sliceLen > 0) {
+					this.#chunks.push(chunk.subarray(start, end));
+					this.#bytes += sliceLen;
+				}
+				frameBytes = concatBytes(this.#chunks, this.#bytes);
+				this.#chunks = [];
+				this.#bytes = 0;
+			}
+			start = newline + 1;
+			if (frameBytes.length === 0) continue;
+			let text: string;
+			try {
+				text = this.#decoder.decode(frameBytes).trim();
+			} catch {
+				events.push({ kind: "invalid-utf8" });
+				continue;
+			}
+			if (!text) continue;
+			events.push({ kind: "line", line: text });
+		}
+		return events;
+	}
+}
 
 export interface TopicsControlOptions {
 	path: string;
@@ -58,7 +143,7 @@ export interface TopicsControlOptions {
 }
 
 interface ConnectionState {
-	buffer: string;
+	framer: TopicsControlFramer;
 	authenticated: boolean;
 	unsubscribe?: () => void;
 	/** Serializes this connection's commands so replies keep request order. */
@@ -67,6 +152,7 @@ interface ConnectionState {
 	pending: Buffer[];
 	pendingBytes: number;
 	helloTimer?: NodeJS.Timeout;
+	closing: boolean;
 	closed: boolean;
 }
 
@@ -94,15 +180,21 @@ function flush(socket: ControlSocket): void {
 	}
 }
 
+function endConnection(socket: ControlSocket, state: ConnectionState): void {
+	if (state.closing || state.closed) return;
+	state.closing = true;
+	socket.end();
+}
+
 function send(socket: ControlSocket, frame: object): void {
 	const state = socket.data;
-	if (state.closed) return;
+	if (state.closed || state.closing) return;
 	const bytes = Buffer.from(`${JSON.stringify(frame)}\n`);
 	state.pending.push(bytes);
 	state.pendingBytes += bytes.length;
 	if (state.pendingBytes > MAX_PENDING_OUTPUT_BYTES) {
 		logger.warn("topics control: closing a client that stopped reading");
-		socket.end();
+		endConnection(socket, state);
 		return;
 	}
 	flush(socket);
@@ -156,38 +248,45 @@ export async function startTopicsControl(options: TopicsControlOptions): Promise
 		socket: {
 			open(socket) {
 				const state: ConnectionState = {
-					buffer: "",
+					framer: new TopicsControlFramer(),
 					authenticated: false,
 					queue: Promise.resolve(),
 					pending: [],
 					pendingBytes: 0,
+					closing: false,
 					closed: false,
 				};
 				socket.data = state;
 				if (unauthenticated >= MAX_UNAUTHENTICATED_CONNECTIONS) {
 					state.closed = true;
+					state.closing = true;
 					socket.end();
 					return;
 				}
 				unauthenticated++;
 				state.helloTimer = setTimeout(() => {
-					if (!state.authenticated) socket.end();
+					if (!state.authenticated) endConnection(socket, state);
 				}, helloTimeoutMs);
 			},
 			data(socket, chunk) {
 				const state = socket.data;
-				if (state.closed) return;
-				state.buffer += chunk.toString("utf8");
-				if (state.buffer.length > MAX_REQUEST_BYTES) {
-					socket.end();
-					return;
-				}
-				let newline = state.buffer.indexOf("\n");
-				while (newline >= 0) {
-					const line = state.buffer.slice(0, newline).trim();
-					state.buffer = state.buffer.slice(newline + 1);
-					newline = state.buffer.indexOf("\n");
-					if (!line) continue;
+				if (state.closed || state.closing) return;
+				for (const event of state.framer.push(chunk)) {
+					if (event.kind === "too-large") {
+						endConnection(socket, state);
+						return;
+					}
+					if (event.kind === "invalid-utf8") {
+						state.queue = state.queue
+							.then(() => {
+								if (state.closed || state.closing) return;
+								send(socket, { type: "error", error: "Frame is not valid UTF-8." });
+								if (!state.authenticated) endConnection(socket, state);
+							})
+							.catch(error => logger.warn("topics control: command failed", { error: String(error) }));
+						continue;
+					}
+					const { line } = event;
 					state.queue = state.queue
 						.then(() =>
 							handleLine(socket, state, line, options, () => {
@@ -236,7 +335,7 @@ async function handleLine(
 	options: TopicsControlOptions,
 	onAuthenticated: () => void,
 ): Promise<void> {
-	if (state.closed) return;
+	if (state.closed || state.closing) return;
 	let frame: unknown;
 	try {
 		frame = JSON.parse(line);
@@ -245,7 +344,7 @@ async function handleLine(
 	}
 	if (typeof frame !== "object" || frame === null || !("type" in frame) || typeof frame.type !== "string") {
 		send(socket, { type: "error", error: "Frame must be a JSON object with a string `type`." });
-		if (!state.authenticated) socket.end();
+		if (!state.authenticated) endConnection(socket, state);
 		return;
 	}
 	const id = "id" in frame && typeof frame.id === "string" ? frame.id : undefined;
@@ -254,7 +353,7 @@ async function handleLine(
 		const token = "token" in frame && typeof frame.token === "string" ? frame.token : "";
 		if (frame.type !== "hello" || !constantTimeEqual(token, options.token)) {
 			send(socket, { type: "error", error: "Unauthorized." });
-			socket.end();
+			endConnection(socket, state);
 			return;
 		}
 		state.authenticated = true;
@@ -280,6 +379,7 @@ async function runAuthenticated(
 	options: TopicsControlOptions,
 ): Promise<void> {
 	const topics = await options.topics();
+	if (state.closed || state.closing) return;
 	if (!topics) {
 		send(socket, {
 			id,
