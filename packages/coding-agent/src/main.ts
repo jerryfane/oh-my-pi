@@ -125,6 +125,7 @@ import {
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
 import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
+import { SessionLeaseClaimError } from "./session/lease-client";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
@@ -2498,6 +2499,10 @@ export async function runRootCommand(
 		try {
 			createdSession = await createStartupSession();
 		} catch (error) {
+			if (error instanceof SessionLeaseClaimError) {
+				stopStartupWatchdog();
+				exitWithError(`Error: ${error.message}`);
+			}
 			if (!isInteractive || !autoResumed || !sessionManager || !(error instanceof SessionModelRestoreError)) {
 				if (isRpcMode(mode) && error instanceof SessionModelRestoreError) {
 					await writeRpcModelRestoreNotice(error.message);

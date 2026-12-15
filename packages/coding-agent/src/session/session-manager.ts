@@ -41,6 +41,7 @@ import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
+import { isTransientDaemonError } from "./lease-client";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
@@ -1679,6 +1680,44 @@ export class SessionManager {
 	}
 
 	/**
+	 * Claim this session's cross-process ownership lease asynchronously during startup,
+	 * waiting with bounded backoff across daemon load, restarts, and slow previous-holder
+	 * reaps. Returns `true` when this call acquired a new claim (so callers can roll it back
+	 * if startup fails later).
+	 */
+	async claimSessionForStartup(): Promise<boolean> {
+		const sessionId = this.#sessionId;
+		const sessionFile = this.#sessionFile;
+		if (!this.#persist || !sessionFile) return false;
+		const current = this.#sessionClaim;
+		if (current?.sessionId === sessionId && current.release) return false;
+		if (this.#storage.claimSessionAsync) {
+			SessionManager.#releaseClaimRef(current);
+			this.#sessionClaim = undefined;
+			const release = await this.#storage.claimSessionAsync(sessionId, sessionFile, {
+				managed: true,
+				draftCwd: this.#cwd,
+				draftDirectories: this.#additionalDirectories,
+			});
+			this.#sessionClaim = {
+				sessionId,
+				release: release ?? undefined,
+				refs: 1,
+			};
+			return release !== null;
+		}
+		if (!this.#storage.claimSession) return false;
+		this.#claimSession();
+		return Boolean(this.#sessionClaim?.release);
+	}
+
+	/** Release the current ownership claim (used to clean up if startup fails before the session runs). */
+	releaseSessionClaim(): void {
+		SessionManager.#giveUpClaim(this.#sessionClaim);
+		this.#sessionClaim = undefined;
+	}
+
+	/**
 	 * Whether another live omp process owns this session, claiming it first
 	 * when it is free. A non-owner never writes the session's file: its next
 	 * write moves this session to a sibling with a new id instead, so two
@@ -2552,7 +2591,20 @@ export class SessionManager {
 		// Cold/divergent: not on disk yet, in-memory entries diverged from the
 		// file, or another live process owns it → rewrite the whole file
 		// synchronously (to a sibling in the last case) and keep going.
-		if (!this.#fileIsCurrent || this.#rewriteRequired || this.#sessionOwnedElsewhere()) {
+		let shouldRewrite = !this.#fileIsCurrent || this.#rewriteRequired;
+		if (!shouldRewrite) {
+			try {
+				shouldRewrite = this.#sessionOwnedElsewhere();
+			} catch (err) {
+				// Stay fail-closed without crashing the caller (same contract as #rewriteSynchronously
+				// and #appendEntriesToWriter): latch the failure and retry full transcript on next write.
+				this.#fileIsCurrent = false;
+				this.#rewriteRequired = true;
+				this.#noteDiskFailure(err);
+				return;
+			}
+		}
+		if (shouldRewrite) {
 			this.#rewriteSynchronously();
 			return;
 		}
@@ -2768,7 +2820,15 @@ export class SessionManager {
 			this.#sessionFile =
 				forcedSessionFile ??
 				path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
-			this.#claimSession();
+			try {
+				this.#claimSession();
+			} catch (err) {
+				if (!isTransientDaemonError(err)) throw err;
+				logger.warn("Deferring initial session lease claim after transient daemon error", {
+					sessionId: this.#sessionId,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
 			this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
 		} else {
 			this.#sessionFile = undefined;

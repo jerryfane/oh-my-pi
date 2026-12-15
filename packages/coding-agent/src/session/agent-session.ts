@@ -5277,26 +5277,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
-		// Another live process owns the session, so this process wrote nothing to
-		// it (its first write would have moved it to a sibling it owns). Writing
-		// the marker would fork the conversation into an "open-elsewhere" copy
-		// just to say a reader exited, and any pending tool calls are the owner's.
-		if (this.sessionManager.isOwnedElsewhere()) return;
-		const kind: SessionExitData["kind"] =
-			reason === "dispose" || reason === postmortem.Reason.MANUAL
-				? "normal"
-				: reason === postmortem.Reason.UNCAUGHT_EXCEPTION || reason === postmortem.Reason.UNHANDLED_REJECTION
-					? "fatal"
-					: reason === postmortem.Reason.EXIT
-						? "process_exit"
-						: "signal";
-		const data: SessionExitData = {
-			reason,
-			kind,
-			recordedAt: new Date().toISOString(),
-		};
-		if (pendingToolCalls.length > 0) data.pendingToolCalls = pendingToolCalls;
 		try {
+			// Another live process owns the session, so this process wrote nothing to
+			// it (its first write would have moved it to a sibling it owns). Writing
+			// the marker would fork the conversation into an "open-elsewhere" copy
+			// just to say a reader exited, and any pending tool calls are the owner's.
+			if (this.sessionManager.isOwnedElsewhere()) return;
+			const kind: SessionExitData["kind"] =
+				reason === "dispose" || reason === postmortem.Reason.MANUAL
+					? "normal"
+					: reason === postmortem.Reason.UNCAUGHT_EXCEPTION || reason === postmortem.Reason.UNHANDLED_REJECTION
+						? "fatal"
+						: reason === postmortem.Reason.EXIT
+							? "process_exit"
+							: "signal";
+			const data: SessionExitData = {
+				reason,
+				kind,
+				recordedAt: new Date().toISOString(),
+			};
+			if (pendingToolCalls.length > 0) data.pendingToolCalls = pendingToolCalls;
 			this.sessionManager.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, data);
 			this.sessionManager.flushSync();
 			// Only pending tool calls or an abnormal teardown are noteworthy; a

@@ -1,7 +1,8 @@
 import * as path from "node:path";
-import { errorMessage, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, isPidAlive, isRecord, logger } from "@oh-my-pi/pi-utils";
 import {
 	type MoveControl,
+	PROJECT_MOVE_IN_PROGRESS_PREFIX,
 	type ProjectPathMove,
 	remapMovePath,
 	SESSION_LEASES_CAPABILITY,
@@ -9,6 +10,7 @@ import {
 	type SessionOwnerInfo,
 } from "../../session/move-control";
 import type { DaemonModule, ModuleClient, ModuleContext, ModuleOpen, ModuleTunnel, ModuleUnit } from "../module";
+import { daemonTcpAddress } from "../paths";
 import type { UnitPolicy } from "../protocol";
 
 const POLICY: UnitPolicy = { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "none" };
@@ -107,7 +109,10 @@ export class SessionLeasesModule implements DaemonModule {
 	readonly #listeners = new Map<string, Listener>();
 	readonly #invitations = new Map<string, Listener>();
 
-	constructor(private readonly ackTimeoutMs = ACK_TIMEOUT_MS) {}
+	constructor(
+		private readonly ackTimeoutMs = ACK_TIMEOUT_MS,
+		private readonly checkPidAlive?: (pid: number) => boolean,
+	) {}
 
 	/** An upgrade must not invalidate live journals' claims or thaw an in-progress project move. */
 	blocksUpgrade(): boolean {
@@ -195,6 +200,7 @@ export class SessionLeasesModule implements DaemonModule {
 			method === "claim" ||
 			method === "release" ||
 			method === "probe" ||
+			method === "owner" ||
 			method === "updateOwner"
 		) {
 			const { profile, key } = raw;
@@ -204,7 +210,14 @@ export class SessionLeasesModule implements DaemonModule {
 				if (!Array.isArray(raw.ids) || !raw.ids.every(id => typeof id === "string")) {
 					throw new Error("Invalid session ids");
 				}
-				return raw.ids.map(id => this.#claims.has(`session:${id}`) || this.#reservations.has(`session:${id}`));
+				return raw.ids.map(id => {
+					const sessionKey = `session:${id}`;
+					if (this.#reservations.has(sessionKey)) return true;
+					const existing = this.#claims.get(sessionKey);
+					if (!existing) return false;
+					if (this.#evictDeadLeaseOwner(existing)) return false;
+					return true;
+				});
 			}
 			if (method === "beginMove") {
 				if (fence) throw this.#fenceError(fence);
@@ -230,6 +243,9 @@ export class SessionLeasesModule implements DaemonModule {
 				throw new Error("Invalid session lease key");
 			}
 			const lease = this.#claims.get(key);
+			if (method === "owner") {
+				return lease ? { pid: lease.pid, profile: lease.profile } : null;
+			}
 			const reentrant = lease?.owner === owner && lease.profile === profile;
 			if (method === "release") {
 				if (reentrant && --lease.refs === 0) this.#claims.delete(key);
@@ -279,6 +295,8 @@ export class SessionLeasesModule implements DaemonModule {
 					lease.refs = 1;
 					if (raw.session) lease.session = raw.session;
 					this.#pruneIdleListener(previousOwner);
+				} else if (this.#evictDeadLeaseOwner(lease)) {
+					this.#claims.set(key, { owner, pid: client.pid, profile, refs: 1, holder, session: raw.session });
 				} else {
 					return false;
 				}
@@ -328,6 +346,17 @@ export class SessionLeasesModule implements DaemonModule {
 		}
 	}
 
+	#evictDeadLeaseOwner(lease: Lease): boolean {
+		if (!this.checkPidAlive || lease.pid <= 0 || this.checkPidAlive(lease.pid)) return false;
+		const deadOwner = lease.owner;
+		if (this.#isMoveParticipant(deadOwner)) return false;
+		for (const [claimKey, entry] of this.#claims) {
+			if (entry.owner === deadOwner) this.#claims.delete(claimKey);
+		}
+		this.#pruneIdleListener(deadOwner);
+		return true;
+	}
+
 	#isMoveParticipant(owner: string): boolean {
 		for (const move of this.#moves.values()) {
 			if (move.coordinator === owner || move.participants.has(owner)) return true;
@@ -360,7 +389,7 @@ export class SessionLeasesModule implements DaemonModule {
 				`Project move is indeterminate: inspect the incomplete move and paused writers for ${move.profile}`,
 			);
 		}
-		return new Error(`Another project move is in progress for ${move.profile}; retry after its writers thaw`);
+		return new Error(`${PROJECT_MOVE_IN_PROGRESS_PREFIX}${move.profile}; retry after its writers thaw`);
 	}
 
 	async #run(move: Move, operation: () => Promise<void>): Promise<void> {
@@ -557,4 +586,8 @@ export class SessionLeasesModule implements DaemonModule {
 	}
 }
 
-export const sessionLeasesModule = new SessionLeasesModule();
+// Only check OS PID liveness when serving local IPC (same PID namespace). Over OMP_DAEMON_TCP a
+// live client in another PID namespace (e.g. container on host network) would look dead.
+export const sessionLeasesModule = new SessionLeasesModule(ACK_TIMEOUT_MS, pid =>
+	daemonTcpAddress() ? true : isPidAlive(pid),
+);
