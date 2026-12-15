@@ -102,7 +102,12 @@ describe.skipIf(process.platform !== "linux")("ptree subreaper kill without a us
 				expect(reads).toBe(2);
 				expect(child.proc.signalCode).toBe(signalCode);
 				// procfs reports size 0, so read it with readFile rather than a sized Bun.file read.
-				const state = (await fs.readFile(`/proc/${command.pid}/stat`, "utf8")).split(") ")[1]?.[0];
+				// The fallback also terminates the supervised command group, so ENOENT/ESRCH means it already exited.
+				const stat = await fs.readFile(`/proc/${command.pid}/stat`, "utf8").catch((err: NodeJS.ErrnoException) => {
+					if (err.code === "ENOENT" || err.code === "ESRCH") return null;
+					throw err;
+				});
+				const state = stat?.split(") ")[1]?.[0];
 				expect(state, `command ${command.pid} left stopped`).not.toBe("T");
 			} finally {
 				command.killTree(9);

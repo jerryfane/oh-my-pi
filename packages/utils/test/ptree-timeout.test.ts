@@ -896,4 +896,121 @@ console.log("settled");
 			}
 		},
 	);
+
+	it.each([
+		["without descendantDrainMs", undefined],
+		["with descendantDrainMs", 150],
+	] as const)(
+		"stops a detached subreaper-supervised command on timeout fallback when Process.fromPid returns null (%s)",
+		async (_label, descendantDrainMs) => {
+			await withTempDir(async dir => {
+				const pidFile = path.join(dir, "cmd.pid");
+				const markerFile = path.join(dir, "survived.txt");
+				let cmdPid: number | undefined;
+				const fromPid = spyOn(Process, "fromPid").mockImplementation(() => null);
+				try {
+					const result = await exec(
+						[
+							"/bin/sh",
+							"-c",
+							`echo $$ > ${JSON.stringify(pidFile)}; sleep 0.55; echo survived > ${JSON.stringify(markerFile)}`,
+						],
+						{
+							detached: true,
+							subreaper: true,
+							descendantDrainMs,
+							timeout: 220,
+							allowAbort: true,
+							allowNonZero: true,
+						},
+					);
+					fromPid.mockRestore();
+					expect(result.exitError).toBeInstanceOf(TimeoutError);
+					const rawPid = await Bun.file(pidFile)
+						.text()
+						.catch(() => "");
+					cmdPid = Number.parseInt(rawPid.trim(), 10);
+					expect(cmdPid, "the supervised command must have started before timing out").toBeGreaterThan(1);
+					await Bun.sleep(650);
+					expect(await Bun.file(markerFile).exists(), "timed-out command kept running past timeout").toBe(false);
+					expect(await runningAfter(cmdPid, 500)).toBe(false);
+
+					// Normal valid commands under the same options still succeed cleanly, preserve stdin/stdout/stderr,
+					// and do not inherit the internal control fd.
+					const normal = await exec(
+						[
+							"/bin/sh",
+							"-c",
+							"body=$(cat); if [ -e /proc/$$/fd/3 ]; then printf leaked-fd3; else printf 'normal-ok:%s' \"$body\"; fi; printf err-ok >&2",
+						],
+						{
+							input: "stdin-ok",
+							detached: true,
+							subreaper: true,
+							descendantDrainMs,
+							stderr: "full",
+						},
+					);
+					expect(normal.ok).toBe(true);
+					expect(normal.exitCode).toBe(0);
+					expect(normal.stdout).toBe("normal-ok:stdin-ok");
+					expect(normal.stderr).toBe("err-ok");
+				} finally {
+					fromPid.mockRestore();
+					if (cmdPid && cmdPid > 1) {
+						try {
+							process.kill(-cmdPid, "SIGKILL");
+						} catch {}
+					}
+				}
+			});
+		},
+		30_000,
+	);
+
+	it("escalates graceful fallback kill to SIGKILL on a SIGTERM-ignoring supervised command and its group when Process.fromPid throws", async () => {
+		await withTempDir(async dir => {
+			const pidFile = path.join(dir, "cmd.pid");
+			const childPidFile = path.join(dir, "child.pid");
+			const markerFile = path.join(dir, "survived.txt");
+			let cmdPid: number | undefined;
+			let childPid: number | undefined;
+			const child = spawn(
+				[
+					"/bin/sh",
+					"-c",
+					`trap '' TERM; echo $$ > ${JSON.stringify(pidFile)}; (trap '' TERM; sleep 0.6; echo survived > ${JSON.stringify(markerFile)}) & echo $! > ${JSON.stringify(childPidFile)}; wait`,
+				],
+				{ detached: true, subreaper: true },
+			);
+			let fromPid: ReturnType<typeof spyOn> | undefined;
+			try {
+				cmdPid = await readPid(pidFile);
+				childPid = await readPid(childPidFile);
+				fromPid = spyOn(Process, "fromPid").mockImplementation(() => {
+					throw new Error("Value is not an instance of class `Process`");
+				});
+				child.kill(stopError(), 80);
+				const result = await child.wait({ allowAbort: true, allowNonZero: true });
+				fromPid.mockRestore();
+				expect(result.exitError).toBeInstanceOf(AbortError);
+				await Bun.sleep(700);
+				expect(await Bun.file(markerFile).exists()).toBe(false);
+				expect(await runningAfter(cmdPid, 500)).toBe(false);
+				expect(await runningAfter(childPid, 500)).toBe(false);
+			} finally {
+				fromPid?.mockRestore();
+				if (cmdPid && cmdPid > 1) {
+					try {
+						process.kill(-cmdPid, "SIGKILL");
+					} catch {}
+				}
+				if (childPid && childPid > 1) {
+					try {
+						process.kill(childPid, "SIGKILL");
+					} catch {}
+				}
+			}
+		});
+	}, 30_000);
 });
