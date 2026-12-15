@@ -125,6 +125,15 @@ export interface VibeOwnerScope {
 	parentSessionFile: string | null;
 }
 
+/** Exact process-local identity of one spawned worker instance in its owning scope. */
+export interface VibeWorkerIdentity {
+	scope: VibeOwnerScope;
+	token: string;
+}
+
+/** Spawn outcome carrying the exact worker identity for scoped, instance-checked cleanup. */
+export interface VibeSpawnResult extends VibeSpawnOutcome, VibeWorkerIdentity {}
+
 export interface VibeParentSession {
 	getAgentId?: () => string | null;
 	getSessionId?: () => string | null;
@@ -175,6 +184,8 @@ interface VibeTurn extends WorkerTurnOrigin {
 
 interface VibeRecord {
 	id: string;
+	/** Unique process-local instance token distinguishing this spawned/restored record from any replacement. */
+	readonly token: string;
 	cli: VibeCli;
 	ownerId: string;
 	parentSessionId: string;
@@ -409,6 +420,7 @@ export class VibeSessionRegistry {
 		};
 		this.#records.set(scopeKey(scope, record.id), {
 			id: record.id,
+			token: Snowflake.next(),
 			cli: record.cli ?? "fast",
 			ownerId: record.ownerId,
 			parentSessionId: scope.parentSessionId,
@@ -857,7 +869,9 @@ export class VibeSessionRegistry {
 		sessionStorage: SessionStorage | undefined,
 		expected?: AgentRef | null,
 		teardownDeadline?: number,
+		isStale?: () => boolean,
 	): Promise<void> {
+		if (isStale?.()) return;
 		const registry = AgentRegistry.global();
 		const existing = registry.get(id);
 		if (expected !== undefined && existing !== undefined && existing !== expected) return;
@@ -879,6 +893,7 @@ export class VibeSessionRegistry {
 		} else if (existing?.session) {
 			await existing.session.dispose();
 		}
+		if (isStale?.()) return;
 		const current = registry.get(id);
 		if (current && current !== existing) return;
 		if (current) registry.unregister(id, current);
@@ -895,12 +910,17 @@ export class VibeSessionRegistry {
 	}
 
 	/** Reconcile resumable and terminal workers from the persisted parent journal. */
-	async rehydrate(session: VibeParentSession): Promise<number> {
+	async rehydrate(session: VibeParentSession, options?: { isStale?: () => boolean }): Promise<number> {
+		if (options?.isStale?.()) return 0;
 		const sessionFile = session.getSessionFile();
 		const sessionManager = session.sessionManager;
 		if (!sessionFile || !sessionManager) return 0;
 		const sessionStorage = customSessionStorage(sessionManager.getStorage?.());
 		const scope = this.ownerScope(session);
+		const isStale = (): boolean =>
+			options?.isStale?.() === true ||
+			session.getSessionFile() !== sessionFile ||
+			(session.getSessionId?.() ?? scope.parentSessionId) !== scope.parentSessionId;
 		const allSpawns = new Map<string, VibeSpawnLifecycleEvent>();
 		const terminalIntents = new Map<string, VibeTombstoneReason>();
 		for (const entry of sessionManager.getEntries()) {
@@ -952,23 +972,36 @@ export class VibeSessionRegistry {
 		}
 
 		for (const id of terminalIntents.keys()) {
+			if (isStale()) return 0;
 			const spawn = allSpawns.get(id);
 			if (!spawn) continue;
 			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, sessionStorage, {
 				requireAgentMatch: false,
 			});
+			if (isStale()) return 0;
 			if (!childSessionFile) continue;
-			await this.#markTerminalRef(id, scope.ownerId, childSessionFile, sessionStorage);
+			await this.#markTerminalRef(
+				id,
+				scope.ownerId,
+				childSessionFile,
+				sessionStorage,
+				undefined,
+				undefined,
+				isStale,
+			);
+			if (isStale()) return 0;
 			this.#records.delete(scopeKey(scope, id));
 		}
 
 		let restored = 0;
 		for (const candidate of candidates.values()) {
+			if (isStale()) return restored;
 			const { spawn } = candidate;
 			const closed = candidate.tombstoneReason === "closed";
 			if ((candidate.tombstoneReason && !closed) || terminalIntents.has(spawn.id) || candidate.turnCount < 1)
 				continue;
 			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, sessionStorage);
+			if (isStale()) return restored;
 			if (!childSessionFile) continue;
 			const key = scopeKey(scope, spawn.id);
 			if (this.#records.has(key)) continue;
@@ -981,6 +1014,7 @@ export class VibeSessionRegistry {
 				(existing.status === "idle" || existing.status === "parked");
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
 			const { agent, modelOverride, modelRole } = this.#resolveWorker(session, spawn.cli);
+			if (isStale()) return restored;
 			if (!existing) {
 				AgentRegistry.global().register({
 					id: spawn.id,
@@ -995,6 +1029,7 @@ export class VibeSessionRegistry {
 			}
 			const record: VibeRecord = {
 				id: spawn.id,
+				token: Snowflake.next(),
 				cli: spawn.cli,
 				ownerId: scope.ownerId,
 				parentSessionId: scope.parentSessionId,
@@ -1039,7 +1074,7 @@ export class VibeSessionRegistry {
 	async spawn(
 		session: ToolSession,
 		args: { cli: VibeCli; name?: string; prompt: string; title?: string; seed?: VibeSeed },
-	): Promise<VibeSpawnOutcome> {
+	): Promise<VibeSpawnResult> {
 		throwIfStale(args.seed?.signal);
 		const scope = this.ownerScope(session);
 		return this.#withTerminationLock(scope, () => this.#spawnLocked(session, scope, args));
@@ -1049,7 +1084,7 @@ export class VibeSessionRegistry {
 		session: ToolSession,
 		scope: VibeOwnerScope,
 		args: { cli: VibeCli; name?: string; prompt: string; title?: string; seed?: VibeSeed },
-	): Promise<VibeSpawnOutcome> {
+	): Promise<VibeSpawnResult> {
 		if (this.#terminatedScopes.has(scopeKey(scope, ""))) {
 			throw new ToolError("Vibe mode has exited; enter Vibe mode again before spawning a worker.");
 		}
@@ -1072,8 +1107,10 @@ export class VibeSessionRegistry {
 			? path.resolve(parentSessionFile.slice(0, -6), childSessionName)
 			: undefined;
 		const createdAt = Date.now();
+		const token = Snowflake.next();
 		const record: VibeRecord = {
 			id,
+			token,
 			cli: args.cli,
 			ownerId: scope.ownerId,
 			parentSessionId: scope.parentSessionId,
@@ -1122,7 +1159,7 @@ export class VibeSessionRegistry {
 			this.#records.set(key, record);
 			const jobId = this.#registerTurnJob(session, manager, record, args.prompt, { first: true, seed: args.seed });
 			this.#emit(record, "spawned");
-			return { id, jobId };
+			return { id, jobId, scope: { ...scope }, token };
 		} catch (error) {
 			// Stale wins over a failed write. Unwritten, nothing of the worker exists; written, its record stays on the
 			// branch it was appended to, and nothing (no cleanup, no tombstone) goes into the one that replaced it.
@@ -1550,8 +1587,33 @@ export class VibeSessionRegistry {
 			});
 	}
 
-	/** Terminate one worker; a tombstone failure still tears it down before reconciliation and error delivery. */
-	async kill(session: ToolSession, id: string): Promise<VibeKillOutcome> {
+	/**
+	 * Terminate one worker; a tombstone failure still tears it down before reconciliation and error delivery.
+	 * When `identity` is provided, only that exact spawned worker instance in its original scope is killed:
+	 * if it was already suspended, removed, or replaced (for example after a parent session switch), this is a
+	 * no-op and never touches another session's worker sharing the same id.
+	 */
+	async kill(session: ToolSession, id: string, identity?: VibeWorkerIdentity): Promise<VibeKillOutcome> {
+		if (identity) {
+			const key = scopeKey(identity.scope, id.trim());
+			const target = this.#records.get(key);
+			if (!target || !matchesScope(target, identity.scope) || target.token !== identity.token || target.suspended) {
+				return { id, cancelledTurn: false };
+			}
+			return this.#withTerminationLock(identity.scope, () => {
+				const record = this.#records.get(key);
+				if (
+					!record ||
+					record !== target ||
+					!matchesScope(record, identity.scope) ||
+					record.token !== identity.token ||
+					record.suspended
+				) {
+					return Promise.resolve({ id, cancelledTurn: false });
+				}
+				return this.#killRecord(record, session.asyncJobManager, session, "explicit-kill");
+			});
+		}
 		const scope = this.ownerScope(session);
 		// As close: a worker that does not exist yet (its spawn still pending) is not found, now or once its spawn,
 		// which holds the lock, publishes it.
