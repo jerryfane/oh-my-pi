@@ -191,7 +191,18 @@ export function createTopicsHost(session: ToolSession, options: TopicsHostOption
 		const scope = registry.ownerScope(session);
 		return change.ownerId === scope.ownerId && change.parentSessionId === scope.parentSessionId;
 	};
-	const unroute = setIrcRoute(session, (message, bus) => routeTopicMessage(registry, session, message, bus));
+	const captureInboxSignal = inbox
+		? (): AbortSignal => {
+				try {
+					return inbox.capture().signal;
+				} catch {
+					return AbortSignal.abort();
+				}
+			}
+		: undefined;
+	const unroute = setIrcRoute(session, (message, bus) =>
+		routeTopicMessage(registry, session, message, bus, { captureInboxSignal }),
+	);
 	const suggestionListeners = new Set<(change: TopicChange) => void>();
 	/** Announce a suggestion change to the owner scope of the Inbox transcript it happened in. */
 	const emitSuggestion = (id: string, reason: SuggestionChange["reason"], { scope }: Admission): void => {
