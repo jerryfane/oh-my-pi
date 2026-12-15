@@ -7,6 +7,7 @@
  * - Convenience helpers: captureText / execText, AbortSignal, timeouts.
  */
 
+import * as fs from "node:fs";
 import * as os from "node:os";
 import { Process, type ProcessTerminateOptions } from "@oh-my-pi/pi-natives";
 import type { Spawn, Subprocess } from "bun";
@@ -19,6 +20,7 @@ type PipedSubprocess<In extends InMask = InMask> = Subprocess<In, "pipe", "pipe"
 const LINUX_SUBREAPER_COMMAND_ENV = "OMP_PTREE_SUBREAPER_COMMAND";
 const LINUX_SUBREAPER_BUN_BE_BUN_ENV = "OMP_PTREE_SUBREAPER_BUN_BE_BUN";
 const LINUX_SUBREAPER_DRAIN_MS_ENV = "OMP_PTREE_SUBREAPER_DRAIN_MS";
+const LINUX_SUBREAPER_PID_FD_ENV = "OMP_PTREE_SUBREAPER_PID_FD";
 const SUBREAPER_KILL_WINDOW_MS = 100;
 const SUBREAPER_KILL_POLL_MS = 5;
 /** Conservative per-arg / single-env-entry limit safely below Linux MAX_ARG_STRLEN (128 KiB). */
@@ -76,6 +78,10 @@ for (const soname of ${JSON.stringify(libcCandidates)}) {
 				args: [FFIType.i32, FFIType.i32],
 				returns: FFIType.i32,
 			},
+			fcntl: {
+				args: [FFIType.i32, FFIType.i32, FFIType.i32],
+				returns: FFIType.i32,
+			},
 		});
 		break;
 	} catch {}
@@ -90,15 +96,59 @@ const commandJson = Bun.env.${LINUX_SUBREAPER_COMMAND_ENV};
 if (!commandJson) throw new Error("missing supervised command");
 const callerBunBeBun = Bun.env.${LINUX_SUBREAPER_BUN_BE_BUN_ENV};
 const rawDrainMs = Bun.env.${LINUX_SUBREAPER_DRAIN_MS_ENV};
+const rawPidFd = Bun.env.${LINUX_SUBREAPER_PID_FD_ENV};
 delete Bun.env.${LINUX_SUBREAPER_COMMAND_ENV};
 delete Bun.env.${LINUX_SUBREAPER_BUN_BE_BUN_ENV};
 delete Bun.env.${LINUX_SUBREAPER_DRAIN_MS_ENV};
+delete Bun.env.${LINUX_SUBREAPER_PID_FD_ENV};
 if (callerBunBeBun === undefined) delete Bun.env.BUN_BE_BUN;
 else Bun.env.BUN_BE_BUN = callerBunBeBun;
 const parsedDrainMs = rawDrainMs !== undefined ? Number.parseInt(rawDrainMs, 10) : undefined;
 const drainMs = parsedDrainMs !== undefined && Number.isFinite(parsedDrainMs) && parsedDrainMs >= 0 ? parsedDrainMs : undefined;
+const parsedPidFd = rawPidFd !== undefined ? Number.parseInt(rawPidFd, 10) : undefined;
+let pidFd = parsedPidFd !== undefined && Number.isInteger(parsedPidFd) && parsedPidFd >= 3 ? parsedPidFd : undefined;
+if (pidFd !== undefined) {
+	try {
+		libc.symbols.fcntl(pidFd, 2, 1);
+	} catch {}
+}
 const command = JSON.parse(commandJson);
-const child = Bun.spawn(command, {
+let child;
+let stopping = false;
+const reportChildPid = () => {
+	if (pidFd === undefined || !child) return;
+	const fd = pidFd;
+	pidFd = undefined;
+	try {
+		fs.writeSync(fd, String(child.pid) + "\\n");
+	} catch {}
+	try {
+		fs.closeSync(fd);
+	} catch {}
+};
+const forwardSignal = (sig, sigNum) => {
+	stopping = true;
+	process.off(sig, signalHandlers[sig]);
+	reportChildPid();
+	if (child) {
+		try {
+			libc.symbols.kill(-child.pid, sigNum);
+		} catch {}
+	}
+	try {
+		libc.symbols.kill(process.pid, sigNum);
+	} catch {
+		process.exit(128 + sigNum);
+	}
+};
+const signalHandlers = {
+	SIGTERM: () => forwardSignal("SIGTERM", 15),
+	SIGINT: () => forwardSignal("SIGINT", 2),
+};
+process.on("SIGTERM", signalHandlers.SIGTERM);
+process.on("SIGINT", signalHandlers.SIGINT);
+if (stopping) process.exit(143);
+child = Bun.spawn(command, {
 	stdin: "inherit",
 	stdout: "pipe",
 	stderr: "pipe",
@@ -106,6 +156,7 @@ const child = Bun.spawn(command, {
 	windowsHide: true,
 	env: Bun.env,
 });
+reportChildPid();
 
 async function relay(stream, destination) {
 	const writer = destination.writer();
@@ -319,6 +370,11 @@ export class ChildProcess<In extends InMask = InMask> {
 	#terminateGroup: boolean;
 	#hardKillTree: boolean;
 	#descendantDrainMs?: number;
+	// Linux subreaper runs the supervised command detached in its own process group
+	// so post-exit drain can kill `-child.pid` without killing the subreaper itself.
+	// Tracking that PGID keeps the command reachable if native procfs/handle lookup fails.
+	#supervisedChildPid?: number;
+	#supervisedChildPidReady?: Promise<number | undefined>;
 	// Windows has no process groups. Retaining the root's native handle pins
 	// its PID after exit so killTree() can still enumerate its original children.
 	#windowsRootProcess?: Process;
@@ -329,10 +385,14 @@ export class ChildProcess<In extends InMask = InMask> {
 		terminateGroup = false,
 		hardKillTree = false,
 		descendantDrainMs?: number,
+		supervisedPidFd?: number,
 	) {
 		this.#terminateGroup = terminateGroup;
 		this.#hardKillTree = hardKillTree;
 		this.#descendantDrainMs = descendantDrainMs;
+		if (supervisedPidFd !== undefined) {
+			this.#supervisedChildPidReady = this.#readSupervisedChildPid(supervisedPidFd);
+		}
 		this.#windowsRootProcess = process.platform === "win32" ? (Process.fromPid(proc.pid) ?? undefined) : undefined;
 		if (retainFullStderr) this.#stderrChunks = [];
 		// Eagerly drain stderr into a truncated tail, retaining raw chunks only for explicit full capture.
@@ -501,25 +561,31 @@ export class ChildProcess<In extends InMask = InMask> {
 			return;
 		}
 		if (this.#hardKillTree && !this.#isRootExited()) {
+			const graceMs = gracefulMs === undefined ? 1000 : gracefulMs;
+			let isEscalated = graceMs < 0;
+			const { promise: escalated, resolve: resolveEscalated } = Promise.withResolvers<void>();
+			const escalate = () => {
+				if (isEscalated) return;
+				isEscalated = true;
+				resolveEscalated();
+			};
+			if (isEscalated) resolveEscalated();
 			let root: Process | null = null;
 			try {
 				root = Process.fromPid(this.proc.pid);
 			} catch {
-				// No usable native handle: the direct-signal fallback below still ends the subreaper.
+				// No usable native handle: the direct-signal fallback below ends both the subreaper and supervised command.
 			}
-			if (root) {
-				const { promise: escalated, resolve: escalate } = Promise.withResolvers<void>();
-				const graceMs = gracefulMs === undefined ? 1000 : gracefulMs;
-				if (graceMs < 0) escalate();
-				// A stop that fails part-way (a native handle that cannot be used)
-				// must not count as a finished termination: signal the subreaper directly.
-				const stop = this.#stopSubreaperTree(root, graceMs, escalated, gracefulSignal).catch(() =>
-					this.#signalChild(graceMs, gracefulSignal),
-				);
-				this.#subreaperStop = { escalate };
-				this.#terminating = stop;
-				return;
-			}
+			// A stop that cannot resolve a handle or fails part-way must not count as a finished
+			// termination: fall back to signaling the subreaper and its reported command group directly.
+			const stop = root
+				? this.#stopSubreaperTree(root, graceMs, escalated, gracefulSignal).catch(() =>
+						this.#signalChild(graceMs, gracefulSignal, escalated, () => isEscalated),
+					)
+				: this.#signalChild(graceMs, gracefulSignal, escalated, () => isEscalated);
+			this.#subreaperStop = { escalate };
+			this.#terminating = stop;
+			return;
 		}
 		if (
 			this.#isRootExited() &&
@@ -584,37 +650,156 @@ export class ChildProcess<In extends InMask = InMask> {
 		return this.#signalChild(gracefulMs);
 	}
 
-	/** Send `gracefulSignal` to the child (its group when it leads one), then SIGKILL if it or its group outlives `gracefulMs`. */
-	async #signalChild(gracefulMs: number, gracefulSignal: "SIGTERM" | "SIGINT" = "SIGTERM"): Promise<void> {
+	async #readSupervisedChildPid(fd: number): Promise<number | undefined> {
+		const reader = Bun.file(fd).stream().getReader();
+		const dec = new TextDecoder();
+		let raw = "";
+		try {
+			for (;;) {
+				const r = await reader.read();
+				if (r.done) break;
+				raw += dec.decode(r.value, { stream: true });
+				const nl = raw.indexOf("\n");
+				if (nl !== -1) {
+					raw = raw.slice(0, nl);
+					await reader.cancel().catch(() => {});
+					break;
+				}
+				if (raw.length > 64) {
+					await reader.cancel().catch(() => {});
+					break;
+				}
+			}
+			raw += dec.decode();
+		} catch {
+			// Pipe closed or unreadable before a PID was reported.
+		} finally {
+			reader.releaseLock();
+			try {
+				fs.closeSync(fd);
+			} catch {}
+		}
+		const parsed = Number.parseInt(raw.trim(), 10);
+		if (Number.isInteger(parsed) && parsed > 1) {
+			this.#supervisedChildPid = parsed;
+			return parsed;
+		}
+		return undefined;
+	}
+
+	async #awaitSupervisedChildPid(timeoutMs: number): Promise<number | undefined> {
+		if (this.#supervisedChildPid !== undefined || !this.#supervisedChildPidReady) {
+			return this.#supervisedChildPid;
+		}
+		if (timeoutMs <= 0) return this.#supervisedChildPid;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			return await Promise.race([
+				this.#supervisedChildPidReady,
+				new Promise<number | undefined>(resolve => {
+					timer = setTimeout(() => resolve(this.#supervisedChildPid), timeoutMs);
+					timer.unref?.();
+				}),
+			]);
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	}
+
+	/** Send `gracefulSignal` to the child (its group when it leads one, plus any subreaper-supervised command group), then SIGKILL if it or its group outlives `gracefulMs`. */
+	async #signalChild(
+		gracefulMs: number,
+		gracefulSignal: "SIGTERM" | "SIGINT" = "SIGTERM",
+		escalated?: Promise<void>,
+		checkEscalated?: () => boolean,
+	): Promise<void> {
 		const isGroup = this.#terminateGroup && process.platform !== "win32";
-		const signal = (name: NodeJS.Signals) => {
+		let supervisedPid = this.#supervisedChildPid;
+		const signalRoot = (name: NodeJS.Signals) => {
 			try {
 				if (isGroup) process.kill(-this.proc.pid, name);
 				else this.proc.kill(name);
 			} catch {}
 		};
-		const isGroupAlive = (): boolean => {
-			if (!isGroup) return !this.#isRootExited();
+		const signalSupervised = (name: NodeJS.Signals) => {
+			if (supervisedPid === undefined || process.platform === "win32") return;
 			try {
-				process.kill(-this.proc.pid, 0);
+				process.kill(-supervisedPid, name);
+			} catch {}
+		};
+		const signal = (name: NodeJS.Signals) => {
+			signalRoot(name);
+			signalSupervised(name);
+		};
+		const isProcessGroupAlive = (pgid: number): boolean => {
+			try {
+				process.kill(-pgid, 0);
 				return true;
 			} catch (err) {
 				return (err as NodeJS.ErrnoException)?.code === "EPERM";
 			}
 		};
-		if (gracefulMs >= 0) {
+		const isAnyGroupAlive = (): boolean => {
+			if (isGroup && isProcessGroupAlive(this.proc.pid)) return true;
+			if (supervisedPid !== undefined && process.platform !== "win32" && isProcessGroupAlive(supervisedPid)) {
+				return true;
+			}
+			return false;
+		};
+		if (gracefulMs >= 0 && !checkEscalated?.()) {
 			const deadline = Date.now() + gracefulMs;
 			signal(gracefulSignal);
-			await Promise.race([this.proc.exited, Bun.sleep(gracefulMs)]);
-			if (isGroup) {
-				while (isGroupAlive() && Date.now() < deadline) {
-					await Bun.sleep(Math.min(20, Math.max(1, deadline - Date.now())));
+			const { promise: graceOver, resolve: endGrace } = Promise.withResolvers<void>();
+			const graceTimer = setTimeout(endGrace, gracefulMs);
+			graceTimer.unref?.();
+			try {
+				await Promise.race(escalated ? [this.proc.exited, graceOver, escalated] : [this.proc.exited, graceOver]);
+			} finally {
+				clearTimeout(graceTimer);
+			}
+			if (supervisedPid === undefined && this.#supervisedChildPidReady) {
+				const remainingMs = Math.max(0, deadline - Date.now());
+				supervisedPid = await this.#awaitSupervisedChildPid(
+					this.#isRootExited() ? Math.max(remainingMs, 100) : remainingMs,
+				);
+				if (supervisedPid !== undefined && !checkEscalated?.()) {
+					signalSupervised(gracefulSignal);
+				}
+			}
+			if (isGroup || supervisedPid !== undefined) {
+				while (isAnyGroupAlive() && Date.now() < deadline && !checkEscalated?.()) {
+					const stepMs = Math.min(20, Math.max(1, deadline - Date.now()));
+					if (escalated) {
+						let stepTimer: ReturnType<typeof setTimeout> | undefined;
+						try {
+							await Promise.race([
+								escalated,
+								new Promise<void>(resolve => {
+									stepTimer = setTimeout(resolve, stepMs);
+									stepTimer.unref?.();
+								}),
+							]);
+						} finally {
+							if (stepTimer) clearTimeout(stepTimer);
+						}
+					} else {
+						await Bun.sleep(stepMs);
+					}
 				}
 			}
 		}
-		if (!this.#isRootExited() || isGroupAlive()) {
+		if (!this.#isRootExited() || isAnyGroupAlive()) {
 			signal("SIGKILL");
-			if (isGroup) this.#descendantsCleaned = true;
+			if (isGroup || supervisedPid !== undefined) this.#descendantsCleaned = true;
+		}
+		// If the subreaper already wrote child.pid to the control pipe before dying
+		// (and our async reader had not drained it yet), drain it now so the command group cannot escape.
+		if (supervisedPid === undefined && this.#supervisedChildPidReady) {
+			supervisedPid = await this.#awaitSupervisedChildPid(100);
+			if (supervisedPid !== undefined) {
+				signalSupervised("SIGKILL");
+				this.#descendantsCleaned = true;
+			}
 		}
 	}
 
@@ -1123,7 +1308,16 @@ function spawnInternal<In extends InMask = InMask>(
 	opts: ChildSpawnOptions<In> | undefined,
 	retainFullStderr: boolean,
 ): ChildProcess<In> {
-	const { timeout = -1, signal, stderr, detached, subreaper = false, descendantDrainMs, ...rest } = opts ?? {};
+	const {
+		timeout = -1,
+		signal,
+		stderr,
+		detached,
+		subreaper = false,
+		descendantDrainMs,
+		stdin = "ignore" as In,
+		...rest
+	} = opts ?? {};
 	const useSubreaper = subreaper && process.platform === "linux";
 	const normalizedDrainMs =
 		descendantDrainMs !== undefined && Number.isFinite(descendantDrainMs) && descendantDrainMs >= 0
@@ -1132,33 +1326,54 @@ function spawnInternal<In extends InMask = InMask>(
 	// Bun.spawn's own default is the startup environment, which misses values
 	// omp loads from its `.env` files into `Bun.env` afterwards.
 	const commandEnv = rest.env ?? Bun.env;
-	const child = Bun.spawn(useSubreaper ? [process.execPath, "-e", LINUX_SUBREAPER_SCRIPT] : cmd, {
-		stdin: "ignore",
-		stdout: "pipe",
-		stderr: "pipe",
-		windowsHide: true,
-		detached,
-		...rest,
-		env: useSubreaper
-			? {
-					...commandEnv,
-					BUN_BE_BUN: "1",
-					[LINUX_SUBREAPER_COMMAND_ENV]: JSON.stringify(cmd),
-					[LINUX_SUBREAPER_BUN_BE_BUN_ENV]: commandEnv.BUN_BE_BUN,
-					...(normalizedDrainMs !== undefined
-						? { [LINUX_SUBREAPER_DRAIN_MS_ENV]: String(normalizedDrainMs) }
-						: {}),
-				}
-			: commandEnv,
-	});
-	const cp = new ChildProcess(
-		child,
-		stderr === "full",
-		retainFullStderr,
-		detached === true,
-		useSubreaper,
-		normalizedDrainMs,
-	);
+	const child = (
+		useSubreaper
+			? Bun.spawn([process.execPath, "-e", LINUX_SUBREAPER_SCRIPT], {
+					windowsHide: true,
+					detached,
+					...rest,
+					stdio: [stdin, "pipe", "pipe", "pipe"],
+					env: {
+						...commandEnv,
+						BUN_BE_BUN: "1",
+						[LINUX_SUBREAPER_COMMAND_ENV]: JSON.stringify(cmd),
+						[LINUX_SUBREAPER_BUN_BE_BUN_ENV]: commandEnv.BUN_BE_BUN,
+						[LINUX_SUBREAPER_PID_FD_ENV]: "3",
+						...(normalizedDrainMs !== undefined
+							? { [LINUX_SUBREAPER_DRAIN_MS_ENV]: String(normalizedDrainMs) }
+							: {}),
+					},
+				})
+			: Bun.spawn(cmd, {
+					stdin,
+					stdout: "pipe",
+					stderr: "pipe",
+					windowsHide: true,
+					detached,
+					...rest,
+					env: commandEnv,
+				})
+	) as PipedSubprocess<In>;
+	const supervisedPidFd = useSubreaper && typeof child.stdio?.[3] === "number" ? child.stdio[3] : undefined;
+	let cp: ChildProcess<In>;
+	try {
+		cp = new ChildProcess(
+			child,
+			stderr === "full",
+			retainFullStderr,
+			detached === true,
+			useSubreaper,
+			normalizedDrainMs,
+			supervisedPidFd,
+		);
+	} catch (err) {
+		if (supervisedPidFd !== undefined) {
+			try {
+				fs.closeSync(supervisedPidFd);
+			} catch {}
+		}
+		throw err;
+	}
 	if (signal) cp.attachSignal(signal);
 	if (timeout > 0) cp.attachTimeout(timeout);
 	return cp;
