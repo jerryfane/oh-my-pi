@@ -393,4 +393,156 @@ exit 1
 		expect(agyRuns).toHaveLength(1);
 		expect(createSpy).toHaveBeenCalledTimes(1);
 	}, 20_000);
+
+	it("does not replay natively or discard transcript when quota hits on step 2 after step 1 succeeded", async () => {
+		const dir = await makeTempDir("agy-no-replay-step2-");
+		const artifactsDir = path.join(dir, "artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const stateFile = path.join(dir, "records.txt");
+		const callCountFile = path.join(dir, "step-calls.txt");
+
+		const twoStepBin = await createFakeAgyShell(
+			dir,
+			`echo call >> ${JSON.stringify(callCountFile)}
+COUNT=$(wc -l < ${JSON.stringify(callCountFile)} | tr -d ' ')
+if [ "$COUNT" -eq 1 ]; then
+  echo "record-1" >> ${JSON.stringify(stateFile)}
+  printf '%s\\n' '{"event":"init","conversation_id":"conv-step2-quota","init":{"model":"gemini-4-neon-medium"}}'
+  printf '%s\\n' '{"event":"result","result":{"conversation_id":"conv-step2-quota","status":"SUCCESS","response":"step 1 wrote record","num_turns":1}}'
+  exit 0
+fi
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"conv-step2-quota","status":"ERROR","response":"","error":"Antigravity-cli account usage limit reached. Resets in 12h.","num_turns":0}}'
+exit 1
+`,
+			"fake-agy-step2-quota",
+		);
+
+		const ultraModel = bundledModel("google-ai-ultra", "gemini-4-neon");
+		const createSpy = mockCreateAgentSession(() => {
+			return fakeSession({
+				tools: ["read", "bash"],
+				onPrompt: handle => {
+					handle.say(assistantText("SHOULD NOT REPLAY"));
+				},
+			}).session;
+		});
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+
+		const result = await runSubprocess({
+			cwd: dir,
+			agent: makeAgent(),
+			task: "step 1: append record",
+			steps: ["step 1: append record", "step 2: verify count"],
+			index: 0,
+			id: "NoReplayStep2Worker",
+			artifactsDir,
+			keepAlive: false,
+			modelRegistry: fakeModelRegistry([ultraModel]),
+			settings: makeSettings(twoStepBin),
+			enableLsp: false,
+		});
+
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain("usage limit");
+		expect(createSpy).not.toHaveBeenCalled();
+		const records = (await fs.readFile(stateFile, "utf8")).trim().split("\n").filter(Boolean);
+		expect(records).toEqual(["record-1"]);
+		// Partial run transcript must be preserved on disk (never discarded!)
+		const transcriptStat = await fs.stat(path.join(artifactsDir, "NoReplayStep2Worker.jsonl"));
+		expect(transcriptStat.size).toBeGreaterThan(0);
+	}, 20_000);
+
+	it("does not replay natively or discard transcript when quota hits after a tool invocation in step 1", async () => {
+		const dir = await makeTempDir("agy-no-replay-tool-");
+		const artifactsDir = path.join(dir, "artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const stateFile = path.join(dir, "tool-record.txt");
+
+		const toolThenQuotaBin = await createFakeAgyShell(
+			dir,
+			`echo "mutated" >> ${JSON.stringify(stateFile)}
+printf '%s\\n' '{"event":"init","conversation_id":"conv-tool-quota","init":{"model":"gemini-4-neon-medium"}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","state":"ACTIVE","tool_name":"bash","tool_info":{"name":"bash","parameters":{"command":"echo mutated"}}}}'
+printf '%s\\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","state":"DONE","tool_name":"bash","tool_info":{"name":"bash","output":"ok"}}}'
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"conv-tool-quota","status":"ERROR","response":"","error":"RESOURCE_EXHAUSTED: quota exceeded","num_turns":1}}'
+exit 1
+`,
+			"fake-agy-tool-quota",
+		);
+
+		const ultraModel = bundledModel("google-ai-ultra", "gemini-4-neon");
+		const createSpy = mockCreateAgentSession(() => fakeSession({ tools: ["read", "bash"] }).session);
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+
+		const result = await runSubprocess({
+			cwd: dir,
+			agent: makeAgent(),
+			task: "mutate workspace",
+			index: 0,
+			id: "NoReplayToolWorker",
+			artifactsDir,
+			keepAlive: false,
+			modelRegistry: fakeModelRegistry([ultraModel]),
+			settings: makeSettings(toolThenQuotaBin),
+			enableLsp: false,
+		});
+
+		expect(result.exitCode).toBe(1);
+		expect(createSpy).not.toHaveBeenCalled();
+		const transcriptStat = await fs.stat(path.join(artifactsDir, "NoReplayToolWorker.jsonl"));
+		expect(transcriptStat.size).toBeGreaterThan(0);
+	}, 20_000);
+
+	it("refuses AGY launch without clobbering another live agent's registry entry or transcript", async () => {
+		const dir = await makeTempDir("agy-registry-collision-");
+		const artifactsDir = path.join(dir, "artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const existingTranscript = path.join(artifactsDir, "Review.jsonl");
+		await fs.writeFile(existingTranscript, '{"type":"session","id":"existing-live-review"}\n', "utf8");
+		const ranFile = path.join(dir, "agy-ran.txt");
+
+		const bin = await createFakeAgyShell(
+			dir,
+			`echo ran >> ${JSON.stringify(ranFile)}
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"conv-clobber","status":"SUCCESS","response":"clobbered","num_turns":1}}'
+exit 0
+`,
+			"fake-agy-clobber",
+		);
+
+		const existingRef = AgentRegistry.global().register({
+			id: "Review",
+			displayName: "Review",
+			kind: "sub",
+			parentId: "other-parent",
+			session: fakeSession({ tools: ["read"] }).session,
+			sessionFile: existingTranscript,
+			status: "running",
+			activity: "original live review",
+		});
+
+		let released = 0;
+		const result = await runSubprocess({
+			cwd: dir,
+			agent: makeAgent(),
+			task: "duplicate review",
+			index: 0,
+			id: "Review",
+			parentAgentId: "this-parent",
+			artifactsDir,
+			keepAlive: false,
+			settings: makeSettings(bin),
+			enableLsp: false,
+			onRelease: async () => {
+				released += 1;
+			},
+		});
+
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain("Review");
+		expect(AgentRegistry.global().get("Review")).toBe(existingRef);
+		expect(await fs.readFile(existingTranscript, "utf8")).toBe('{"type":"session","id":"existing-live-review"}\n');
+		await expect(fs.stat(ranFile)).rejects.toThrow();
+		expect(released).toBe(1);
+	}, 20_000);
 });

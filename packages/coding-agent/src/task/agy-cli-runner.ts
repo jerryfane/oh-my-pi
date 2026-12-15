@@ -26,7 +26,12 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import { Settings } from "../config/settings";
 import { IrcBus } from "../irc/bus";
 import type { IrcMessage } from "../irc/irc-types";
-import { AgentLifecycleManager, type AgentReviver } from "../registry/agent-lifecycle";
+import {
+	AgentIdOwnedError,
+	AgentLifecycleManager,
+	type AgentReviver,
+	freeAgentIdForSpawn,
+} from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
@@ -432,21 +437,36 @@ export function resolveAgySubagentConfig(options: ExecutorOptions): AgySubagentC
 	if (options.launchSignal !== undefined) return undefined;
 	if (options.onFirstTurn !== undefined) return undefined;
 
-	const rawMapping: unknown = cfgTaskAgySubagents.get(settings);
-	if (!isRecord(rawMapping)) return undefined;
+	const operatorSettings = settings.grantAuthority();
+	const rawOperatorMapping: unknown = cfgTaskAgySubagents.get(operatorSettings);
+	if (!isRecord(rawOperatorMapping)) return undefined;
 	const agentName = options.agent.name;
-	const rawEntry = Object.hasOwn(rawMapping, agentName)
-		? rawMapping[agentName]
-		: Object.hasOwn(rawMapping, "*")
-			? rawMapping["*"]
+	const rawOperatorEntry = Object.hasOwn(rawOperatorMapping, agentName)
+		? rawOperatorMapping[agentName]
+		: Object.hasOwn(rawOperatorMapping, "*")
+			? rawOperatorMapping["*"]
 			: undefined;
-	const normalized = normalizeSelector(rawEntry);
-	if (!normalized) return undefined;
+	const normalizedOperator = normalizeSelector(rawOperatorEntry);
+	if (!normalizedOperator) return undefined;
 
-	const lower = normalized.toLowerCase();
-	if (DISABLED_VALUES.has(lower)) return undefined;
+	const operatorLower = normalizedOperator.toLowerCase();
+	if (DISABLED_VALUES.has(operatorLower)) return undefined;
 
-	const binary = resolveAgyBinaryPath(settings);
+	// A project config may narrow/disable AGY routing, never grant it or override binary/model.
+	const rawMergedMapping: unknown = cfgTaskAgySubagents.get(settings);
+	if (isRecord(rawMergedMapping)) {
+		const rawMergedEntry = Object.hasOwn(rawMergedMapping, agentName)
+			? rawMergedMapping[agentName]
+			: Object.hasOwn(rawMergedMapping, "*")
+				? rawMergedMapping["*"]
+				: undefined;
+		const normalizedMerged = normalizeSelector(rawMergedEntry);
+		if (normalizedMerged && DISABLED_VALUES.has(normalizedMerged.toLowerCase())) {
+			return undefined;
+		}
+	}
+
+	const binary = resolveAgyBinaryPath(operatorSettings);
 	if (!binary) {
 		logger.warn("task.agySubagents configured, but `agy` binary was not found; falling back to native OMP subagent", {
 			agent: agentName,
@@ -454,7 +474,7 @@ export function resolveAgySubagentConfig(options: ExecutorOptions): AgySubagentC
 		return undefined;
 	}
 
-	const model = DEFAULT_MODEL_VALUES.has(lower) ? undefined : normalized;
+	const model = DEFAULT_MODEL_VALUES.has(operatorLower) ? undefined : normalizedOperator;
 	return { binary, model };
 }
 
@@ -2099,6 +2119,7 @@ interface TurnSequenceInput {
 interface TurnSequenceSummary {
 	lastOutcome: StepRunOutcome;
 	runtimeExceeded: boolean;
+	mayHaveSideEffects: boolean;
 	completedRequests: number;
 	completedInputTokens: number;
 	completedOutputTokens: number;
@@ -2571,6 +2592,7 @@ class AgySessionController {
 	 */
 	async executeTurnSequence(input: TurnSequenceInput): Promise<TurnSequenceSummary> {
 		let runtimeExceeded = false;
+		let mayHaveSideEffects = false;
 		let completedRequests = 0;
 		let completedInputTokens = 0;
 		let completedOutputTokens = 0;
@@ -2591,6 +2613,7 @@ class AgySessionController {
 		const registry = AgentRegistry.global();
 
 		for (let i = 0; i < input.steps.length; i++) {
+			if (i > 0) mayHaveSideEffects = true;
 			const step = input.steps[i]!;
 			let currentTranscriptPrompt = step.transcriptPrompt;
 			let recordNextUserPrompt = true;
@@ -2654,6 +2677,7 @@ class AgySessionController {
 						input.transcript?.recordAgySession(cid);
 					},
 					onIntermediateTurnComplete: ({ prevResult, prevUsage, nextPrompt }) => {
+						mayHaveSideEffects = true;
 						const prevReply =
 							typeof prevResult?.response === "string" ? prevResult.response : pendingAssistantText;
 						let turnDurationMs = consumePendingTurnDurationMs();
@@ -2767,6 +2791,7 @@ class AgySessionController {
 									const intent = summarized.args ? `${toolName}: ${summarized.args}` : toolName;
 									const durationMs = consumePendingTurnDurationMs();
 									sawCompletedAgentResponse = false;
+									mayHaveSideEffects = true;
 									this.noteToolStart(callId);
 									if (input.activityRef) {
 										registry.setActivity(this.id, intent, input.activityRef);
@@ -2809,6 +2834,7 @@ class AgySessionController {
 										const intent = resolvedArgs ? `${resolvedName}: ${resolvedArgs}` : resolvedName;
 										const durationMs = consumePendingTurnDurationMs();
 										sawCompletedAgentResponse = false;
+										mayHaveSideEffects = true;
 										this.noteToolStart(callId);
 										input.transcript?.recordToolStart({
 											callId,
@@ -3024,6 +3050,7 @@ class AgySessionController {
 								? `${combinedPrompt}\n\n${step.jsonPromptInstruction}`
 								: combinedPrompt;
 						steerAttempt += 1;
+						mayHaveSideEffects = true;
 						continue;
 					}
 				}
@@ -3068,6 +3095,7 @@ class AgySessionController {
 		return {
 			lastOutcome,
 			runtimeExceeded,
+			mayHaveSideEffects,
 			completedRequests,
 			completedInputTokens,
 			completedOutputTokens,
@@ -3867,13 +3895,21 @@ function createAgyReviver(params: {
 	};
 }
 
+export interface AgyRetryDisposition {
+	readonly retryNatively: boolean;
+	readonly remainingRuntimeMs?: number;
+}
+
 export interface RunAgySubagentOptions {
 	/**
-	 * When true and the `agy` run fails with a retryable usage-limit/quota error (while not aborted),
-	 * unwind the temporary `agy` registry/transcript state and skip terminal failure emission and
-	 * `onRelease` so the caller can immediately retry natively on the same agent id.
+	 * When true and the `agy` run fails with a retryable usage-limit/quota error (while not aborted
+	 * and before any tool execution or completed step), unwind the temporary `agy` registry/transcript
+	 * state and skip terminal failure emission and `onRelease` so the caller can immediately retry
+	 * natively on the same agent id.
 	 */
 	suppressTerminalOnUsageLimit?: boolean;
+	/** Receives the single authoritative retry disposition computed by `runAgySubagent`. */
+	onRetryDisposition?: (disposition: AgyRetryDisposition) => void;
 }
 
 /**
@@ -3932,252 +3968,543 @@ export async function runAgySubagent(
 	}
 
 	const initialResolvedModel = formatResolvedAgyModel(config.model);
-	// Create the child transcript header on disk before announcing start so observers
-	// (e.g. Herdr Chat view) immediately see `has_transcript: true` and the resolved model.
-	const transcript = await AgyTranscriptWriter.create({
-		artifactsDir: options.artifactsDir,
-		id,
-		cwd: runCwd,
-		parentSession: options.sessionFile,
-		initialModel: initialResolvedModel,
-	});
-	const additionalDirs = worktree !== undefined ? undefined : options.additionalDirectories;
-	const controller = new AgySessionController({
-		id,
-		binary: config.binary,
-		model: config.model,
-		resolvedModel: initialResolvedModel,
-		cwd: runCwd,
-		additionalDirectories: additionalDirs,
-		artifactsDir: options.artifactsDir,
-		transcriptPath: transcript?.activePath,
-		parentId: options.parentAgentId,
-		maxRuntimeMs,
-		initialRunning: true,
-	});
-	const sessionHandle = new AgySessionHandle(controller);
 	const registry = AgentRegistry.global();
-	let registeredRef!: AgentRef;
-	let onReleaseTransferred = false;
-
-	const progress: AgentProgress = {
-		index,
-		id,
-		agent: agent.name,
-		agentSource: agent.source,
-		status: "running",
-		task,
-		assignment,
-		description: options.description,
-		recentTools: [],
-		recentOutput: [],
-		toolCount: 0,
-		requests: 0,
-		tokens: 0,
-		cost: 0,
-		durationMs: 0,
-		modelOverride,
-		modelRole,
-		resolvedModel: initialResolvedModel,
-		resolvedModelIdentity: initialResolvedModel,
+	const reservation = registry.reserveLaunch(id, options.launchReservation);
+	const ownedReservation = options.launchReservation === undefined ? reservation : undefined;
+	const refuseOwnedLaunch = async (): Promise<SingleResult> => {
+		if (ownedReservation !== undefined) {
+			registry.releaseLaunch(id, ownedReservation);
+		}
+		if (options.onRelease) {
+			try {
+				await options.onRelease();
+			} catch (err) {
+				logger.warn("agy refused launch onRelease callback failed", { id, error: formatErrorMessage(err) });
+			}
+		}
+		const ownedErr = new AgentIdOwnedError(id);
+		runnerOptions?.onRetryDisposition?.({ retryNatively: false });
+		return {
+			index,
+			id,
+			agent: agent.name,
+			agentSource: agent.source,
+			task,
+			assignment,
+			description: options.description,
+			exitCode: 1,
+			output: "",
+			stderr: ownedErr.message,
+			truncated: false,
+			durationMs: Date.now() - startTime,
+			tokens: 0,
+			requests: 0,
+			modelOverride,
+			modelRole,
+			resolvedModel: initialResolvedModel,
+			resolvedModelIdentity: initialResolvedModel,
+			error: ownedErr.message,
+		};
 	};
+	if (reservation === undefined || !(await freeAgentIdForSpawn(registry, id))) {
+		return refuseOwnedLaunch();
+	}
 
-	const updateResolvedModel = (rawModel: string | undefined) => {
-		if (!rawModel) return;
-		const display = formatResolvedAgyModel(rawModel);
-		progress.resolvedModel = display;
-		progress.resolvedModelIdentity = display;
-		controller.setResolvedModel(display);
-		transcript?.recordModelChange(display);
-	};
+	let releaseOwnedOnExit = ownedReservation !== undefined;
+	try {
+		// Create the child transcript header on disk only AFTER reserving `id` and confirming ownership,
+		// so a colliding launch never touches another live agent's `<id>.jsonl`.
+		const transcript = await AgyTranscriptWriter.create({
+			artifactsDir: options.artifactsDir,
+			id,
+			cwd: runCwd,
+			parentSession: options.sessionFile,
+			initialModel: initialResolvedModel,
+		});
+		const additionalDirs = worktree !== undefined ? undefined : options.additionalDirectories;
+		const controller = new AgySessionController({
+			id,
+			binary: config.binary,
+			model: config.model,
+			resolvedModel: initialResolvedModel,
+			cwd: runCwd,
+			additionalDirectories: additionalDirs,
+			artifactsDir: options.artifactsDir,
+			transcriptPath: transcript?.activePath,
+			parentId: options.parentAgentId,
+			maxRuntimeMs,
+			initialRunning: true,
+		});
+		const sessionHandle = new AgySessionHandle(controller);
+		let registeredRef!: AgentRef;
+		let refusedByCollision = false;
+		let onReleaseTransferred = false;
 
-	const progressReporter = createAgyProgressReporter({
-		id,
-		progress,
-		startTime,
-		onProgress,
-		emitFrame: snapshot => {
-			const activeSessionFile = transcript?.activePath;
+		const progress: AgentProgress = {
+			index,
+			id,
+			agent: agent.name,
+			agentSource: agent.source,
+			status: "running",
+			task,
+			assignment,
+			description: options.description,
+			recentTools: [],
+			recentOutput: [],
+			toolCount: 0,
+			requests: 0,
+			tokens: 0,
+			cost: 0,
+			durationMs: 0,
+			modelOverride,
+			modelRole,
+			resolvedModel: initialResolvedModel,
+			resolvedModelIdentity: initialResolvedModel,
+		};
+
+		const updateResolvedModel = (rawModel: string | undefined) => {
+			if (!rawModel) return;
+			const display = formatResolvedAgyModel(rawModel);
+			progress.resolvedModel = display;
+			progress.resolvedModelIdentity = display;
+			controller.setResolvedModel(display);
+			transcript?.recordModelChange(display);
+		};
+
+		const progressReporter = createAgyProgressReporter({
+			id,
+			progress,
+			startTime,
+			onProgress,
+			emitFrame: snapshot => {
+				const activeSessionFile = transcript?.activePath;
+				emitSubagentFrameSafely(
+					options.eventBus,
+					options.subagentEventBus,
+					TASK_SUBAGENT_PROGRESS_CHANNEL,
+					{
+						index,
+						agent: agent.name,
+						agentSource: agent.source,
+						task,
+						parentToolCallId: options.parentToolCallId,
+						detached: options.detached,
+						assignment,
+						...(activeSessionFile ? { sessionFile: activeSessionFile } : {}),
+						progress: snapshot,
+					},
+					{ id, status: snapshot.status },
+				);
+			},
+		});
+
+		const deadlineMs = maxRuntimeMs > 0 ? startTime + maxRuntimeMs : undefined;
+		let summary: TurnSequenceSummary = {
+			lastOutcome: {
+				exitCode: 1,
+				response: "",
+				responseIsAuthoritative: false,
+				usage: { requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+				durationMs: 0,
+				stderr: "",
+				aborted: false,
+				timedOut: false,
+			},
+			runtimeExceeded: false,
+			mayHaveSideEffects: false,
+			completedRequests: 0,
+			completedInputTokens: 0,
+			completedOutputTokens: 0,
+			completedCacheReadTokens: 0,
+			finalStepUnrecordedText: "",
+		};
+		let wasAborted = false;
+		let abortReason: string | undefined;
+		let exitCode = 1;
+		let error: string | undefined;
+		let structuredOutput: StructuredSubagentOutput | undefined;
+		let truncatedOutput = "";
+		let truncated = false;
+		let outputPath: string | undefined;
+		let outputMeta: { lineCount: number; charCount: number } | undefined;
+		let releaseWakeHold: (() => void) | undefined;
+		let willRetryNatively = false;
+		let remainingRuntimeMs: number | undefined;
+
+		// Reserve the controller's exclusive per-session turn lock BEFORE registering the live
+		// session in AgentRegistry, and hold it across startup parked-IRC drain, initial execution,
+		// atomic registry commit, artifact persistence, and `transcript.finish()` so no monitored
+		// follow-up (even one started synchronously on `registered`) can ever jump ahead of the
+		// initial turn or race into `<id>.jsonl` / `artifactsDir`.
+		await controller.runWithTurnLock(async () => {
+			const maybeRef = registry.registerIfAvailable(
+				{
+					id,
+					displayName: id,
+					kind: "sub",
+					parentId: options.parentAgentId,
+					parentSessionKey: options.parentSessionKey,
+					session: sessionHandle,
+					sessionFile: transcript?.activePath ?? null,
+					status: "running",
+					activity: options.description,
+				},
+				null,
+			);
+			if (!maybeRef) {
+				refusedByCollision = true;
+				controller.closeAdmission();
+				await transcript?.discard();
+				controller.setTranscriptPath(undefined);
+				return;
+			}
+			registeredRef = maybeRef;
+			const unsubRegistryAbort = registry.onChange(event => {
+				if (event.type === "status_changed" && event.ref === registeredRef && event.ref.status === "aborted") {
+					void controller.abort("Cancelled");
+				}
+			});
+			controller.addDisposer(unsubRegistryAbort);
+			if (registeredRef.status === "aborted") {
+				void controller.abort("Cancelled");
+			}
+			// Drain any IRC messages parked before this subagent started running.
+			const existingBus = IrcBus.existing();
+			for (let parked = existingBus?.take(id); parked; parked = existingBus?.take(id)) {
+				await sessionHandle.deliverIrcMessage(parked);
+			}
+
+			const combinedAbort = combineAbortSignals([signal, controller.abortSignal]);
+
+			// Emit lifecycle start event so OMP's Subagents (Alt+A) HUD registers the worker immediately.
+			const initialSessionFile = transcript?.activePath;
 			emitSubagentFrameSafely(
 				options.eventBus,
 				options.subagentEventBus,
-				TASK_SUBAGENT_PROGRESS_CHANNEL,
+				TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 				{
-					index,
+					id,
 					agent: agent.name,
-					agentSource: agent.source,
-					task,
 					parentToolCallId: options.parentToolCallId,
 					detached: options.detached,
-					assignment,
-					...(activeSessionFile ? { sessionFile: activeSessionFile } : {}),
-					progress: snapshot,
+					agentSource: agent.source,
+					description: options.description,
+					...(initialSessionFile ? { sessionFile: initialSessionFile } : {}),
+					status: "started" as const,
+					index,
 				},
-				{ id, status: snapshot.status },
+				{ id, status: "started" },
 			);
-		},
-	});
+			progressReporter.schedule(true);
 
-	const deadlineMs = maxRuntimeMs > 0 ? startTime + maxRuntimeMs : undefined;
-	let summary: TurnSequenceSummary = {
-		lastOutcome: {
-			exitCode: 1,
-			response: "",
-			responseIsAuthoritative: false,
-			usage: { requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
-			durationMs: 0,
-			stderr: "",
-			aborted: false,
-			timedOut: false,
-		},
-		runtimeExceeded: false,
-		completedRequests: 0,
-		completedInputTokens: 0,
-		completedOutputTokens: 0,
-		completedCacheReadTokens: 0,
-		finalStepUnrecordedText: "",
-	};
-	let wasAborted = false;
-	let abortReason: string | undefined;
-	let exitCode = 1;
-	let error: string | undefined;
-	let structuredOutput: StructuredSubagentOutput | undefined;
-	let truncatedOutput = "";
-	let truncated = false;
-	let outputPath: string | undefined;
-	let outputMeta: { lineCount: number; charCount: number } | undefined;
-	let releaseWakeHold: (() => void) | undefined;
-	let willRetryNatively = false;
-
-	// Reserve the controller's exclusive per-session turn lock BEFORE registering the live
-	// session in AgentRegistry, and hold it across startup parked-IRC drain, initial execution,
-	// atomic registry commit, artifact persistence, and `transcript.finish()` so no monitored
-	// follow-up (even one started synchronously on `registered`) can ever jump ahead of the
-	// initial turn or race into `<id>.jsonl` / `artifactsDir`.
-	await controller.runWithTurnLock(async () => {
-		registeredRef = registry.register({
-			id,
-			displayName: id,
-			kind: "sub",
-			parentId: options.parentAgentId,
-			parentSessionKey: options.parentSessionKey,
-			session: sessionHandle,
-			sessionFile: transcript?.activePath ?? null,
-			status: "running",
-			activity: options.description,
-		});
-		const unsubRegistryAbort = registry.onChange(event => {
-			if (event.type === "status_changed" && event.ref === registeredRef && event.ref.status === "aborted") {
-				void controller.abort("Cancelled");
+			try {
+				const { jsonSchemaStr, jsonPromptInstruction } = prepareOutputSchema(outputSchema);
+				const stepPrompts = options.steps && options.steps.length > 0 ? options.steps : [task];
+				const preparedSteps = stepPrompts.map((stepPrompt, i) => {
+					const isFinalStep = i === stepPrompts.length - 1;
+					const basePrompt = buildAgyPrompt(options, stepPrompt, i === 0);
+					return {
+						transcriptPrompt: stepPrompt,
+						promptText:
+							isFinalStep && jsonPromptInstruction ? `${basePrompt}\n\n${jsonPromptInstruction}` : basePrompt,
+						isFinalStep,
+						jsonSchema: isFinalStep ? jsonSchemaStr : undefined,
+						jsonPromptInstruction: isFinalStep ? jsonPromptInstruction : undefined,
+					};
+				});
+				summary = await controller.executeTurnSequence({
+					steps: preparedSteps,
+					abortSignal: combinedAbort.signal,
+					deadlineMs,
+					maxRuntimeMs,
+					transcript,
+					progress,
+					onScheduleProgress: flush => progressReporter.schedule(flush),
+					onToolResult: options.onToolResult,
+					onTextDelta: delta => progressReporter.appendText(delta),
+					onResolvedModel: updateResolvedModel,
+					activityRef: registeredRef,
+					callIdNamespace: "agy-call",
+				});
+			} catch (err) {
+				const message = formatErrorMessage(err);
+				summary = {
+					...summary,
+					lastOutcome: {
+						...summary.lastOutcome,
+						exitCode: 1,
+						error: summary.lastOutcome.error ?? message,
+						stderr: summary.lastOutcome.stderr || message,
+					},
+				};
+			} finally {
+				progressReporter.clearTimer();
+				combinedAbort.dispose();
 			}
-		});
-		controller.addDisposer(unsubRegistryAbort);
-		if (registeredRef.status === "aborted") {
-			void controller.abort("Cancelled");
-		}
-		// Drain any IRC messages parked before this subagent started running.
-		const existingBus = IrcBus.existing();
-		for (let parked = existingBus?.take(id); parked; parked = existingBus?.take(id)) {
-			await sessionHandle.deliverIrcMessage(parked);
-		}
 
-		const combinedAbort = combineAbortSignals([signal, controller.abortSignal]);
+			const { lastOutcome, runtimeExceeded, finalStepUnrecordedText, finalStepResidualUsage, finalStepDurationMs } =
+				summary;
 
-		// Emit lifecycle start event so OMP's Subagents (Alt+A) HUD registers the worker immediately.
-		const initialSessionFile = transcript?.activePath;
-		emitSubagentFrameSafely(
-			options.eventBus,
-			options.subagentEventBus,
-			TASK_SUBAGENT_LIFECYCLE_CHANNEL,
-			{
+			// Atomically commit the terminal registry transition BEFORE any async artifact/transcript I/O or
+			// terminal progress callbacks so RPC `cancel_subagent` can never succeed while the same run reports
+			// completion, and one-shot teardown can never falsely acknowledge new mid-job messages.
+			const refAtCommit = registry.get(id);
+			wasAborted =
+				runtimeExceeded ||
+				lastOutcome.aborted ||
+				Boolean(combinedAbort.signal.aborted) ||
+				registeredRef.status === "aborted";
+
+			abortReason = wasAborted
+				? runtimeExceeded
+					? `Subagent exceeded task.maxRuntimeMs (${maxRuntimeMs}ms)`
+					: (lastOutcome.abortReason ?? abortReasonOf(combinedAbort.signal, "Cancelled"))
+				: undefined;
+			exitCode = wasAborted ? 1 : lastOutcome.exitCode;
+			error = wasAborted ? (abortReason ?? lastOutcome.error) : lastOutcome.error;
+
+			let rawOutput = typeof lastOutcome.response === "string" ? lastOutcome.response : "";
+			const tailText = progressReporter.getTailText().trim();
+			if (wasAborted && !rawOutput.trim() && tailText.length > 0) {
+				const snippet = previewLine(tailText, 200);
+				rawOutput = `[cancelled after ${progress.requests} req, ${progress.tokens} tok — last activity: "${snippet}"]`;
+			}
+
+			const provisionalResult: SingleResult = {
+				index,
 				id,
 				agent: agent.name,
-				parentToolCallId: options.parentToolCallId,
-				detached: options.detached,
 				agentSource: agent.source,
-				description: options.description,
-				...(initialSessionFile ? { sessionFile: initialSessionFile } : {}),
-				status: "started" as const,
-				index,
-			},
-			{ id, status: "started" },
-		);
-		progressReporter.schedule(true);
-
-		try {
-			const { jsonSchemaStr, jsonPromptInstruction } = prepareOutputSchema(outputSchema);
-			const stepPrompts = options.steps && options.steps.length > 0 ? options.steps : [task];
-			const preparedSteps = stepPrompts.map((stepPrompt, i) => {
-				const isFinalStep = i === stepPrompts.length - 1;
-				const basePrompt = buildAgyPrompt(options, stepPrompt, i === 0);
-				return {
-					transcriptPrompt: stepPrompt,
-					promptText:
-						isFinalStep && jsonPromptInstruction ? `${basePrompt}\n\n${jsonPromptInstruction}` : basePrompt,
-					isFinalStep,
-					jsonSchema: isFinalStep ? jsonSchemaStr : undefined,
-					jsonPromptInstruction: isFinalStep ? jsonPromptInstruction : undefined,
-				};
-			});
-			summary = await controller.executeTurnSequence({
-				steps: preparedSteps,
-				abortSignal: combinedAbort.signal,
-				deadlineMs,
-				maxRuntimeMs,
-				transcript,
-				progress,
-				onScheduleProgress: flush => progressReporter.schedule(flush),
-				onToolResult: options.onToolResult,
-				onTextDelta: delta => progressReporter.appendText(delta),
-				onResolvedModel: updateResolvedModel,
-				activityRef: registeredRef,
-				callIdNamespace: "agy-call",
-			});
-		} catch (err) {
-			const message = formatErrorMessage(err);
-			summary = {
-				...summary,
-				lastOutcome: {
-					...summary.lastOutcome,
-					exitCode: 1,
-					error: summary.lastOutcome.error ?? message,
-					stderr: summary.lastOutcome.stderr || message,
-				},
+				task,
+				assignment,
+				description: progress.description,
+				exitCode,
+				output: rawOutput,
+				stderr: lastOutcome.stderr || error || "",
+				truncated: false,
+				durationMs: Date.now() - startTime,
+				tokens: progress.tokens,
+				requests: progress.requests,
+				modelOverride,
+				modelRole,
+				resolvedModel: progress.resolvedModel,
+				resolvedModelIdentity: progress.resolvedModelIdentity,
+				error,
+				...(wasAborted ? { aborted: true, abortReason } : {}),
 			};
+			remainingRuntimeMs = deadlineMs !== undefined ? Math.max(0, deadlineMs - Date.now()) : undefined;
+			willRetryNatively =
+				runnerOptions?.suppressTerminalOnUsageLimit === true &&
+				!signal?.aborted &&
+				!summary.mayHaveSideEffects &&
+				(remainingRuntimeMs === undefined || remainingRuntimeMs > 0) &&
+				isAgyUsageLimitFailure(provisionalResult);
+
+			const adoptConversationId =
+				!willRetryNatively &&
+				!wasAborted &&
+				options.keepAlive !== false &&
+				worktree === undefined &&
+				controller.conversationId !== undefined &&
+				refAtCommit === registeredRef
+					? controller.conversationId
+					: undefined;
+
+			if (adoptConversationId !== undefined) {
+				releaseWakeHold = controller.holdWakes();
+				if (controller.endActiveTurn(registeredRef)) {
+					AgentLifecycleManager.global().adopt(
+						id,
+						{
+							idleTtlMs: cfgTaskAgentIdleTtlMs.get(settings),
+							revive: createAgyReviver({
+								id,
+								binary: config.binary,
+								model: config.model,
+								resolvedModel: progress.resolvedModel ?? initialResolvedModel,
+								cwd: runCwd,
+								additionalDirectories: additionalDirs,
+								artifactsDir: options.artifactsDir,
+								getTranscriptPath: () => controller.transcriptPath,
+								parentId: options.parentAgentId,
+								maxRuntimeMs,
+								conversationId: adoptConversationId,
+							}),
+							onRelease: options.onRelease,
+						},
+						registeredRef,
+					);
+					onReleaseTransferred = true;
+					controller.promoteLatePendingToWakeTurns();
+				} else {
+					// An explicit cancel won the transition to `aborted`.
+					wasAborted = true;
+					releaseWakeHold();
+					releaseWakeHold = undefined;
+					controller.closeAdmission();
+				}
+			} else {
+				controller.closeAdmission();
+				if (!wasAborted && refAtCommit === registeredRef && registeredRef.status !== "aborted") {
+					registry.unregister(id, registeredRef);
+				} else if (registeredRef.status === "aborted") {
+					wasAborted = true;
+					willRetryNatively = false;
+				}
+			}
+
+			if (wasAborted) {
+				abortReason = runtimeExceeded
+					? `Subagent exceeded task.maxRuntimeMs (${maxRuntimeMs}ms)`
+					: (lastOutcome.abortReason ?? abortReasonOf(combinedAbort.signal, "Cancelled"));
+				exitCode = 1;
+				error = abortReason ?? lastOutcome.error;
+			}
+
+			truncatedOutput = rawOutput;
+			if (willRetryNatively) {
+				// Clean up the failed temporary agy transcript so the native retry can create a fresh `<id>.jsonl`.
+				await transcript?.discard();
+				controller.setTranscriptPath(undefined);
+				return;
+			}
+
+			try {
+				const structured = finalizeStructuredOutput({
+					outputSchema,
+					outputSchemaMode: options.outputSchemaMode,
+					outputSchemaSource: options.outputSchemaSource,
+					exitCode,
+					rawOutput,
+					parsedFromAgy: lastOutcome.structuredOutput,
+					error,
+				});
+				rawOutput = typeof structured.rawOutput === "string" ? structured.rawOutput : "";
+				exitCode = structured.exitCode;
+				error = structured.error;
+				structuredOutput = structured.structuredOutput;
+
+				const truncatedResult = truncateTail(rawOutput, {
+					maxBytes: MAX_OUTPUT_BYTES,
+					maxLines: MAX_OUTPUT_LINES,
+				});
+				truncatedOutput = truncatedResult.content;
+				truncated = Boolean(truncatedResult.truncated);
+
+				if (options.artifactsDir) {
+					const persisted = await persistSubagentOutputArtifacts({
+						artifactsDir: options.artifactsDir,
+						id,
+						rawOutput,
+						structuredOutput,
+					});
+					outputPath = persisted.outputPath;
+					outputMeta = persisted.outputMeta;
+				}
+			} catch (err) {
+				const message = formatErrorMessage(err);
+				exitCode = 1;
+				error = error ?? message;
+			}
+
+			progress.currentTool = undefined;
+			progress.currentToolArgs = undefined;
+			progress.currentToolArgsKey = undefined;
+			progress.currentToolStartMs = undefined;
+			progress.streaming = undefined;
+			progress.status = wasAborted ? "aborted" : exitCode === 0 ? "completed" : "failed";
+
+			// Flush final assistant turn and `session_exit` to `<id>.jsonl` before releasing the turn lock
+			// or queued wake turns so observers and subsequent follow-ups see a completely settled transcript.
+			const finalTranscriptText =
+				lastOutcome.responseIsAuthoritative || structuredOutput?.status === "valid"
+					? truncatedOutput
+					: truncateTail(finalStepUnrecordedText, { maxBytes: MAX_OUTPUT_BYTES, maxLines: MAX_OUTPUT_LINES })
+							.content;
+			await transcript?.finish({
+				status: progress.status,
+				text: finalTranscriptText,
+				errorMessage: error,
+				modelDisplay: progress.resolvedModel,
+				usage: finalStepResidualUsage,
+				durationMs: finalStepDurationMs,
+				// Keep the open descriptor pinned across one-shot `onRelease` so `fs.stat` vs
+				// `fstat` (`dev` + `ino`) stays immune to inode reuse if `onRelease` unlinks or
+				// replaces the transcript path before terminal publication.
+				keepOpen: !onReleaseTransferred,
+			});
+
+			const settledSessionFile = await transcript?.verifyLivePath();
+			controller.setTranscriptPath(settledSessionFile);
+			if (truncatedOutput) {
+				controller.recordAssistantMessage(truncatedOutput);
+			}
+		});
+
+		if (refusedByCollision) {
+			await transcript?.close().catch(() => {});
+			await sessionHandle.dispose();
+			releaseOwnedOnExit = false;
+			return refuseOwnedLaunch();
+		}
+
+		let finalSessionFile: string | undefined;
+		try {
+			if (!onReleaseTransferred) {
+				await sessionHandle.dispose();
+				if (registry.get(id) === registeredRef && registeredRef.status !== "aborted") {
+					registry.unregister(id, registeredRef);
+				}
+				if (options.onRelease && !willRetryNatively) {
+					try {
+						await options.onRelease();
+					} catch (err) {
+						logger.warn("agy onRelease callback failed", { id, error: formatErrorMessage(err) });
+					}
+				}
+			}
+			finalSessionFile = willRetryNatively ? undefined : await transcript?.verifyLivePath();
 		} finally {
-			progressReporter.clearTimer();
-			combinedAbort.dispose();
+			await transcript?.close().catch(() => {});
 		}
 
-		const { lastOutcome, runtimeExceeded, finalStepUnrecordedText, finalStepResidualUsage, finalStepDurationMs } =
-			summary;
+		const { lastOutcome, completedInputTokens, completedOutputTokens, completedCacheReadTokens } = summary;
+		controller.setTranscriptPath(finalSessionFile);
+		if (!willRetryNatively) {
+			progressReporter.schedule(true);
+			emitSubagentFrameSafely(
+				options.eventBus,
+				options.subagentEventBus,
+				TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+				{
+					id,
+					agent: agent.name,
+					parentToolCallId: options.parentToolCallId,
+					detached: options.detached,
+					agentSource: agent.source,
+					description: progress.description,
+					...(finalSessionFile ? { sessionFile: finalSessionFile } : {}),
+					status: progress.status,
+					index,
+				},
+				{ id, status: progress.status },
+			);
 
-		// Atomically commit the terminal registry transition BEFORE any async artifact/transcript I/O or
-		// terminal progress callbacks so RPC `cancel_subagent` can never succeed while the same run reports
-		// completion, and one-shot teardown can never falsely acknowledge new mid-job messages.
-		const refAtCommit = registry.get(id);
-		wasAborted =
-			runtimeExceeded ||
-			lastOutcome.aborted ||
-			Boolean(combinedAbort.signal.aborted) ||
-			registeredRef.status === "aborted";
-
-		abortReason = wasAborted
-			? runtimeExceeded
-				? `Subagent exceeded task.maxRuntimeMs (${maxRuntimeMs}ms)`
-				: (lastOutcome.abortReason ?? abortReasonOf(combinedAbort.signal, "Cancelled"))
-			: undefined;
-		exitCode = wasAborted ? 1 : lastOutcome.exitCode;
-		error = wasAborted ? (abortReason ?? lastOutcome.error) : lastOutcome.error;
-
-		let rawOutput = typeof lastOutcome.response === "string" ? lastOutcome.response : "";
-		const tailText = progressReporter.getTailText().trim();
-		if (wasAborted && !rawOutput.trim() && tailText.length > 0) {
-			const snippet = previewLine(tailText, 200);
-			rawOutput = `[cancelled after ${progress.requests} req, ${progress.tokens} tok — last activity: "${snippet}"]`;
+			invokeObserverSafely("agy setHistory failed", { id }, () => {
+				registry.setHistory(id, {
+					agent: agent.name,
+					modelRole,
+					resolvedModel: progress.resolvedModel,
+					...(outputPath ? { outputPath } : {}),
+				});
+			});
 		}
 
-		const provisionalResult: SingleResult = {
+		releaseWakeHold?.();
+		runnerOptions?.onRetryDisposition?.({ retryNatively: willRetryNatively, remainingRuntimeMs });
+
+		const durationMs = Date.now() - startTime;
+		return {
 			index,
 			id,
 			agent: agent.name,
@@ -4186,252 +4513,35 @@ export async function runAgySubagent(
 			assignment,
 			description: progress.description,
 			exitCode,
-			output: rawOutput,
+			output: truncatedOutput,
 			stderr: lastOutcome.stderr || error || "",
-			truncated: false,
-			durationMs: Date.now() - startTime,
+			truncated,
+			...(structuredOutput ? { structuredOutput } : {}),
+			durationMs,
 			tokens: progress.tokens,
 			requests: progress.requests,
+			contextTokens: progress.contextTokens,
+			contextWindow: progress.contextWindow,
 			modelOverride,
 			modelRole,
 			resolvedModel: progress.resolvedModel,
 			resolvedModelIdentity: progress.resolvedModelIdentity,
 			error,
 			...(wasAborted ? { aborted: true, abortReason } : {}),
-		};
-		willRetryNatively =
-			runnerOptions?.suppressTerminalOnUsageLimit === true &&
-			!signal?.aborted &&
-			isAgyUsageLimitFailure(provisionalResult);
-
-		const adoptConversationId =
-			!willRetryNatively &&
-			!wasAborted &&
-			options.keepAlive !== false &&
-			worktree === undefined &&
-			controller.conversationId !== undefined &&
-			refAtCommit === registeredRef
-				? controller.conversationId
-				: undefined;
-
-		if (adoptConversationId !== undefined) {
-			releaseWakeHold = controller.holdWakes();
-			if (controller.endActiveTurn(registeredRef)) {
-				AgentLifecycleManager.global().adopt(
-					id,
-					{
-						idleTtlMs: cfgTaskAgentIdleTtlMs.get(settings),
-						revive: createAgyReviver({
-							id,
-							binary: config.binary,
-							model: config.model,
-							resolvedModel: progress.resolvedModel ?? initialResolvedModel,
-							cwd: runCwd,
-							additionalDirectories: additionalDirs,
-							artifactsDir: options.artifactsDir,
-							getTranscriptPath: () => controller.transcriptPath,
-							parentId: options.parentAgentId,
-							maxRuntimeMs,
-							conversationId: adoptConversationId,
-						}),
-						onRelease: options.onRelease,
-					},
-					registeredRef,
-				);
-				onReleaseTransferred = true;
-				controller.promoteLatePendingToWakeTurns();
-			} else {
-				// An explicit cancel won the transition to `aborted`.
-				wasAborted = true;
-				releaseWakeHold();
-				releaseWakeHold = undefined;
-				controller.closeAdmission();
-			}
-		} else {
-			controller.closeAdmission();
-			if (!wasAborted && refAtCommit === registeredRef && registeredRef.status !== "aborted") {
-				registry.unregister(id, registeredRef);
-			} else if (registeredRef.status === "aborted") {
-				wasAborted = true;
-				willRetryNatively = false;
-			}
-		}
-
-		if (wasAborted) {
-			abortReason = runtimeExceeded
-				? `Subagent exceeded task.maxRuntimeMs (${maxRuntimeMs}ms)`
-				: (lastOutcome.abortReason ?? abortReasonOf(combinedAbort.signal, "Cancelled"));
-			exitCode = 1;
-			error = abortReason ?? lastOutcome.error;
-		}
-
-		truncatedOutput = rawOutput;
-		if (willRetryNatively) {
-			// Clean up the failed temporary agy transcript so the native retry can create a fresh `<id>.jsonl`.
-			await transcript?.discard();
-			controller.setTranscriptPath(undefined);
-			return;
-		}
-
-		try {
-			const structured = finalizeStructuredOutput({
-				outputSchema,
-				outputSchemaMode: options.outputSchemaMode,
-				outputSchemaSource: options.outputSchemaSource,
-				exitCode,
-				rawOutput,
-				parsedFromAgy: lastOutcome.structuredOutput,
-				error,
-			});
-			rawOutput = typeof structured.rawOutput === "string" ? structured.rawOutput : "";
-			exitCode = structured.exitCode;
-			error = structured.error;
-			structuredOutput = structured.structuredOutput;
-
-			const truncatedResult = truncateTail(rawOutput, {
-				maxBytes: MAX_OUTPUT_BYTES,
-				maxLines: MAX_OUTPUT_LINES,
-			});
-			truncatedOutput = truncatedResult.content;
-			truncated = Boolean(truncatedResult.truncated);
-
-			if (options.artifactsDir) {
-				const persisted = await persistSubagentOutputArtifacts({
-					artifactsDir: options.artifactsDir,
-					id,
-					rawOutput,
-					structuredOutput,
-				});
-				outputPath = persisted.outputPath;
-				outputMeta = persisted.outputMeta;
-			}
-		} catch (err) {
-			const message = formatErrorMessage(err);
-			exitCode = 1;
-			error = error ?? message;
-		}
-
-		progress.currentTool = undefined;
-		progress.currentToolArgs = undefined;
-		progress.currentToolArgsKey = undefined;
-		progress.currentToolStartMs = undefined;
-		progress.streaming = undefined;
-		progress.status = wasAborted ? "aborted" : exitCode === 0 ? "completed" : "failed";
-
-		// Flush final assistant turn and `session_exit` to `<id>.jsonl` before releasing the turn lock
-		// or queued wake turns so observers and subsequent follow-ups see a completely settled transcript.
-		const finalTranscriptText =
-			lastOutcome.responseIsAuthoritative || structuredOutput?.status === "valid"
-				? truncatedOutput
-				: truncateTail(finalStepUnrecordedText, { maxBytes: MAX_OUTPUT_BYTES, maxLines: MAX_OUTPUT_LINES }).content;
-		await transcript?.finish({
-			status: progress.status,
-			text: finalTranscriptText,
-			errorMessage: error,
-			modelDisplay: progress.resolvedModel,
-			usage: finalStepResidualUsage,
-			durationMs: finalStepDurationMs,
-			// Keep the open descriptor pinned across one-shot `onRelease` so `fs.stat` vs
-			// `fstat` (`dev` + `ino`) stays immune to inode reuse if `onRelease` unlinks or
-			// replaces the transcript path before terminal publication.
-			keepOpen: !onReleaseTransferred,
-		});
-
-		const settledSessionFile = await transcript?.verifyLivePath();
-		controller.setTranscriptPath(settledSessionFile);
-		if (truncatedOutput) {
-			controller.recordAssistantMessage(truncatedOutput);
-		}
-	});
-
-	let finalSessionFile: string | undefined;
-	try {
-		if (!onReleaseTransferred) {
-			await sessionHandle.dispose();
-			if (registry.get(id) === registeredRef && registeredRef.status !== "aborted") {
-				registry.unregister(id, registeredRef);
-			}
-			if (options.onRelease && !willRetryNatively) {
-				try {
-					await options.onRelease();
-				} catch (err) {
-					logger.warn("agy onRelease callback failed", { id, error: formatErrorMessage(err) });
-				}
-			}
-		}
-		finalSessionFile = willRetryNatively ? undefined : await transcript?.verifyLivePath();
-	} finally {
-		await transcript?.close().catch(() => {});
-	}
-
-	const { lastOutcome, completedInputTokens, completedOutputTokens, completedCacheReadTokens } = summary;
-	controller.setTranscriptPath(finalSessionFile);
-	if (!willRetryNatively) {
-		progressReporter.schedule(true);
-		emitSubagentFrameSafely(
-			options.eventBus,
-			options.subagentEventBus,
-			TASK_SUBAGENT_LIFECYCLE_CHANNEL,
-			{
-				id,
-				agent: agent.name,
-				parentToolCallId: options.parentToolCallId,
-				detached: options.detached,
-				agentSource: agent.source,
-				description: progress.description,
-				...(finalSessionFile ? { sessionFile: finalSessionFile } : {}),
-				status: progress.status,
-				index,
+			usage: {
+				input: completedInputTokens,
+				output: completedOutputTokens,
+				cacheRead: completedCacheReadTokens,
+				cacheWrite: 0,
+				totalTokens: completedInputTokens + completedOutputTokens + completedCacheReadTokens,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
-			{ id, status: progress.status },
-		);
-
-		invokeObserverSafely("agy setHistory failed", { id }, () => {
-			registry.setHistory(id, {
-				agent: agent.name,
-				modelRole,
-				resolvedModel: progress.resolvedModel,
-				...(outputPath ? { outputPath } : {}),
-			});
-		});
+			outputPath,
+			outputMeta,
+		};
+	} finally {
+		if (releaseOwnedOnExit && ownedReservation !== undefined) {
+			registry.releaseLaunch(id, ownedReservation);
+		}
 	}
-
-	releaseWakeHold?.();
-
-	const durationMs = Date.now() - startTime;
-	return {
-		index,
-		id,
-		agent: agent.name,
-		agentSource: agent.source,
-		task,
-		assignment,
-		description: progress.description,
-		exitCode,
-		output: truncatedOutput,
-		stderr: lastOutcome.stderr || error || "",
-		truncated,
-		...(structuredOutput ? { structuredOutput } : {}),
-		durationMs,
-		tokens: progress.tokens,
-		requests: progress.requests,
-		contextTokens: progress.contextTokens,
-		contextWindow: progress.contextWindow,
-		modelOverride,
-		modelRole,
-		resolvedModel: progress.resolvedModel,
-		resolvedModelIdentity: progress.resolvedModelIdentity,
-		error,
-		...(wasAborted ? { aborted: true, abortReason } : {}),
-		usage: {
-			input: completedInputTokens,
-			output: completedOutputTokens,
-			cacheRead: completedCacheReadTokens,
-			cacheWrite: 0,
-			totalTokens: completedInputTokens + completedOutputTokens + completedCacheReadTokens,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		outputPath,
-		outputMeta,
-	};
 }
