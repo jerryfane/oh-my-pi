@@ -190,6 +190,8 @@ interface VibeRecord {
 	title?: string;
 	/** Closed by the owner (topics): sends are refused until reopened; the conversation is kept. */
 	closed?: boolean;
+	/** True while `close()` is persisting the closed tombstone; guards concurrent sends, enqueues, and closes. */
+	closing?: boolean;
 	createdAt: number;
 	lastActivityAt: number;
 	/** One-line gist of the latest activity (intent, tool, or result preview). */
@@ -327,6 +329,20 @@ export class VibeSessionRegistry {
 		if (VibeSessionRegistry.#global) registries.push(VibeSessionRegistry.#global);
 		for (const registry of VibeSessionRegistry.#scoped.values()) registries.push(registry);
 		return registries;
+	}
+
+	/**
+	 * Whether a running `sub` child `ref` of `ownerId` belongs to a non-delivering
+	 * worker scope (such as owner-facing topics) without a live, non-aborted ask
+	 * from `ownerId`. Independent topic work must not hold an unrelated owner run open.
+	 */
+	static isIndependentWorkerFor(ownerId: string, ref: Pick<AgentRef, "id" | "sessionFile">): boolean {
+		for (const workerRegistry of VibeSessionRegistry.activeRegistries()) {
+			if (workerRegistry.policy.deliverResults) continue;
+			const holds = workerRegistry.holdsOwnerRunFor(ownerId, ref);
+			if (holds !== undefined) return !holds;
+		}
+		return false;
 	}
 
 	/** Reset the global registry. Test-only. */
@@ -686,6 +702,27 @@ export class VibeSessionRegistry {
 			if (record.ownerId === ownerId && record.state !== "dead") ids.push(record.id);
 		}
 		return ids;
+	}
+
+	/**
+	 * Whether a live worker matching `ref` in this registry should hold `ownerId`'s
+	 * run open, or `undefined` when `ref` does not belong to this registry.
+	 * Non-delivering scopes (`deliverResults === false`) hold `ownerId`'s run only
+	 * while an active turn or queued message carries a live, non-aborted ask from `ownerId`.
+	 */
+	holdsOwnerRunFor(ownerId: string, ref: Pick<AgentRef, "id" | "sessionFile">): boolean | undefined {
+		for (const record of this.#records.values()) {
+			if (record.state === "dead" || record.ownerId !== ownerId || record.id !== ref.id) continue;
+			if (record.childSessionFile && ref.sessionFile !== record.childSessionFile) continue;
+			if (this.policy.deliverResults) return true;
+			const hasLiveTurnAsk =
+				record.turn?.askers.some(asker => asker.from === ownerId && !asker.replySignal?.aborted) === true;
+			const hasLiveQueuedAsk = record.queue.some(
+				entry => !entry.note && entry.from === ownerId && entry.askId !== undefined && !entry.replySignal?.aborted,
+			);
+			return hasLiveTurnAsk || hasLiveQueuedAsk;
+		}
+		return undefined;
 	}
 
 	/** Async job ids of active or latest-settled turns belonging to `scope`. */
@@ -1132,6 +1169,9 @@ export class VibeSessionRegistry {
 		if (record.closed) {
 			throw new ToolError(`Topic "${record.id}" is closed. Reopen it before sending.`);
 		}
+		if (record.closing) {
+			throw new ToolError(`Topic "${record.id}" is closing.`);
+		}
 		if (!message) throw new ToolError("Message must not be empty.");
 		const registered = this.#registeredAgent(record);
 		if (AgentRegistry.global().get(record.id) && !registered) {
@@ -1166,11 +1206,12 @@ export class VibeSessionRegistry {
 
 	#view(record: VibeRecord): WorkerView {
 		const turn = record.turn;
-		const streaming = turn !== undefined && this.#registeredAgent(record)?.session?.isStreaming === true;
+		const streaming =
+			turn !== undefined && !turn.settling && this.#registeredAgent(record)?.session?.isStreaming === true;
 		return {
 			id: record.id,
 			ownerId: record.ownerId,
-			closed: record.closed === true,
+			closed: record.closed === true || record.closing === true,
 			turn: turn && { startedBy: turn.startedBy, askers: turn.askers, streaming },
 		};
 	}
@@ -1181,6 +1222,15 @@ export class VibeSessionRegistry {
 	 */
 	enqueue(session: ToolSession, id: string, entry: QueuedMessage): string | undefined {
 		const record = this.#record(this.ownerScope(session), id);
+		if (record.state === "dead") {
+			throw new ToolError(`Topic "${record.id}" no longer exists.`);
+		}
+		if (record.closed) {
+			throw new ToolError(`Topic "${record.id}" is closed; its owner has to reopen it first.`);
+		}
+		if (record.closing) {
+			throw new ToolError(`Topic "${record.id}" is closing.`);
+		}
 		if (!record.turn && !entry.note) {
 			const registered = this.#registeredAgent(record);
 			if (!registered || (registered.status !== "idle" && registered.status !== "parked")) {
@@ -1205,6 +1255,7 @@ export class VibeSessionRegistry {
 	 * batch queued.
 	 */
 	#startQueued(session: ToolSession, manager: AsyncJobManagerApi, record: VibeRecord): string | undefined {
+		if (record.turn || record.closed || record.closing || record.killed || record.suspended) return undefined;
 		if (!record.queue.some(entry => !entry.note)) return undefined;
 		let fromAgent: boolean | undefined;
 		let end = 0;
@@ -1258,21 +1309,29 @@ export class VibeSessionRegistry {
 		const record = this.#record(this.ownerScope(session), id);
 		if (record.state === "dead") throw new ToolError(`Topic "${record.id}" no longer exists.`);
 		if (record.closed) return;
+		if (record.closing) throw new ToolError(`Topic "${record.id}" is already closing.`);
 		if (record.turn) throw new ToolError(`Topic "${record.id}" is working; close it once its turn settles.`);
-		await this.#appendRequired(session, record, {
-			...this.#eventBase(record),
-			action: "tombstone",
-			reason: "closed",
-		});
-		record.closed = true;
-		record.queue.length = 0;
-		record.lastActivityAt = Date.now();
-		this.#emit(record, "closed");
+		record.closing = true;
+		try {
+			await this.#appendRequired(session, record, {
+				...this.#eventBase(record),
+				action: "tombstone",
+				reason: "closed",
+			});
+			if (record.killed || record.suspended) return;
+			record.closed = true;
+			record.queue.length = 0;
+			record.lastActivityAt = Date.now();
+			this.#emit(record, "closed");
+		} finally {
+			record.closing = false;
+		}
 	}
 
 	/** Reopen a closed worker; its next send continues the full conversation. */
 	async reopen(session: VibeParentSession, id: string): Promise<void> {
 		const record = this.#record(this.ownerScope(session), id);
+		if (record.closing) throw new ToolError(`Topic "${record.id}" is closing.`);
 		if (!record.closed) return;
 		await this.#appendRequired(session, record, {
 			...this.#eventBase(record),
@@ -1779,9 +1838,16 @@ export class VibeSessionRegistry {
 	): string {
 		const turnIndex = record.turnCount + 1;
 		const starters = (options.batch ?? []).filter(entry => entry.from !== undefined && !entry.note);
-		const askers = new Map<string, string>();
+		const askers = new Map<string, { messageId: string; replySignal?: AbortSignal }>();
 		for (const entry of starters) {
-			if (entry.askId && !askers.has(entry.from!)) askers.set(entry.from!, entry.askId);
+			if (!entry.askId) continue;
+			const existing = askers.get(entry.from!);
+			if (!existing || existing.replySignal?.aborted) {
+				askers.set(entry.from!, {
+					messageId: entry.askId,
+					...(entry.replySignal ? { replySignal: entry.replySignal } : {}),
+				});
+			}
 		}
 		const turn: VibeTurn = {
 			jobId: "",
@@ -1790,7 +1856,7 @@ export class VibeSessionRegistry {
 			trace: [],
 			toolCount: 0,
 			startedBy: [...new Set(starters.map(entry => entry.from!))],
-			askers: [...askers].map(([from, messageId]) => ({ from, messageId })),
+			askers: [...askers].map(([from, asker]) => ({ from, ...asker })),
 		};
 		const onProgress = (progress: AgentProgress): void => {
 			mergeTrace(turn, progress);
@@ -1884,7 +1950,9 @@ export class VibeSessionRegistry {
 					firstTurnError ??= reason;
 					record.lastActivity = firstLine(`turn failed: ${reason}`);
 					await this.#finishTurn(session, manager, record, ownJobId, signal);
-					await this.policy.onTurnSettled?.({ id: record.id, askers: turn.askers, error: reason });
+					if (!record.suspended) {
+						await this.policy.onTurnSettled?.({ id: record.id, askers: turn.askers, error: reason });
+					}
 					throw new VibeTurnError(
 						`[vibe:${record.id} cli=${record.cli} turn=${turnIndex}] turn failed: ${reason}`,
 					);
@@ -1892,7 +1960,12 @@ export class VibeSessionRegistry {
 					endFirstTurn(signal.aborted, firstTurnError);
 				}
 			},
-			{ id: `${record.id}-t${turnIndex}`, agentId: record.id, ownerId: record.ownerId },
+			{
+				id: `${record.id}-t${turnIndex}`,
+				agentId: record.id,
+				ownerId: record.ownerId,
+				...(!this.policy.deliverResults ? { holdsRun: false } : {}),
+			},
 		);
 		// A job the manager never ran, or whose failure it recorded on the job, still ends the first turn.
 		const settled = manager.getJob(jobId)?.promise;
@@ -1917,6 +1990,9 @@ export class VibeSessionRegistry {
 		settledJobId: string,
 		signal: AbortSignal,
 	): Promise<void> {
+		// Keep `record.turn` occupied (with `settling = true`) across all awaits so concurrent
+		// `send()`/`enqueue()` safely queue onto `record.queue` and `close()` is rejected while settling.
+		if (record.turn) record.turn.settling = true;
 		// A message injected as the run ended (a peer message, an advisor note) can leave the worker
 		// streaming a continuation; judged mid-stream, its `running` ref reads as unrecoverable (#16490).
 		const continuing = record.killed || record.suspended ? undefined : this.#registeredAgent(record);
@@ -1932,7 +2008,6 @@ export class VibeSessionRegistry {
 			});
 			try {
 				if (live.isStreaming) {
-					if (record.turn) record.turn.settling = true;
 					// Cancelled (kill, shutdown): judge the worker as it stands.
 					await untilAborted(signal, () => idle.promise).catch(() => undefined);
 				}
@@ -1942,42 +2017,66 @@ export class VibeSessionRegistry {
 			}
 		}
 		record.lastJobId = settledJobId;
-		record.turn = undefined;
-		record.live = undefined;
 		record.lastActivityAt = Date.now();
 		if (record.killed || record.suspended) {
+			record.turn = undefined;
+			record.live = undefined;
 			record.state = "dead";
 			return;
 		}
 		// Only an idle/parked ref with this parent's exact child file is resumable.
 		const registered = this.#registeredAgent(record);
-		record.state = registered && (registered.status === "idle" || registered.status === "parked") ? "idle" : "dead";
-		if (record.state === "dead") {
-			record.terminalPersisted = await this.#appendTombstone(session, record, "unrecoverable");
+		const resumable = Boolean(registered && (registered.status === "idle" || registered.status === "parked"));
+		if (!resumable) {
+			record.state = "dead";
+			try {
+				const persisted = await this.#appendTombstone(session, record, "unrecoverable");
+				if (persisted) record.terminalPersisted = true;
+			} finally {
+				record.turn = undefined;
+				record.live = undefined;
+			}
 			return;
 		}
-		const settledPersisted = await this.#appendLifecycleEvent(
-			session,
-			{
-				...this.#eventBase(record),
-				action: "turn-settled",
-				turn: record.turnCount,
-			},
-			record.parentSessionFile,
-		);
+		let settledPersisted: boolean;
+		try {
+			settledPersisted = await this.#appendLifecycleEvent(
+				session,
+				{
+					...this.#eventBase(record),
+					action: "turn-settled",
+					turn: record.turnCount,
+				},
+				record.parentSessionFile,
+			);
+		} catch (error) {
+			record.turn = undefined;
+			record.live = undefined;
+			record.state = record.killed || record.suspended ? "dead" : "idle";
+			throw error;
+		}
+		record.turn = undefined;
+		record.live = undefined;
+		if (record.killed || record.suspended) {
+			record.state = "dead";
+			return;
+		}
 		if (record.childSessionFile && !settledPersisted) {
 			record.state = "dead";
 			return;
 		}
+		record.state = "idle";
 		this.#emit(record, "turn-settled");
-		try {
-			this.#startQueued(session, manager, record);
-		} catch (error) {
-			// Leave the messages recoverable: a later vibe_send flushes again.
-			logger.warn("vibe: failed to start queued follow-up turn", {
-				id: record.id,
-				error: error instanceof Error ? error.message : String(error),
-			});
+		if (!record.turn && !record.closed && !record.closing) {
+			try {
+				this.#startQueued(session, manager, record);
+			} catch (error) {
+				// Leave the messages recoverable: a later vibe_send flushes again.
+				logger.warn("vibe: failed to start queued follow-up turn", {
+					id: record.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
 		}
 	}
 
@@ -2001,7 +2100,9 @@ export class VibeSessionRegistry {
 				: (result.lastIntent ?? result.output),
 		);
 		await this.#finishTurn(session, manager, record, settledJobId, signal);
-		await this.policy.onTurnSettled?.({ id: record.id, askers: turn.askers, result });
+		if (!record.suspended) {
+			await this.policy.onTurnSettled?.({ id: record.id, askers: turn.askers, result });
+		}
 
 		const traceLines = turn.trace.map(entry =>
 			firstLine(`${entry.tool}${entry.args ? `(${entry.args})` : ""}`, TRACE_LINE_MAX),
