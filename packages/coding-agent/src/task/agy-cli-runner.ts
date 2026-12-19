@@ -3858,6 +3858,11 @@ class AgySessionHandle implements AgentSessionHandle {
 		// Workpool items stay on native OMP; no-op here.
 	}
 
+	async reloadContext(_keepCache?: boolean): Promise<boolean> {
+		// The agy CLI owns its skills, commands and head; OMP has nothing to reload for it.
+		return false;
+	}
+
 	async dispose(_options?: AgentSessionDisposeOptions): Promise<void> {
 		await this.#controller.dispose();
 	}

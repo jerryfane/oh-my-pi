@@ -258,7 +258,9 @@ export class ToolCallLoopGuard {
 		if (emptyPoll) {
 			this.#noopPollCount++;
 			if (this.#noopPollCount >= this.#threshold) {
-				return this.#detection("repeated_tool_call", toolCalls[0]!, this.#noopPollCount, turn);
+				const call = toolCalls[0]!;
+				const canonicalArgs = JSON.stringify(canonicalizeToolCallValue(call.arguments));
+				return this.#detection("repeated_tool_call", call, canonicalArgs, this.#noopPollCount, turn);
 			}
 			return null;
 		}
