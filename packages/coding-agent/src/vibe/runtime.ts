@@ -39,7 +39,6 @@ import { SessionManager, SessionPersistenceIndeterminateError } from "../session
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, normalizeModelPatterns, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
-import { generateTaskName, sanitizeAgentId } from "../task/name-generator";
 import { AgentOutputManager } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
 import { type AgentDefinition, spawnDepthOf } from "../task/types";

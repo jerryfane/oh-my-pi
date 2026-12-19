@@ -5893,8 +5893,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			} = await awaitAbortable(
 				resolveSubagentStartModel({
 					modelPatterns,
-					parentActiveModelPattern: options.pinnedModel ? undefined : options.parentActiveModelPattern,
+					parentActiveModelPattern: options.parentActiveModelPattern,
 					parentActiveProvider: options.parentActiveProvider,
+					noParentFallback: !!options.pinnedModel,
 					exactOnly: !!options.perCallModelGrants,
 					modelRegistry,
 					settings,

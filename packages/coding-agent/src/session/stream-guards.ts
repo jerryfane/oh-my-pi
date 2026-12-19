@@ -13,7 +13,6 @@ import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 import { SettingsToolCallLoopGuard } from "./settings-tool-call-loop-guard";
 import {
-	readToolCallLoopGuardConfig,
 	renderToolCallLoopRedirect,
 	TOOL_CALL_LOOP_REDIRECT_TYPE,
 	toolCallLoopRedirectDetails,

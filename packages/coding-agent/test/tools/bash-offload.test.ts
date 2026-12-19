@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import type { BashOffloadRule } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -352,7 +352,15 @@ describe("resolveBashOffload", () => {
 describe.skipIf(process.platform === "win32")("BashTool & eval sh() end-to-end offload", () => {
 	const tmpDirs: string[] = [];
 
+	// BashTool and eval sh() load the global Settings; keep it in memory and drop it after each test, so no
+	// on-disk agent.db outlives this file in a shared bun process.
+	beforeEach(async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, cwd: os.tmpdir() });
+	});
+
 	afterEach(async () => {
+		resetSettingsForTest();
 		while (tmpDirs.length > 0) {
 			const dir = tmpDirs.pop()!;
 			await fs.rm(dir, { recursive: true, force: true });
