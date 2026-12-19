@@ -7401,7 +7401,6 @@ impl Command for SteerSubagentCommand {
 	}
 }
 
-/// Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.
 /// List the owner's topics (persistent workers), newest activity first, and the open topic suggestions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TopicsListCommand {}
@@ -7583,7 +7582,7 @@ impl Command for TopicsOrganiseCommand {
 	}
 }
 
-/// Start a live voice session bound to this session; returns the voice in use.
+/// Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LiveStartCommand {
 	#[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1315,6 +1315,7 @@ export interface WrappedProjects {
 	/** Requests and prompts by local month (12 entries each). */
 	requestsByMonth: number[];
 	promptsByMonth: number[];
+}
 
 // ============================================================================
 // Factory Efficiency Dashboard (/api/stats/efficiency)
