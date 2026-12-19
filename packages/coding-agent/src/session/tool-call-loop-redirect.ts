@@ -1,20 +1,8 @@
-import type {
-	RepeatedToolCallCycle,
-	RepeatedToolCallDetection,
-	ToolCallLoopGuardOptions,
-} from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
+import type { RepeatedToolCallCycle, RepeatedToolCallDetection } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { prompt } from "@oh-my-pi/pi-utils";
-import type { Settings } from "../config/settings";
 import cyclicToolCallLoopRedirectTemplate from "../prompts/system/cyclic-tool-call-loop-redirect.md" with { type: "text" };
 import toolCallLoopRedirectTemplate from "../prompts/system/tool-call-loop-redirect.md" with { type: "text" };
 import unresolvedToolCallLoopRedirectTemplate from "../prompts/system/unresolved-tool-call-loop-redirect.md" with { type: "text" };
-import { toolCommandCallName } from "../tools/tool-commands";
-import {
-	cfgModelToolCallLoopGuardEnabled,
-	cfgModelToolCallLoopGuardExemptTools,
-	cfgModelToolCallLoopGuardMaxCycleLength,
-	cfgModelToolCallLoopGuardThreshold,
-} from "./settings";
 
 export const TOOL_CALL_LOOP_REDIRECT_TYPE = "tool-call-loop-redirect";
 
@@ -26,32 +14,6 @@ export interface ToolCallLoopRedirectDetails {
 	cycle?: RepeatedToolCallCycle;
 	argumentsSummary: string;
 	resultSummary: string;
-}
-
-/** Normalized `model.toolCallLoopGuard.*` options and cache key shared by primary and advisor guards. */
-export interface ResolvedToolCallLoopGuardConfig {
-	readonly options: ToolCallLoopGuardOptions;
-	readonly key: string;
-}
-
-export function readToolCallLoopGuardConfig(settings: Settings): ResolvedToolCallLoopGuardConfig | undefined {
-	if (cfgModelToolCallLoopGuardEnabled.get(settings) !== true) {
-		return undefined;
-	}
-	const threshold = cfgModelToolCallLoopGuardThreshold.get(settings);
-	const maxCycleLength = cfgModelToolCallLoopGuardMaxCycleLength.get(settings);
-	const exemptTools = cfgModelToolCallLoopGuardExemptTools
-		.get(settings)
-		.filter((tool): tool is string => typeof tool === "string" && tool.length > 0);
-	return {
-		options: {
-			threshold,
-			maxCycleLength,
-			exemptTools,
-			exemptionAlias: toolCommandCallName,
-		},
-		key: `${threshold}:${maxCycleLength}:${JSON.stringify(exemptTools)}`,
-	};
 }
 
 /**

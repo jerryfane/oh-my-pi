@@ -13,6 +13,11 @@ export interface SubagentStartModelOptions {
 	modelPatterns: string[];
 	parentActiveModelPattern?: string;
 	parentActiveProvider?: string;
+	/**
+	 * The agent is pinned to its own model (a user tag): the parent's model is never its fallback, though it
+	 * still names the provider offline mode pins to.
+	 */
+	noParentFallback?: boolean;
 	/** Exact selectors only (per-call model grants). */
 	exactOnly: boolean;
 	modelRegistry: ModelRegistry;
@@ -39,7 +44,7 @@ export async function resolveSubagentStartModel(options: SubagentStartModelOptio
 	const allowedProvider = offlineProvider(options);
 	const resolution = await resolveModelOverrideWithAuthFallback(
 		options.modelPatterns,
-		options.parentActiveModelPattern,
+		options.noParentFallback ? undefined : options.parentActiveModelPattern,
 		options.modelRegistry,
 		options.settings,
 		options.id,
