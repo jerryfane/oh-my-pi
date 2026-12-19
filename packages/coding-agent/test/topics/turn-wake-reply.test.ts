@@ -165,7 +165,11 @@ describe("topics turn-ownership, wake, and reply lifecycle", () => {
 			agent,
 			sessionManager,
 			settings,
-			modelRegistry: { getApiKey: async () => "test-key", getAvailable: () => [mock] } as never,
+			modelRegistry: {
+				getApiKey: async () => "test-key",
+				getAvailable: () => [mock],
+				find: (provider: string, id: string) => (provider === mock.provider && id === mock.id ? mock : undefined),
+			} as never,
 			asyncJobManager: manager,
 			agentRegistry: AgentRegistry.global(),
 			agentId: MAIN_AGENT_ID,
