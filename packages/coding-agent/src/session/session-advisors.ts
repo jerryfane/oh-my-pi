@@ -43,6 +43,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
+import { waitForUsageResetOrCredential, watchUsableCredentialChanges } from "./usage-reset-wait";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import type { ExtensionAgentIdentity } from "../extensibility/extensions/types";
 import {
@@ -2498,58 +2499,41 @@ export class SessionAdvisors {
 		const auth = this.#host.modelRegistry.authStorage;
 		const { provider, id: modelId } = advisor.agent.requireModel();
 		const sessionId = advisor.providerSessionId;
-		let previous = new Map(
-			auth.limits.credentialBlocks(provider, sessionId, modelId).map(block => [block.credentialId, block]),
-		);
-		let timer: NodeJS.Timeout | undefined;
-		let queued = false;
+		let deadlineTimer: NodeJS.Timeout | undefined;
 		let stopped = false;
-		const check = (): void => {
-			queued = false;
-			if (stopped) return;
-			clearTimeout(timer);
-			try {
-				const current = auth.limits.credentialBlocks(provider, sessionId, modelId);
-				const now = Date.now();
+
+		const stopWatcher = watchUsableCredentialChanges({
+			authStorage: auth,
+			provider,
+			sessionId,
+			modelId,
+			allowProviderTimedExpiry: true,
+			onWake: () => {
+				clearTimeout(deadlineTimer);
+				this.#resetRecoveryBudgets(advisor);
+				resume();
+			},
+			onUnchanged: (snapshot, nowMs, recheck) => {
+				clearTimeout(deadlineTimer);
+				if (stopped) return;
 				let nextDeadline = Infinity;
-				for (const block of current) {
-					if (block.blockedUntilMs === undefined) {
-						const prior = previous.get(block.credentialId);
-						// A guessed backoff expiring is not evidence of restored quota,
-						// even if an unrelated auth change happens to arrive afterward.
-						if (
-							prior === undefined ||
-							(prior.blockedUntilMs !== undefined && (prior.providerTimed || prior.blockedUntilMs > now))
-						) {
-							this.#resetRecoveryBudgets(advisor);
-							resume();
-							return;
-						}
-					} else if (block.providerTimed) {
+				for (const block of snapshot.blocks.values()) {
+					if (block.blockedUntilMs !== undefined && block.providerTimed) {
 						nextDeadline = Math.min(nextDeadline, block.blockedUntilMs);
 					}
 				}
-				previous = new Map(current.map(block => [block.credentialId, block]));
 				if (Number.isFinite(nextDeadline)) {
-					timer = setTimeout(check, Math.min(MAX_ADVISOR_QUOTA_TIMER_MS, Math.max(1, nextDeadline - now))).unref();
+					deadlineTimer = setTimeout(
+						recheck,
+						Math.min(MAX_ADVISOR_QUOTA_TIMER_MS, Math.max(1, nextDeadline - nowMs)),
+					).unref();
 				}
-			} catch (err) {
-				logger.debug("advisor credential recovery check failed", { err: String(err) });
-			}
-		};
-		const scheduleCheck = (): void => {
-			// Pool notifications precede some local mutations' final bookkeeping.
-			// Defer the read and coalesce changes to credentials and their blocks.
-			if (queued || stopped) return;
-			queued = true;
-			queueMicrotask(check);
-		};
-		const unsubscribe = auth.credentials.onGeneration(scheduleCheck);
-		scheduleCheck();
+			},
+		});
 		return () => {
 			stopped = true;
-			unsubscribe();
-			clearTimeout(timer);
+			clearTimeout(deadlineTimer);
+			stopWatcher();
 		};
 	}
 
@@ -2603,10 +2587,27 @@ export class SessionAdvisors {
 			waitMs,
 			attempt,
 		});
-		await scheduler.wait(waitMs, { signal });
-		// An aborted pause/reset did not reach a provider retry and must not
-		// consume budget in the resumed/reset conversation.
-		advisor.providerWaitRetries = attempt;
+		const model = advisor.agent.state.model;
+		if (latchesOnDecline && waitMs > 0 && model) {
+			const waitOutcome = await waitForUsageResetOrCredential({
+				authStorage: this.#host.modelRegistry.authStorage,
+				provider: model.provider,
+				sessionId: advisor.providerSessionId,
+				modelId: model.id,
+				delayMs: waitMs,
+				signal,
+			});
+			// An aborted pause/reset did not reach a provider retry, and a credential
+			// wake starts fresh on the newly available account without burning budget.
+			if (waitOutcome !== "credential") {
+				advisor.providerWaitRetries = attempt;
+			}
+		} else {
+			await scheduler.wait(waitMs, { signal });
+			// An aborted pause/reset did not reach a provider retry and must not
+			// consume budget in the resumed/reset conversation.
+			advisor.providerWaitRetries = attempt;
+		}
 		return true;
 	}
 

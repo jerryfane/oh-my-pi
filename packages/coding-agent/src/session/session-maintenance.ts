@@ -103,6 +103,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
+import { waitForUsageResetOrCredential } from "./usage-reset-wait";
 import {
 	canUseRemoteCompaction,
 	type CompactionAvailabilityContext,
@@ -7608,6 +7609,7 @@ export class SessionMaintenance {
 								break;
 							}
 
+							const isUsageLimit = AIError.is(id, AIError.Flag.UsageLimit);
 							const baseDelayMs = retrySettings.baseDelayMs * 2 ** attempt;
 							const delayMs = retryAfterMs !== undefined ? Math.max(baseDelayMs, retryAfterMs) : baseDelayMs;
 
@@ -7622,7 +7624,7 @@ export class SessionMaintenance {
 							const waitForUsageReset =
 								!hasMoreCandidates &&
 								retrySettings.waitForUsageReset === true &&
-								AIError.is(id, AIError.Flag.UsageLimit) &&
+								isUsageLimit &&
 								retryAfterMs !== undefined &&
 								delayMs <= retryAfterMs;
 							const maxAcceptableDelayMs = hasMoreCandidates
@@ -7646,16 +7648,31 @@ export class SessionMaintenance {
 								break; // Exit retry loop; try the next candidate or preferred method.
 							}
 
-							attempt++;
+							const nextAttempt = attempt + 1;
 							logger.warn("Auto-compaction failed, retrying", {
-								attempt,
+								attempt: nextAttempt,
 								maxRetries: retrySettings.maxRetries,
 								delayMs,
 								retryAfterMs,
 								error: message,
 								model: `${candidate.provider}/${candidate.id}`,
 							});
-							await scheduler.wait(delayMs, { signal: autoCompactionSignal });
+							if (isUsageLimit && delayMs > 0) {
+								const waitOutcome = await waitForUsageResetOrCredential({
+									authStorage: this.#host.modelRegistry.authStorage,
+									provider: candidate.provider,
+									sessionId: this.#host.sessionId(),
+									modelId: candidate.id,
+									delayMs,
+									signal: autoCompactionSignal,
+								});
+								if (waitOutcome !== "credential") {
+									attempt = nextAttempt;
+								}
+							} else {
+								await scheduler.wait(delayMs, { signal: autoCompactionSignal });
+								attempt = nextAttempt;
+							}
 						}
 					}
 
