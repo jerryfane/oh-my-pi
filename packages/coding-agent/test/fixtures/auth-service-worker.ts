@@ -5,6 +5,7 @@ import { ModelRegistry } from "../../src/config/model-registry";
 import { anthropicSlowModeLanes } from "../../src/session/anthropic-slow-mode";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
+import { waitForUsageResetOrCredential } from "../../src/session/usage-reset-wait";
 import { authService } from "../../src/thread/services/auth";
 import { RemoteSlowModeLane } from "../../src/thread/services/auth-remote";
 
@@ -30,6 +31,13 @@ export interface AuthProbe {
 		apiKey: string | undefined;
 	}>;
 	observeWrapUp(lane: string): Promise<{ remoteLane: boolean; stage: string | undefined }>;
+	waitUsageReset(
+		provider: string,
+		sessionId: string | undefined,
+		modelId: string,
+		delayMs: number,
+		pollIntervalMs: number,
+	): Promise<"deadline" | "credential">;
 }
 
 /** Test-only boot globals next to the services' own. */
@@ -110,6 +118,17 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 			);
 			const controller = anthropicSlowModeLanes.lane(lane);
 			return { remoteLane: controller instanceof RemoteSlowModeLane, stage: controller.status()?.stage };
+		},
+		waitUsageReset: async (provider, sessionId, modelId, delayMs, pollIntervalMs) => {
+			return await waitForUsageResetOrCredential({
+				authStorage: storage,
+				provider,
+				sessionId,
+				modelId,
+				delayMs,
+				pollIntervalMs,
+				jitterMaxMs: 0,
+			});
 		},
 	};
 }

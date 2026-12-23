@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Sessions, subagents, advisors, and auto-compaction waiting on a usage-limit reset now resume automatically (with bounded jitter and without consuming a retry attempt) when a usable account for that provider is signed in or unblocked in the same or another `omp` process.
+
 ## [19.8.7] - 2026-12-21
 
 ### Breaking Changes

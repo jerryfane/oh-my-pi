@@ -65,6 +65,11 @@ import type {
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
 import {
+	snapshotUsableCredentials,
+	type UsableCredentialSnapshot,
+	waitForUsageResetOrCredential,
+} from "./usage-reset-wait";
+import {
 	COMPOSER_PREDICTION_MAX_TOKENS,
 	composerPredictionCapFits,
 	parseComposerPrediction,
@@ -479,6 +484,13 @@ export class TurnRecovery {
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
 	/**
+	 * True when the previous usage-limit wait ended early because a newly usable
+	 * credential appeared: the woken turn stays inside the open retry saga
+	 * (`#retryAttempt >= 1`) so status cleanup and cancellation work normally,
+	 * while the next retryable failure does not consume an extra attempt.
+	 */
+	#refundNextRetryAttempt = false;
+	/**
 	 * `abortRetry()` reached an open saga outside a wait (before its backoff, with its
 	 * continuation queued, or with the retried request in flight): no further attempt
 	 * may start. Reset when the next saga starts.
@@ -854,6 +866,7 @@ export class TurnRecovery {
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
 		const attempt = this.#retryAttempt;
 		this.#retryAttempt = 0;
+		this.#refundNextRetryAttempt = false;
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_end",
 			success: false,
@@ -1169,6 +1182,7 @@ export class TurnRecovery {
 
 	/** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
 	resolveRetry(): void {
+		this.#refundNextRetryAttempt = false;
 		this.#refusalWalkTried.clear();
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
@@ -3269,9 +3283,15 @@ export class TurnRecovery {
 		if (this.#retryAttempt === 0) {
 			this.#genericAbortStreak = 0;
 			this.#retryCancelRequested = false;
+			this.#refundNextRetryAttempt = false;
 			this.#retryContinuation++;
 		}
-		this.#retryAttempt++;
+		const refundedRetryAttempt = this.#refundNextRetryAttempt;
+		if (refundedRetryAttempt) {
+			this.#refundNextRetryAttempt = false;
+		} else {
+			this.#retryAttempt++;
+		}
 		this.#genericAbortStreak =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
 				? this.#genericAbortStreak + 1
@@ -3335,6 +3355,22 @@ export class TurnRecovery {
 		let recordedUsageLimitOutcome = await this.#usageLimitOutcomes.get(message);
 		let staleUsageLimit = oldProviderLimitFor(this.#host.model());
 		if (staleUsageLimit) recordedUsageLimitOutcome = undefined;
+		const initialUsageResetModel = this.#host.model();
+		const initialUsageResetSnapshot:
+			| { provider: string; modelId: string; snapshot: UsableCredentialSnapshot }
+			| undefined =
+			AIError.is(id, AIError.Flag.UsageLimit) && !staleUsageLimit && initialUsageResetModel
+				? {
+						provider: initialUsageResetModel.provider,
+						modelId: initialUsageResetModel.id,
+						snapshot: snapshotUsableCredentials(
+							this.#host.modelRegistry.authStorage,
+							initialUsageResetModel.provider,
+							this.#host.sessionId(),
+							initialUsageResetModel.id,
+						),
+					}
+				: undefined;
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
@@ -3832,9 +3868,13 @@ export class TurnRecovery {
 			// `auto_retry_end` so subscribers tracking retry-outstanding state
 			// (e.g. suppressing a duplicate error toast) don't stay latched on
 			// an announcement that never resolves.
-			if (this.#retryAttempt > 1) {
+			if (this.#retryAttempt > 1 || refundedRetryAttempt) {
 				await this.#closeRetrySaga(
-					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(terminalError) },
+					{
+						success: false,
+						attempt: refundedRetryAttempt ? this.#retryAttempt : this.#retryAttempt - 1,
+						finalError: withFitSkipped(terminalError),
+					},
 					{ terminalTurn: message },
 				);
 			}
@@ -3853,9 +3893,13 @@ export class TurnRecovery {
 			!this.isRetryableError(message)
 		) {
 			// Same auto_retry_end backstop as the classifier-refusal branch above.
-			if (this.#retryAttempt > 1) {
+			if (this.#retryAttempt > 1 || refundedRetryAttempt) {
 				await this.#closeRetrySaga(
-					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(errorMessage) },
+					{
+						success: false,
+						attempt: refundedRetryAttempt ? this.#retryAttempt : this.#retryAttempt - 1,
+						finalError: withFitSkipped(errorMessage),
+					},
 					{ terminalTurn: message },
 				);
 			}
@@ -3908,10 +3952,29 @@ export class TurnRecovery {
 
 		this.#maybeInjectMalformedFunctionCallRedirect(id, maxRetries, preserveFailedTurn, switchedModel);
 
-		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
+		// Quota waits follow the wall clock and wake early if a newly usable
+		// credential appears; ordinary backoff stays monotonic.
 		const retryAbortController = this.#armRetryWait();
+		let wokenByCredential = false;
 		try {
-			if (usageResetDeadline !== undefined) {
+			if (usageResetDeadline !== undefined && delayMs > 0 && currentModel) {
+				const initialSnapshot =
+					initialUsageResetSnapshot &&
+					initialUsageResetSnapshot.provider === currentModel.provider &&
+					initialUsageResetSnapshot.modelId === currentModel.id
+						? initialUsageResetSnapshot.snapshot
+						: undefined;
+				const waitOutcome = await waitForUsageResetOrCredential({
+					authStorage: this.#host.modelRegistry.authStorage,
+					provider: currentModel.provider,
+					sessionId: this.#host.sessionId(),
+					modelId: currentModel.id,
+					deadlineMs: usageResetDeadline,
+					signal: retryAbortController.signal,
+					initialSnapshot,
+				});
+				wokenByCredential = waitOutcome === "credential";
+			} else if (usageResetDeadline !== undefined) {
 				await sleepUntil(usageResetDeadline, retryAbortController.signal);
 			} else {
 				await sleepLong(delayMs, retryAbortController.signal);
@@ -3925,6 +3988,10 @@ export class TurnRecovery {
 		}
 		if (this.#retryAbortController === retryAbortController) {
 			this.#retryAbortController = undefined;
+		}
+		if (wokenByCredential && currentModel) {
+			this.#refundNextRetryAttempt = true;
+			this.#usageLimitResetAt.delete(currentModel.provider);
 		}
 
 		// The identity-keyed removal above can miss when a context rebuild
