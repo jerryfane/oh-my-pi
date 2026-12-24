@@ -1484,6 +1484,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#pendingNextTurnMessagesValue: CustomMessage[] = [];
 	/** Subset of `#pendingNextTurnMessagesValue` parked specifically because persistence paused new turns. */
 	readonly #persistencePausedAgentMessages = new Set<CustomMessage>();
+	/** True only when `#queuedMessageDrainBlocked` was latched by a persistence turn refusal. */
+	#persistenceBlockedQueuedDrain = false;
 	/** Rows that arrived while a run was live (kept out of context, or {@link recordWithoutTurn}'s, seen from the next
 	 *  turn on); drawn and saved once it ends or the next prompt starts. */
 	#pendingExcludedRows: CustomMessage[] = [];
@@ -5046,29 +5048,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
-		if (this.#queuedMessageDrainBlocked) {
-			this.#allowQueuedMessageDrainRetry();
-			if (this.agent.hasQueuedMessages()) {
-				this.#drainStrandedQueuedMessages();
+		if (this.#persistenceBlockedQueuedDrain) {
+			this.#persistenceBlockedQueuedDrain = false;
+			if (this.#queuedMessageDrainBlocked) {
+				this.#allowQueuedMessageDrainRetry();
+				if (this.agent.hasQueuedMessages()) {
+					this.#drainStrandedQueuedMessages();
+				}
 			}
 		}
 		if (
 			!this.isStreaming &&
+			!this.#advisors.autoResumeSuppressed &&
 			this.#persistencePausedAgentMessages.size > 0 &&
 			this.#clientBridge?.deferAgentInitiatedTurns !== true &&
 			this.#workPoolYieldItems.length === 0
 		) {
-			const ready = this.#pendingNextTurnMessages.filter(msg => this.#persistencePausedAgentMessages.has(msg));
-			this.#persistencePausedAgentMessages.clear();
-			if (ready.length > 0) {
-				const readySet = new Set(ready);
-				this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(msg => !readySet.has(msg));
-				void (async () => {
-					for (const msg of ready) {
-						if (this.#isDisposed || this.#unsubscribeAgent === undefined) break;
-						await this.#promptAgentInitiatedMessage(msg).catch(() => {});
-					}
-				})();
+			const next = this.#pendingNextTurnMessages.find(msg => this.#persistencePausedAgentMessages.has(msg));
+			if (next) {
+				this.#persistencePausedAgentMessages.delete(next);
+				this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(msg => msg !== next);
+				void this.#promptAgentInitiatedMessage(next).catch(() => {});
+			} else {
+				this.#persistencePausedAgentMessages.clear();
 			}
 		}
 	}
@@ -7268,7 +7270,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			if (this.#refusePersistenceBlocked()) {
-				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
+				this.#persistenceBlockedQueuedDrain = this.agent.hasQueuedMessages();
+				this.#queuedMessageDrainBlocked = this.#persistenceBlockedQueuedDrain;
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			for (;;) {
@@ -9579,11 +9582,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#allowQueuedMessageDrainRetry(): void {
 		this.#queuedMessageDrainBlocked = false;
+		this.#persistenceBlockedQueuedDrain = false;
 	}
 
 	#reconcileQueuedMessageDrain(): void {
 		if (!this.agent.hasQueuedMessages()) {
 			this.#queuedMessageDrainBlocked = false;
+			this.#persistenceBlockedQueuedDrain = false;
 		}
 	}
 
@@ -15854,6 +15859,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#sessionGeneration++;
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#queuedMessageDrainBlocked = false;
+			this.#persistenceBlockedQueuedDrain = false;
 			this.#usagePreflightReadyForNextModelCall = false;
 
 			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
