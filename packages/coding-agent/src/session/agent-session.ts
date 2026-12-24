@@ -1482,6 +1482,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	#pendingNextTurnMessagesValue: CustomMessage[] = [];
+	/** Subset of `#pendingNextTurnMessagesValue` parked specifically because persistence paused new turns. */
+	readonly #persistencePausedAgentMessages = new Set<CustomMessage>();
 	/** Rows that arrived while a run was live (kept out of context, or {@link recordWithoutTurn}'s, seen from the next
 	 *  turn on); drawn and saved once it ends or the next prompt starts. */
 	#pendingExcludedRows: CustomMessage[] = [];
@@ -1498,6 +1500,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 	set #pendingNextTurnMessages(messages: CustomMessage[]) {
 		this.#pendingNextTurnMessagesValue = messages;
+		if (this.#persistencePausedAgentMessages.size > 0) {
+			const kept = new Set(messages);
+			for (const message of this.#persistencePausedAgentMessages) {
+				if (!kept.has(message)) this.#persistencePausedAgentMessages.delete(message);
+			}
+		}
 		this.#wakeQueueDrainWaiters();
 	}
 
@@ -2197,6 +2205,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#scheduleQueuedMessageDrain();
 		this.#resumeStrandedIrcAsides();
+		this.#resumePersistencePausedWork();
 	}
 
 	/** IRC records that arrive after the loop's final aside poll — or while an abort skipped that
@@ -4090,15 +4099,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					removePersistenceGate();
 					removePersistenceGate = undefined;
 				}
-				if (this.#queuedMessageDrainBlocked) {
-					this.#allowQueuedMessageDrainRetry();
-					if (!this.#isDisposed && this.agent.hasQueuedMessages()) {
-						this.#drainStrandedQueuedMessages();
-					}
-				}
-				if (!this.#isDisposed && this.#pendingNextTurnMessages.length > 0 && !this.isStreaming) {
-					void this.#promptQueuedHiddenNextTurnMessages().catch(() => {});
-				}
+				this.#resumePersistencePausedWork();
 			}
 		};
 		syncPersistenceGate();
@@ -5028,6 +5029,48 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const message = formatPersistenceTurnBlockedMessage(status);
 		this.emitNotice("error", message, "session-persistence");
 		return message;
+	}
+
+	/**
+	 * Resume queued steers/follow-ups and agent-initiated messages that were paused
+	 * specifically because persistence blocked new turns, using the same connection
+	 * and session-transition guards as {@link #drainStrandedQueuedMessages}.
+	 */
+	#resumePersistencePausedWork(): void {
+		if (
+			this.#isDisposed ||
+			this.#abortInProgress ||
+			this.#unsubscribeAgent === undefined ||
+			this.#queueDrainPauseDepth > 0 ||
+			this.sessionManager.getPersistenceStatus?.().failing === true
+		) {
+			return;
+		}
+		if (this.#queuedMessageDrainBlocked) {
+			this.#allowQueuedMessageDrainRetry();
+			if (this.agent.hasQueuedMessages()) {
+				this.#drainStrandedQueuedMessages();
+			}
+		}
+		if (
+			!this.isStreaming &&
+			this.#persistencePausedAgentMessages.size > 0 &&
+			this.#clientBridge?.deferAgentInitiatedTurns !== true &&
+			this.#workPoolYieldItems.length === 0
+		) {
+			const ready = this.#pendingNextTurnMessages.filter(msg => this.#persistencePausedAgentMessages.has(msg));
+			this.#persistencePausedAgentMessages.clear();
+			if (ready.length > 0) {
+				const readySet = new Set(ready);
+				this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(msg => !readySet.has(msg));
+				void (async () => {
+					for (const msg of ready) {
+						if (this.#isDisposed || this.#unsubscribeAgent === undefined) break;
+						await this.#promptAgentInitiatedMessage(msg).catch(() => {});
+					}
+				})();
+			}
+		}
 	}
 
 	/** A gate seeded with this session file's recorded spend. */
@@ -13836,6 +13879,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let observation: TurnObservation | undefined;
 		try {
 			if (this.#refusePersistenceBlocked()) {
+				this.#persistencePausedAgentMessages.add(message);
 				this.#queueHiddenNextTurnMessage(message, false);
 				return false;
 			}

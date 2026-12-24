@@ -1439,6 +1439,8 @@ export class SessionManager {
 	#lastSavedAt: number | undefined;
 	#unsavedSince: number | undefined;
 	#failedRewriteAttempts = 0;
+	#deferredByBackoff = false;
+	#closedOnce = false;
 	#retryDelayMs = 0;
 	#retryNextAt = 0;
 	#retryTimer: Timer | undefined;
@@ -1678,6 +1680,7 @@ export class SessionManager {
 		this.#diskFailureLogged = false;
 		this.#unsavedSince = undefined;
 		this.#failedRewriteAttempts = 0;
+		this.#deferredByBackoff = false;
 		this.#retryDelayMs = 0;
 		this.#retryNextAt = 0;
 		this.#stopPersistenceRetry();
@@ -1703,7 +1706,15 @@ export class SessionManager {
 	}
 
 	#schedulePersistenceRetry(options: { bumpBackoff?: boolean } = {}): void {
-		if (this.#released || !this.#persist || !this.#sessionFile || !this.#diskFailure) return;
+		if (
+			this.#released ||
+			!this.#persist ||
+			!this.#sessionFile ||
+			!this.#diskFailure ||
+			this.#diskFailure instanceof SessionPersistenceIndeterminateError
+		) {
+			return;
+		}
 		const now = Date.now();
 		if (options.bumpBackoff) {
 			this.#retryDelayMs =
@@ -1728,6 +1739,21 @@ export class SessionManager {
 			this.#attemptPersistenceRetry();
 		}, waitMs);
 		this.#retryTimer.unref?.();
+	}
+
+	#canRetryDeferredBackoffSave(): boolean {
+		return (
+			this.#deferredByBackoff &&
+			!this.#closedOnce &&
+			this.#diskFailure !== undefined &&
+			!(this.#diskFailure instanceof SessionPersistenceIndeterminateError) &&
+			!this.#atomicEntryBatch &&
+			!this.#released &&
+			!this.#entriesReleased &&
+			!this.#storage.defersSyncPublish &&
+			this.#persist &&
+			this.#sessionFile !== undefined
+		);
 	}
 
 	#attemptPersistenceRetry(options: { forceLeaseRetry?: boolean } = {}): boolean {
@@ -2362,6 +2388,8 @@ export class SessionManager {
 		if (!targetPath) return;
 
 		try {
+			// Check for a refused profile lease before #sessionOwnedElsewhere() can move off the file
+			// and before #serializeBody() materializes a large transcript in memory.
 			const blockError = this.#storage.getWriteBlockError?.(targetPath);
 			if (blockError) throw blockError;
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
@@ -2629,6 +2657,7 @@ export class SessionManager {
 			const leaseBlocked = this.#storage.getWriteBlockError?.(this.#sessionFile) !== undefined;
 			const immediateRetryCap = this.#storage.defersSyncPublish ? 2 : 0;
 			if (leaseBlocked || this.#failedRewriteAttempts > immediateRetryCap) {
+				this.#deferredByBackoff = true;
 				this.#schedulePersistenceRetry();
 				return;
 			}
@@ -4058,7 +4087,7 @@ export class SessionManager {
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
-		if (this.#diskFailure && !this.#released && !this.#storage.defersSyncPublish) {
+		if (this.#canRetryDeferredBackoffSave()) {
 			this.retryPersistenceNow();
 		}
 		await this.#scheduleDiskWork(async () => {
@@ -4091,11 +4120,7 @@ export class SessionManager {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#atomicEntryBatch) throw new Error("Cannot synchronously flush during an atomic session batch.");
 		if (this.#diskFailure) {
-			// When backoff deferred a retry after a failed rewrite, give a recovered lease or
-			// disk one immediate save attempt; a freshly latched single append error still surfaces.
-			if (!this.#released && !this.#storage.defersSyncPublish && this.#failedRewriteAttempts > 0) {
-				this.retryPersistenceNow();
-			}
+			if (this.#canRetryDeferredBackoffSave()) this.retryPersistenceNow();
 			if (this.#diskFailure) throw this.#diskFailure;
 			return;
 		}
@@ -4167,17 +4192,11 @@ export class SessionManager {
 	async close(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
 		// Make one final save attempt ignoring backoff before releasing claims or closing
-		// so a session exiting after a transient outage does not lose its unsaved tail.
-		if (
-			this.#diskFailure &&
-			this.#persist &&
-			this.#sessionFile &&
-			!this.#entriesReleased &&
-			!this.#released &&
-			!this.#storage.defersSyncPublish
-		) {
+		// when backoff deferred appends, while still failing closed on indeterminate or batch errors.
+		if (this.#canRetryDeferredBackoffSave()) {
 			this.retryPersistenceNow();
 		}
+		this.#closedOnce = true;
 		this.#stopPersistenceRetry();
 		if (!this.#persist) return;
 		// Closing gives up this process's ownership claims, those that switches in flight hold
@@ -4254,14 +4273,8 @@ export class SessionManager {
 	seal(): void {
 		if (this.#released) return;
 		// Attempt one final save ignoring backoff before raising the terminal seal
-		// so shutdown after a recovered outage still flushes the in-memory tail.
-		if (
-			this.#diskFailure &&
-			this.#persist &&
-			this.#sessionFile &&
-			!this.#entriesReleased &&
-			!this.#storage.defersSyncPublish
-		) {
+		// when backoff deferred appends, while still failing closed on indeterminate errors.
+		if (this.#canRetryDeferredBackoffSave()) {
 			this.retryPersistenceNow();
 		}
 		this.#released = true;

@@ -523,6 +523,12 @@ describe("session lease recovery and persistence protection", () => {
 				}
 				expect(timerTicks).toBeGreaterThanOrEqual(3);
 				expect(modelCalls).toBe(0);
+				// Append an entry deferred by backoff so flushSync() exercises the deferred-backoff recovery path.
+				h.session.sessionManager.appendMessage({
+					role: "user",
+					content: "deferred-while-paused",
+					timestamp: Date.now(),
+				});
 			} finally {
 				setSystemTime();
 			}
@@ -533,6 +539,9 @@ describe("session lease recovery and persistence protection", () => {
 			expect(() => h.session.sessionManager.flushSync()).not.toThrow();
 			await waitFor(() => modelCalls > 0, "queued work resumes after persistence recovery", 5_000);
 			expect(modelCalls).toBeGreaterThanOrEqual(1);
+			const saved = fs.readFileSync(h.session.sessionManager.getSessionFile()!, "utf8");
+			expect(saved).toContain("fails-write");
+			expect(saved).toContain("deferred-while-paused");
 		} finally {
 			writeFailure.mockRestore();
 			rewriteFailure.mockRestore();
