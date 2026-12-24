@@ -1337,10 +1337,13 @@ function googleMaxOutputTokens(
 	baseMaxTokens: number | undefined,
 	model: Model<Api>,
 	headroom: number,
+	maxTokensIncludesThinking?: boolean,
 ): number | undefined {
-	return baseMaxTokens === undefined
-		? undefined
-		: maxTokensWithThinkingBudget(baseMaxTokens, model.maxTokens, headroom);
+	if (baseMaxTokens === undefined) return undefined;
+	if (maxTokensIncludesThinking) {
+		return Math.min(baseMaxTokens, model.maxTokens ?? Number.POSITIVE_INFINITY);
+	}
+	return maxTokensWithThinkingBudget(baseMaxTokens, model.maxTokens, headroom);
 }
 
 const BEDROCK_CLAUDE_THINKING: Record<StandardEffort, number> = {
@@ -1623,8 +1626,12 @@ function mapOptionsForApi<TApi extends Api>(
 		...simpleProviderOptions,
 	};
 
+	const cappedTotalMaxTokens =
+		base.maxTokens === undefined ? undefined : Math.min(base.maxTokens, model.maxTokens ?? Number.POSITIVE_INFINITY);
+
 	switch (model.api) {
 		case "anthropic-messages": {
+			const maxTokensIncludesThinking = options?.maxTokensIncludesThinking === true;
 			// Omitted summaries win; progress updates replace them where the model writes them.
 			const thinkingDisplay = options?.hideThinkingSummary
 				? "omitted"
@@ -1640,6 +1647,9 @@ function mapOptionsForApi<TApi extends Api>(
 			if (!reasoning || !model.reasoning || options?.disableReasoning || options?.forceReasoningOff) {
 				return castApi<"anthropic-messages">({
 					...base,
+					...(maxTokensIncludesThinking
+						? { maxTokens: cappedTotalMaxTokens, maxTokensIncludesThinking: true }
+						: {}),
 					requestModelId: resolveWireModelId(model, undefined),
 					thinkingEnabled: false,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
@@ -1652,6 +1662,9 @@ function mapOptionsForApi<TApi extends Api>(
 			if (thinkingBudget <= 0) {
 				return castApi<"anthropic-messages">({
 					...base,
+					...(maxTokensIncludesThinking
+						? { maxTokens: cappedTotalMaxTokens, maxTokensIncludesThinking: true }
+						: {}),
 					requestModelId: resolveWireModelId(model, undefined),
 					thinkingEnabled: false,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
@@ -1680,9 +1693,48 @@ function mapOptionsForApi<TApi extends Api>(
 			if (thinkingMode === "anthropic-adaptive") {
 				return castApi<"anthropic-messages">({
 					...base,
-					maxTokens: options.cacheReplay ? base.maxTokens : maxTokensWithThinking,
+					maxTokens: maxTokensIncludesThinking
+						? cappedTotalMaxTokens
+						: options.cacheReplay
+							? base.maxTokens
+							: maxTokensWithThinking,
+					...(maxTokensIncludesThinking ? { maxTokensIncludesThinking: true } : {}),
 					requestModelId: resolveWireModelId(model, reasoning),
 					thinkingEnabled: true,
+					effort,
+					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
+					thinkingDisplay,
+					serviceTier: options?.serviceTier,
+				});
+			}
+
+			if (maxTokensIncludesThinking) {
+				// Messages API `max_tokens` already includes thinking; keep the client's
+				// capped total and preserve explicit `budget_tokens` verbatim. Only trim a
+				// synthesized effort-derived budget if the total cap is too small for it.
+				const hasExplicitBudget = options.thinkingBudgets?.[reasoning] !== undefined;
+				if (!hasExplicitBudget && cappedTotalMaxTokens !== undefined && cappedTotalMaxTokens <= thinkingBudget) {
+					thinkingBudget = cappedTotalMaxTokens - MIN_OUTPUT_TOKENS;
+					if (thinkingBudget < ANTHROPIC_THINKING.minimal) {
+						return castApi<"anthropic-messages">({
+							...base,
+							maxTokens: cappedTotalMaxTokens,
+							maxTokensIncludesThinking: true,
+							requestModelId: resolveWireModelId(model, undefined),
+							thinkingEnabled: false,
+							toolChoice: mapAnthropicToolChoice(options?.toolChoice),
+							thinkingDisplay,
+							serviceTier: options?.serviceTier,
+						});
+					}
+				}
+				return castApi<"anthropic-messages">({
+					...base,
+					maxTokens: cappedTotalMaxTokens,
+					maxTokensIncludesThinking: true,
+					requestModelId: resolveWireModelId(model, reasoning),
+					thinkingEnabled: true,
+					thinkingBudgetTokens: thinkingBudget,
 					effort,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
 					thinkingDisplay,
@@ -1771,6 +1823,9 @@ function mapOptionsForApi<TApi extends Api>(
 			// wants, so add the effort's budget on top. Uncapped requests keep the
 			// provider default.
 			if (model.thinking?.mode === "anthropic-adaptive") {
+				if (options?.maxTokensIncludesThinking) {
+					return castApi<"bedrock-converse-stream">({ ...bedrockBase, maxTokens: cappedTotalMaxTokens });
+				}
 				if (options?.cacheReplay) return castApi<"bedrock-converse-stream">(bedrockBase);
 				const reasoning = bedrockBase.reasoning;
 				const budget = reasoning
@@ -1790,9 +1845,11 @@ function mapOptionsForApi<TApi extends Api>(
 			}
 			const budgetInfo = resolveBedrockThinkingBudget(model as Model<"bedrock-converse-stream">, options);
 			if (!budgetInfo) return bedrockBase as OptionsForApi<TApi>;
-			let maxTokens = bedrockBase.maxTokens ?? model.maxTokens ?? OUTPUT_CAP_WHEN_UNKNOWN;
+			let maxTokens = options?.maxTokensIncludesThinking
+				? (cappedTotalMaxTokens ?? model.maxTokens ?? OUTPUT_CAP_WHEN_UNKNOWN)
+				: (bedrockBase.maxTokens ?? model.maxTokens ?? OUTPUT_CAP_WHEN_UNKNOWN);
 			let thinkingBudgets = bedrockBase.thinkingBudgets;
-			if (maxTokens <= budgetInfo.budget) {
+			if (!options?.maxTokensIncludesThinking && maxTokens <= budgetInfo.budget) {
 				const desiredMaxTokens = Math.min(
 					model.maxTokens ?? Number.POSITIVE_INFINITY,
 					budgetInfo.budget + MIN_OUTPUT_TOKENS,
@@ -1801,7 +1858,8 @@ function mapOptionsForApi<TApi extends Api>(
 					maxTokens = desiredMaxTokens;
 				}
 			}
-			if (maxTokens <= budgetInfo.budget) {
+			const hasExplicitBedrockBudget = options?.thinkingBudgets?.[budgetInfo.level] !== undefined;
+			if ((!options?.maxTokensIncludesThinking || !hasExplicitBedrockBudget) && maxTokens <= budgetInfo.budget) {
 				const adjustedBudget = Math.max(0, maxTokens - MIN_OUTPUT_TOKENS);
 				thinkingBudgets = { ...thinkingBudgets, [budgetInfo.level]: adjustedBudget };
 			}
@@ -1927,6 +1985,7 @@ function mapOptionsForApi<TApi extends Api>(
 						base.maxTokens,
 						model,
 						googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
+						options?.maxTokensIncludesThinking,
 					),
 					serviceTier: options?.serviceTier,
 					thinking: {
@@ -1944,6 +2003,7 @@ function mapOptionsForApi<TApi extends Api>(
 				base.maxTokens,
 				model,
 				requestedBudget > 0 ? requestedBudget : googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
+				options?.maxTokensIncludesThinking,
 			);
 			let budgetTokens = requestedBudget;
 			// If not enough room for thinking + output, reduce thinking budget.
@@ -1992,6 +2052,7 @@ function mapOptionsForApi<TApi extends Api>(
 						base.maxTokens,
 						model,
 						googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
+						options?.maxTokensIncludesThinking,
 					),
 					serviceTier: options?.serviceTier,
 					thinking: {
@@ -2009,6 +2070,7 @@ function mapOptionsForApi<TApi extends Api>(
 				base.maxTokens,
 				model,
 				requestedBudget > 0 ? requestedBudget : googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
+				options?.maxTokensIncludesThinking,
 			);
 			let budgetTokens = requestedBudget;
 			// If not enough room for thinking + output, reduce thinking budget.

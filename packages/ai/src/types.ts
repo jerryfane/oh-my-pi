@@ -1102,6 +1102,12 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	thinkingBudgets?: ThinkingBudgets;
 	/** Use the wire API's minimum output cap for a cache replay, including adaptive thinking. */
 	cacheReplay?: boolean;
+	/**
+	 * Caller's `maxTokens` already includes thinking tokens (Anthropic Messages API
+	 * semantics): cap at `min(maxTokens, model.maxTokens)` without adding a thinking
+	 * budget on top. Set only by the auth-gateway `/v1/messages` route.
+	 */
+	maxTokensIncludesThinking?: boolean;
 	/** Cursor exec handlers for local tool execution */
 	cursorExecHandlers?: CursorExecHandlers;
 	/**

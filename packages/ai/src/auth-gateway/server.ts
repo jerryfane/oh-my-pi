@@ -622,6 +622,9 @@ async function handleFormatEndpoint(
 	const isAnthropicMessages = route.label === "anthropic-messages";
 	let upstreamHttpAttempts = 0;
 	if (isAnthropicMessages) {
+		// In the Anthropic Messages API `max_tokens` already includes thinking
+		// tokens; do not add a thinking allowance on top of the caller's cap.
+		streamOpts.maxTokensIncludesThinking = true;
 		// Count physical HTTP sends at the shared transport boundary so provider
 		// retries, account rotations, token-refresh re-sends, and shape replays
 		// are all counted while preserving the model's default transport (cowork
