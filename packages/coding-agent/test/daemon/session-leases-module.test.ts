@@ -384,3 +384,25 @@ it("hands live claims to the next daemon image for their process to take back, o
 	await later.module.init(context);
 	expect(await later.call(cli, "probe", { profile, ids: ["a"] })).toEqual([false]);
 });
+
+it("allows a newer same-process bridge generation to reclaim a live claim, but refuses a stale generation", async () => {
+	const f = fixture({ graceMs: 1_000 });
+	const key = "session:reclaim-gen";
+	const c1: ModuleClient = { ...live, connectionId: "bridge-1" };
+	const c2: ModuleClient = { ...live, connectionId: "bridge-2" };
+	const holder = "realm-token-1";
+
+	expect(await f.call(c1, "claim", { profile, key, holder, holderGen: 1 })).toBe(true);
+	// Newer bridge from the same live process + realm takes the claim back.
+	expect(await f.call(c2, "claim", { profile, key, holder, holderGen: 2 })).toBe(true);
+	// A stale claim from c1 arriving after c2 reclaimed must be refused.
+	expect(await f.call(c1, "claim", { profile, key, holder, holderGen: 1 })).toBe(false);
+	// Disconnecting stale c1 must not orphan or release c2's claim.
+	f.module.disconnected(c1);
+	setSystemTime(Date.now() + 2_000);
+	try {
+		expect(await f.claim(cli, "reclaim-gen")).toBe(false);
+	} finally {
+		setSystemTime();
+	}
+});

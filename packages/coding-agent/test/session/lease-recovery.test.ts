@@ -13,9 +13,10 @@ import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { createModeHarness } from "../helpers/tcodingagen19";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
-const STORAGE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
 const CLIENT = path.join(import.meta.dir, "../../src/daemon/client.ts");
 const MODULE = path.join(import.meta.dir, "../../src/daemon/modules/session-leases.ts");
+const MOVE_CONTROL = path.join(import.meta.dir, "../../src/session/move-control.ts");
+const DIRS = Bun.resolveSync("@oh-my-pi/pi-utils/dirs", import.meta.dir);
 const NATIVES = Bun.resolveSync("@oh-my-pi/pi-natives", import.meta.dir);
 
 /**
@@ -144,27 +145,27 @@ for await (const _ of console) {}`,
 
 /**
  * Spawn a real second OS process that starts (or connects to) the daemon and
- * immediately claims `session:<id>` before another process's offline poller can
- * race it, holding the claim until stdin closes.
+ * immediately claims `session:<id>` directly on its RPC connection (no worker-thread
+ * startup lag), holding the claim until stdin closes.
  */
-async function spawnRealHolder(id: string, dir: TempDir) {
-	const file = dir.join("other-holder.jsonl");
+async function spawnRealHolder(id: string) {
 	const child = Bun.spawn(
 		[
 			process.execPath,
 			"-e",
 			`
 import { daemonClient } from ${JSON.stringify(CLIENT)};
-import { FileSessionStorage } from ${JSON.stringify(STORAGE)};
-const [id, file, cwd] = process.argv.slice(-3);
+import { SESSION_LEASES_KIND } from ${JSON.stringify(MOVE_CONTROL)};
+import { getSessionsDir } from ${JSON.stringify(DIRS)};
+const [id] = process.argv.slice(-1);
 const peer = await daemonClient();
-const release = new FileSessionStorage().claimSession(id, file, { draftCwd: cwd, draftDirectories: [cwd] });
-process.stdout.write(release ? "held:" + peer.welcome.daemon.pid : "refused");
+const profile = getSessionsDir();
+const key = "session:" + id;
+const granted = await peer.call(SESSION_LEASES_KIND, "claim", { profile, key });
+process.stdout.write(granted ? "held:" + peer.welcome.daemon.pid : "refused");
 for await (const _ of console) {}
-release?.();`,
+await peer.call(SESSION_LEASES_KIND, "release", { profile, key }).catch(() => {});`,
 			id,
-			file,
-			dir.path(),
 		],
 		{ env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
 	);
@@ -298,7 +299,7 @@ describe("session lease recovery and persistence protection", () => {
 		bodySerializations = 0;
 
 		// Start the real daemon inside a REAL second OS process and have it claim the same session id immediately.
-		const { child: holder, daemonPid } = await spawnRealHolder(sessionId, dir);
+		const { child: holder, daemonPid } = await spawnRealHolder(sessionId);
 		daemon.track(daemonPid);
 		const peer = await daemonClient();
 		const errors: Error[] = [];
@@ -437,4 +438,106 @@ describe("session lease recovery and persistence protection", () => {
 			await peer.call(SESSION_LEASES_KIND, "release", params);
 		}
 	}, 15_000);
+
+	it("flushes the unsaved tail on flush, flushSync, and shutdown even inside the backoff window", async () => {
+		using dir = TempDir.createSync("omp-lease-shutdown-flush-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		const sessionFile = manager.getSessionFile()!;
+		manager.appendMessage(createAssistantMessage("seed-before-outage"));
+		manager.flushSync();
+
+		const enospc = () => {
+			throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+		};
+		const writeFailure = spyOn(fs, "writeSync").mockImplementation(enospc);
+		const rewriteFailure = spyOn(FileSessionStorage.prototype, "writeLinesSync").mockImplementation(enospc);
+		try {
+			manager.appendMessage({ role: "user", content: "outage-msg-1", timestamp: Date.now() });
+			manager.appendMessage({ role: "user", content: "outage-msg-2", timestamp: Date.now() });
+			// Backoff is now active; restore writes and immediately seal + close without waiting for the timer.
+			writeFailure.mockRestore();
+			rewriteFailure.mockRestore();
+			manager.appendMessage({ role: "user", content: "post-outage-msg", timestamp: Date.now() });
+			manager.seal();
+			await manager.close();
+		} finally {
+			writeFailure.mockRestore();
+			rewriteFailure.mockRestore();
+		}
+
+		const saved = fs.readFileSync(sessionFile, "utf8");
+		expect(saved).toContain("outage-msg-1");
+		expect(saved).toContain("outage-msg-2");
+		expect(saved).toContain("post-outage-msg");
+	}, 15_000);
+
+	it("pauses queued follow-ups and preserves agent-initiated messages without spinning, then resumes on recovery", async () => {
+		let modelCalls = 0;
+		const h = await createModeHarness({
+			setup: ({ authStorage }) => {
+				authStorage.keys.setRuntime("anthropic", "test-key");
+			},
+			agent: {
+				getApiKey: () => "test-key",
+				streamFn: (() => {
+					modelCalls++;
+					throw new Error("model-invoked-after-recovery");
+				}) as never,
+			},
+		});
+		const enospc = () => {
+			throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+		};
+		const writeFailure = spyOn(fs, "writeSync");
+		const rewriteFailure = spyOn(FileSessionStorage.prototype, "writeLinesSync");
+		try {
+			await h.mode.init();
+			await h.session.sessionManager.ensureOnDisk();
+			h.session.sessionManager.appendMessage(createAssistantMessage("seed"));
+			h.session.sessionManager.flushSync();
+
+			writeFailure.mockImplementation(enospc);
+			rewriteFailure.mockImplementation(enospc);
+			h.session.sessionManager.appendMessage({ role: "user", content: "fails-write", timestamp: Date.now() });
+
+			const startNow = Date.now();
+			setSystemTime(startNow + 65_000);
+			try {
+				// Queue a follow-up while turns are paused: event loop must NOT spin (timers must still tick).
+				let timerTicks = 0;
+				const ticker = setInterval(() => timerTicks++, 20);
+				try {
+					await h.session.followUp("queued-followup-while-paused");
+					await h.session.sendCustomMessage(
+						{
+							customType: "agent-wake",
+							content: "preserved-agent-msg",
+							display: true,
+						},
+						{ triggerTurn: true },
+					);
+					await Bun.sleep(120);
+				} finally {
+					clearInterval(ticker);
+				}
+				expect(timerTicks).toBeGreaterThanOrEqual(3);
+				expect(modelCalls).toBe(0);
+			} finally {
+				setSystemTime();
+			}
+
+			// Restore writes and verify flushSync() + recovery drains queued work without dropping it.
+			writeFailure.mockRestore();
+			rewriteFailure.mockRestore();
+			expect(() => h.session.sessionManager.flushSync()).not.toThrow();
+			await waitFor(() => modelCalls > 0, "queued work resumes after persistence recovery", 5_000);
+			expect(modelCalls).toBeGreaterThanOrEqual(1);
+		} finally {
+			writeFailure.mockRestore();
+			rewriteFailure.mockRestore();
+			setSystemTime();
+			await h.dispose();
+		}
+	}, 20_000);
 });

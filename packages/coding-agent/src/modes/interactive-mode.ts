@@ -147,7 +147,11 @@ import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
 import { type SessionContext } from "../session/session-context";
-import type { SessionManager, SessionPersistenceStatus } from "../session/session-manager";
+import {
+	formatPersistenceLastSaved,
+	type SessionManager,
+	type SessionPersistenceStatus,
+} from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import {
 	canAutoCreateWorktree,
@@ -2626,14 +2630,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Single side-effect point for title changes; registered before the init steps that can rename.
 		let persistenceBannerTimer: NodeJS.Timeout | undefined;
 		const PERSISTENCE_BANNER_KEY = "session-persistence";
-		const formatLastSavedClock = (timestamp: number | undefined): string => {
-			if (timestamp === undefined) return "never saved";
-			const date = new Date(timestamp);
-			const hh = String(date.getHours()).padStart(2, "0");
-			const mm = String(date.getMinutes()).padStart(2, "0");
-			const ss = String(date.getSeconds()).padStart(2, "0");
-			return `last save ${hh}:${mm}:${ss}`;
-		};
 		const syncPersistenceBanner = (): void => {
 			clearTimeout(persistenceBannerTimer);
 			persistenceBannerTimer = undefined;
@@ -2643,7 +2639,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.setHookWidget(PERSISTENCE_BANNER_KEY, undefined);
 				return;
 			}
-			const saved = formatLastSavedClock(status.lastSavedAt);
+			const saved = formatPersistenceLastSaved(status.lastSavedAt);
 			const line = status.turnsBlocked
 				? `Conversation not saved (${saved}) — new turns paused until saving works`
 				: `Conversation not saved (${saved}) — retrying`;

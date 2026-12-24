@@ -673,6 +673,7 @@ import {
 	cleanupEmptyMoveSession,
 	copySessionArtifacts,
 	extractSessionInit,
+	formatPersistenceLastSaved,
 	type SessionClaimHandle,
 	SessionManager,
 	type SessionPersistenceStatus,
@@ -902,15 +903,7 @@ class AgentStartPolicyChangedError extends Error {
 class PromptPreflightError extends Error {}
 
 function formatPersistenceTurnBlockedMessage(status: SessionPersistenceStatus): string {
-	let saved = "not yet saved";
-	if (status.lastSavedAt !== undefined) {
-		const date = new Date(status.lastSavedAt);
-		const hh = String(date.getHours()).padStart(2, "0");
-		const mm = String(date.getMinutes()).padStart(2, "0");
-		const ss = String(date.getSeconds()).padStart(2, "0");
-		saved = `last saved ${hh}:${mm}:${ss}`;
-	}
-	return `Conversation could not be saved (${saved}); pausing new model turns until saving works again.`;
+	return `Conversation could not be saved (${formatPersistenceLastSaved(status.lastSavedAt)}); pausing new model turns until saving works again.`;
 }
 
 /**
@@ -4083,6 +4076,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Stop starting new model turns once the session has gone unsaved past the
 		// turn-block threshold (~1 minute), registered only while persistence is
 		// failing so normal user aborts keep their interrupted turn for `/retry`.
+		// Agent evaluates gates live on every model call, including mid-run.
 		let removePersistenceGate: (() => void) | undefined;
 		const syncPersistenceGate = () => {
 			const failing = this.sessionManager.getPersistenceStatus?.().failing === true;
@@ -4091,9 +4085,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const reason = this.#refusePersistenceBlocked();
 					return reason ? { stop: true, reason } : undefined;
 				});
-			} else if (removePersistenceGate) {
-				removePersistenceGate();
-				removePersistenceGate = undefined;
+			} else {
+				if (removePersistenceGate) {
+					removePersistenceGate();
+					removePersistenceGate = undefined;
+				}
+				if (this.#queuedMessageDrainBlocked) {
+					this.#allowQueuedMessageDrainRetry();
+					if (!this.#isDisposed && this.agent.hasQueuedMessages()) {
+						this.#drainStrandedQueuedMessages();
+					}
+				}
+				if (!this.#isDisposed && this.#pendingNextTurnMessages.length > 0 && !this.isStreaming) {
+					void this.#promptQueuedHiddenNextTurnMessages().catch(() => {});
+				}
 			}
 		};
 		syncPersistenceGate();
@@ -7220,6 +7225,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			if (this.#refusePersistenceBlocked()) {
+				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			for (;;) {
@@ -13829,7 +13835,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
 		try {
-			if (this.#refusePersistenceBlocked()) return false;
+			if (this.#refusePersistenceBlocked()) {
+				this.#queueHiddenNextTurnMessage(message, false);
+				return false;
+			}
 			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {

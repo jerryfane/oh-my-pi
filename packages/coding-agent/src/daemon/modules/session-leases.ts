@@ -31,6 +31,8 @@ interface Lease {
 	startedAt: number | undefined;
 	/** Per-realm holder token for same-process reclaim across a timed-out bridge connection. */
 	holder?: string;
+	/** Monotonic per-bridge generation from the claiming realm so stale connections cannot reclaim newer ones. */
+	holderGen?: number;
 	/** When an orphan is released for good (ms since epoch). */
 	until?: number;
 	profile: string;
@@ -170,6 +172,7 @@ export class SessionLeasesModule implements DaemonModule {
 				claim.until <= now ||
 				(claim.startedAt !== undefined && typeof claim.startedAt !== "number") ||
 				(claim.holder !== undefined && !nonempty(claim.holder)) ||
+				(claim.holderGen !== undefined && typeof claim.holderGen !== "number") ||
 				(claim.session !== undefined && !sessionInfo(claim.session, claim.key))
 			) {
 				continue;
@@ -179,6 +182,7 @@ export class SessionLeasesModule implements DaemonModule {
 				pid: claim.pid,
 				startedAt: claim.startedAt,
 				holder: claim.holder,
+				holderGen: claim.holderGen,
 				until: claim.until,
 				profile: claim.profile,
 				refs: 0,
@@ -195,8 +199,8 @@ export class SessionLeasesModule implements DaemonModule {
 		for (const key of this.#claims.keys()) {
 			const lease = this.#lease(key);
 			if (!lease) continue;
-			const { pid, startedAt, holder, profile, session } = lease;
-			claims.push({ key, pid, startedAt, holder, profile, session, until: lease.until ?? until });
+			const { pid, startedAt, holder, holderGen, profile, session } = lease;
+			claims.push({ key, pid, startedAt, holder, holderGen, profile, session, until: lease.until ?? until });
 		}
 		if (claims.length) await Bun.write(this.#stateFile, JSON.stringify({ claims }));
 	}
@@ -342,17 +346,32 @@ export class SessionLeasesModule implements DaemonModule {
 			if (raw.holder !== undefined && !nonempty(raw.holder)) {
 				throw new Error("Invalid session lease holder");
 			}
+			if (
+				raw.holderGen !== undefined &&
+				(typeof raw.holderGen !== "number" || !Number.isInteger(raw.holderGen) || raw.holderGen <= 0)
+			) {
+				throw new Error("Invalid session lease holder generation");
+			}
 			const holder = nonempty(raw.holder) ? raw.holder : undefined;
+			const holderGen = typeof raw.holderGen === "number" ? raw.holderGen : undefined;
 			if (method === "updateOwner") {
 				if (!raw.session || !reentrant) throw new Error("No such session owner on this connection and profile");
 				if (this.#fences.size) throw new Error("Cannot update session owner information during a project move");
 				lease.session = raw.session;
 				return;
 			}
-			// The claiming process takes its orphan back as a writer reentering on a new connection.
-			const resumed = lease?.owner === undefined && lease?.pid === client.pid && lease.profile === profile;
+			// The claiming process takes its orphan back as a writer reentering on a new connection,
+			// refusing a stale older bridge generation from overtaking a newer one's orphan.
+			const resumed =
+				lease?.owner === undefined &&
+				lease?.pid === client.pid &&
+				lease.profile === profile &&
+				(holderGen === undefined || lease.holderGen === undefined || holderGen >= lease.holderGen);
 			// A timed-out client bridge can reconnect before the daemon observes its old connection close;
-			// if the existing holder is the exact same live process and realm holder, take the claim back.
+			// if the existing holder is the exact same live process and realm holder, allow a strictly
+			// newer bridge generation to take the claim back (never a stale older bridge).
+			const newerGeneration =
+				holderGen !== undefined && (lease?.holderGen === undefined || holderGen > lease.holderGen);
 			const reclaimed =
 				lease !== undefined &&
 				lease.owner !== undefined &&
@@ -360,6 +379,7 @@ export class SessionLeasesModule implements DaemonModule {
 				lease.profile === profile &&
 				holder !== undefined &&
 				lease.holder === holder &&
+				newerGeneration &&
 				lease.pid === client.pid &&
 				lease.startedAt !== undefined &&
 				isSameProcess(lease.pid, lease.startedAt);
@@ -385,9 +405,13 @@ export class SessionLeasesModule implements DaemonModule {
 					lease.until = undefined;
 					lease.refs = 1;
 					if (holder !== undefined) lease.holder = holder;
+					if (holderGen !== undefined) lease.holderGen = holderGen;
 				} else {
 					lease.refs++;
 					if (holder !== undefined && lease.holder === undefined) lease.holder = holder;
+					if (holderGen !== undefined && (lease.holderGen === undefined || holderGen > lease.holderGen)) {
+						lease.holderGen = holderGen;
+					}
 				}
 				if (raw.session) lease.session = raw.session;
 			} else {
@@ -396,6 +420,7 @@ export class SessionLeasesModule implements DaemonModule {
 					pid: client.pid,
 					startedAt: processStartTime(client.pid),
 					holder,
+					holderGen,
 					profile,
 					refs: 1,
 					session: raw.session,

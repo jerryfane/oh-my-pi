@@ -11,7 +11,10 @@ import type * as LiveProjectMove from "./live-project-move";
 import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
 
 export type LeaseRequest =
-	| { method: "claim"; params: { profile: string; key: string; session?: SessionOwnerInfo; holder?: string } }
+	| {
+			method: "claim";
+			params: { profile: string; key: string; session?: SessionOwnerInfo; holder?: string; holderGen?: number };
+	  }
 	| { method: "release"; params: { profile: string; key: string } }
 	| { method: "updateOwner"; params: { profile: string; key: string; session: SessionOwnerInfo } }
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
@@ -25,6 +28,7 @@ export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveContr
 // Storage is synchronous. Only this worker runs the asynchronous daemon client; its
 // dedicated reply port and futex do not pump user code inside a storage mutation.
 class LeaseBridge {
+	readonly generation = ++nextBridgeGeneration;
 	readonly #worker: Worker;
 	readonly #state = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT)); // [reply counter, connection lost, handoff wait ms]
 	readonly #replies: MessagePort;
@@ -169,6 +173,7 @@ const STALL_MAX_MS = 60_000;
 const OFFLINE_POLL_MS = 500;
 /** Stable per-realm token so a replacement bridge can reclaim a timed-out bridge's claim from this same process. */
 const LEASE_HOLDER_ID = crypto.randomUUID();
+let nextBridgeGeneration = 0;
 /** Endpoints whose daemon did not answer in time, and when a bridge may talk to each again. */
 const stalls = new Map<string, { retryAt: number; delayMs: number }>();
 
@@ -282,7 +287,13 @@ function enrollOffline(client: LeaseBridge, options: { force?: boolean } = {}): 
 		try {
 			const granted = client.request({
 				method: "claim",
-				params: { profile: lease.profile, key: lease.key, session: lease.session, holder: LEASE_HOLDER_ID },
+				params: {
+					profile: lease.profile,
+					key: lease.key,
+					session: lease.session,
+					holder: LEASE_HOLDER_ID,
+					holderGen: client.generation,
+				},
 			});
 			if (granted === null) return; // Endpoint present but still no running daemon or timed out.
 			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
@@ -400,7 +411,7 @@ export function claimLease(
 		assertProfile(profile);
 		const granted = client?.request({
 			method: "claim",
-			params: { profile, key, session, holder: LEASE_HOLDER_ID },
+			params: { profile, key, session, holder: LEASE_HOLDER_ID, holderGen: client.generation },
 		});
 		if (granted === false) return null;
 		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };

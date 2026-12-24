@@ -1290,6 +1290,16 @@ const PERSISTENCE_RETRY_MIN_MS = 1_000;
 const PERSISTENCE_RETRY_MAX_MS = 60_000;
 export const PERSISTENCE_TURN_BLOCK_MS = 60_000;
 
+/** Shared clock wording for persistence status banners and turn-block notices. */
+export function formatPersistenceLastSaved(lastSavedAt: number | undefined): string {
+	if (lastSavedAt === undefined) return "never saved";
+	const date = new Date(lastSavedAt);
+	const hh = String(date.getHours()).padStart(2, "0");
+	const mm = String(date.getMinutes()).padStart(2, "0");
+	const ss = String(date.getSeconds()).padStart(2, "0");
+	return `last save ${hh}:${mm}:${ss}`;
+}
+
 /**
  * Thrown by {@link SessionManager.forkFrom} when the fork source is missing.
  * The CLI maps this to a clean session-resolution failure at its own boundary
@@ -1736,7 +1746,7 @@ export class SessionManager {
 		}
 	}
 
-	#noteDiskFailure(errorLike: unknown): Error {
+	#noteDiskFailure(errorLike: unknown, options: { bumpBackoff?: boolean } = {}): Error {
 		const error = toError(errorLike);
 		const wasHealthy = this.#diskFailure === undefined;
 		if (!this.#diskFailure) this.#diskFailure = error;
@@ -1754,7 +1764,7 @@ export class SessionManager {
 			});
 			this.#notifyPersistenceErrorObservers(error);
 		}
-		this.#schedulePersistenceRetry();
+		this.#schedulePersistenceRetry(options);
 		if (wasHealthy) this.#notifyPersistenceStatusObservers();
 
 		return this.#diskFailure;
@@ -2433,8 +2443,7 @@ export class SessionManager {
 			}
 		} catch (err) {
 			this.#failedRewriteAttempts++;
-			this.#noteDiskFailure(err);
-			this.#schedulePersistenceRetry({ bumpBackoff: true });
+			this.#noteDiskFailure(err, { bumpBackoff: true });
 		}
 	}
 
@@ -2493,8 +2502,6 @@ export class SessionManager {
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return false;
 				if (this.#diskEpoch !== epoch) return false;
-				const blockError = this.#storage.getWriteBlockError?.(sessionFile);
-				if (blockError) throw blockError;
 				this.#storage.assertWriteLeaseSync?.(sessionFile);
 				// An entry that waited until here is in this body; one that waits from
 				// here on is not, and replaces the one read here.
@@ -4051,6 +4058,9 @@ export class SessionManager {
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
+		if (this.#diskFailure && !this.#released && !this.#storage.defersSyncPublish) {
+			this.retryPersistenceNow();
+		}
 		await this.#scheduleDiskWork(async () => {
 			if (this.#writer?.isOpen()) await this.#writer.flush();
 		});
@@ -4080,7 +4090,15 @@ export class SessionManager {
 		this.#moveWriter.assertWritable();
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#atomicEntryBatch) throw new Error("Cannot synchronously flush during an atomic session batch.");
-		if (this.#diskFailure) throw this.#diskFailure;
+		if (this.#diskFailure) {
+			// When backoff deferred a retry after a failed rewrite, give a recovered lease or
+			// disk one immediate save attempt; a freshly latched single append error still surfaces.
+			if (!this.#released && !this.#storage.defersSyncPublish && this.#failedRewriteAttempts > 0) {
+				this.retryPersistenceNow();
+			}
+			if (this.#diskFailure) throw this.#diskFailure;
+			return;
+		}
 		if (this.#fileIsCurrent && !this.#rewriteRequired) {
 			this.#writer?.flushSync?.();
 			const writerError = this.#writer?.getError();
@@ -4148,6 +4166,18 @@ export class SessionManager {
 	/** Flush, then close the append writer. */
 	async close(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
+		// Make one final save attempt ignoring backoff before releasing claims or closing
+		// so a session exiting after a transient outage does not lose its unsaved tail.
+		if (
+			this.#diskFailure &&
+			this.#persist &&
+			this.#sessionFile &&
+			!this.#entriesReleased &&
+			!this.#released &&
+			!this.#storage.defersSyncPublish
+		) {
+			this.retryPersistenceNow();
+		}
 		this.#stopPersistenceRetry();
 		if (!this.#persist) return;
 		// Closing gives up this process's ownership claims, those that switches in flight hold
@@ -4223,6 +4253,17 @@ export class SessionManager {
 	 */
 	seal(): void {
 		if (this.#released) return;
+		// Attempt one final save ignoring backoff before raising the terminal seal
+		// so shutdown after a recovered outage still flushes the in-memory tail.
+		if (
+			this.#diskFailure &&
+			this.#persist &&
+			this.#sessionFile &&
+			!this.#entriesReleased &&
+			!this.#storage.defersSyncPublish
+		) {
+			this.retryPersistenceNow();
+		}
 		this.#released = true;
 		this.#stopPersistenceRetry();
 		this.#diskEpoch++;
