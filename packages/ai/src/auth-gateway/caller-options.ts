@@ -117,6 +117,8 @@ const OPTION_TIERS = {
 	dumpRefusals: "server",
 	// Lets text the model writes run as a tool call: the host's decision, never a caller's.
 	textToolCalls: "server",
+	// Internal route-level flag set only by the auth-gateway /v1/messages handler.
+	maxTokensIncludesThinking: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;
 
 const TIERED_KEYS = Object.entries(OPTION_TIERS) as [keyof SimpleStreamOptions, OptionTier][];

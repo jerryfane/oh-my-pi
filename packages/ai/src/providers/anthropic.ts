@@ -638,6 +638,8 @@ export interface AnthropicOptions extends StreamOptions {
 	thinkingEnabled?: boolean;
 	/** Token budget for extended thinking (older models only). */
 	thinkingBudgetTokens?: number;
+	/** Caller's `maxTokens` already includes thinking tokens; skip buffer inflation. */
+	maxTokensIncludesThinking?: boolean;
 	/** Upstream wire model id override: `requestModelId ?? model.requestModelId ?? model.id`. */
 	requestModelId?: string;
 	/** Adaptive thinking effort, or `"adaptive"` for MiniMax's tag (no `output_config.effort`). */
@@ -4425,7 +4427,9 @@ function buildParams(
 	}
 
 	disableThinkingIfToolChoiceForced(params, model);
-	ensureMaxTokensForThinking(params, maxOutputTokens);
+	if (!options?.maxTokensIncludesThinking) {
+		ensureMaxTokensForThinking(params, maxOutputTokens);
+	}
 	applyPromptCaching(params, cacheControl);
 
 	return {
