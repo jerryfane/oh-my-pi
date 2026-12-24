@@ -8,7 +8,16 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/l
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
+import {
+	claimLease,
+	getProfileLeaseError,
+	type LeaseHandle,
+	localLeaseHeld,
+	onLeaseRecovered,
+	probeSessionLeases,
+	retryOfflineLeases,
+	updateSessionOwner,
+} from "./lease-client";
 export {
 	isSessionLeaseHeld,
 	probeSessionLeases,
@@ -243,6 +252,20 @@ export interface SessionStorage {
 		sessionPath: string,
 		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void>;
+	/**
+	 * Fast non-throwing check for an active lease/profile write refusal before
+	 * callers serialize a full transcript body.
+	 */
+	getWriteBlockError?(sessionPath: string): Error | undefined;
+	/**
+	 * Verify the write lease for `sessionPath` is held or acquirable before
+	 * serializing the full transcript body. Throws when refused.
+	 */
+	assertWriteLeaseSync?(sessionPath: string): void;
+	/** Attempt offline lease recovery; returns whether the profile has no lease block. */
+	retryWriteLease?(options?: { force?: boolean }): boolean;
+	/** Subscribe to notifications when a previously failed write lease recovers. */
+	onWriteLeaseRecovered?(cb: () => void): () => void;
 	/**
 	 * Serialize a synchronous mutation with the backend's writers. File storage
 	 * coordinates across processes when a daemon is running, otherwise only locally.
@@ -1068,6 +1091,32 @@ export class FileSessionStorage implements SessionStorage {
 			lease.release();
 			throw error;
 		}
+	}
+
+	/** Fast non-throwing check for a refused profile lease before building a transcript body. */
+	getWriteBlockError(_sessionPath: string): Error | undefined {
+		return getProfileLeaseError(this.profile ?? getSessionsDir());
+	}
+
+	/** Verify the publish lease is held or acquirable before building a full transcript body. */
+	assertWriteLeaseSync(sessionPath: string): void {
+		const target = path.resolve(sessionPublishTarget(sessionPath));
+		const profile = this.profile ?? getSessionsDir();
+		const lease = acquirePublishLease(profile, target);
+		lease.release();
+	}
+
+	/** Attempt offline lease recovery; returns whether the profile has no lease block. */
+	retryWriteLease(options: { force?: boolean } = {}): boolean {
+		return retryOfflineLeases(this.profile ?? getSessionsDir(), options);
+	}
+
+	/** Subscribe to notifications when this storage's profile lease recovers from a refusal. */
+	onWriteLeaseRecovered(cb: () => void): () => void {
+		const targetProfile = this.profile ?? getSessionsDir();
+		return onLeaseRecovered(profile => {
+			if (profile === targetProfile) cb();
+		});
 	}
 
 	/** Serialize close-time draft collection against the first durable append. */

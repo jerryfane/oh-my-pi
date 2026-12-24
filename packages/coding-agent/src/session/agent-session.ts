@@ -673,8 +673,10 @@ import {
 	cleanupEmptyMoveSession,
 	copySessionArtifacts,
 	extractSessionInit,
+	formatPersistenceLastSaved,
 	type SessionClaimHandle,
 	SessionManager,
+	type SessionPersistenceStatus,
 } from "./session-manager";
 import { customSessionStorage } from "./session-storage";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
@@ -899,6 +901,10 @@ class AgentStartPolicyChangedError extends Error {
 
 /** A missing model or credential rejects a prompt before it reaches the agent. */
 class PromptPreflightError extends Error {}
+
+function formatPersistenceTurnBlockedMessage(status: SessionPersistenceStatus): string {
+	return `Conversation could not be saved (${formatPersistenceLastSaved(status.lastSavedAt)}); pausing new model turns until saving works again.`;
+}
 
 /**
  * A user prompt was dropped before reaching the agent or session file.
@@ -1476,6 +1482,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	#pendingNextTurnMessagesValue: CustomMessage[] = [];
+	/** Subset of `#pendingNextTurnMessagesValue` parked specifically because persistence paused new turns. */
+	readonly #persistencePausedAgentMessages = new Set<CustomMessage>();
+	/** True only when `#queuedMessageDrainBlocked` was latched by a persistence turn refusal. */
+	#persistenceBlockedQueuedDrain = false;
 	/** Rows that arrived while a run was live (kept out of context, or {@link recordWithoutTurn}'s, seen from the next
 	 *  turn on); drawn and saved once it ends or the next prompt starts. */
 	#pendingExcludedRows: CustomMessage[] = [];
@@ -1492,6 +1502,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 	set #pendingNextTurnMessages(messages: CustomMessage[]) {
 		this.#pendingNextTurnMessagesValue = messages;
+		if (this.#persistencePausedAgentMessages.size > 0) {
+			const kept = new Set(messages);
+			for (const message of this.#persistencePausedAgentMessages) {
+				if (!kept.has(message)) this.#persistencePausedAgentMessages.delete(message);
+			}
+		}
 		this.#wakeQueueDrainWaiters();
 	}
 
@@ -2191,6 +2207,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#scheduleQueuedMessageDrain();
 		this.#resumeStrandedIrcAsides();
+		this.#resumePersistencePausedWork();
 	}
 
 	/** IRC records that arrive after the loop's final aside poll — or while an abort skipped that
@@ -4067,6 +4084,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(this.#costGate.onCapChange(syncCostCapGate));
 		this.addDisposer(() => removeCostCapGate?.());
 
+		// Stop starting new model turns once the session has gone unsaved past the
+		// turn-block threshold (~1 minute), registered only while persistence is
+		// failing so normal user aborts keep their interrupted turn for `/retry`.
+		// Agent evaluates gates live on every model call, including mid-run.
+		let removePersistenceGate: (() => void) | undefined;
+		const syncPersistenceGate = () => {
+			const failing = this.sessionManager.getPersistenceStatus?.().failing === true;
+			if (failing) {
+				removePersistenceGate ??= this.agent.addBeforeModelCall(() => {
+					const reason = this.#refusePersistenceBlocked();
+					return reason ? { stop: true, reason } : undefined;
+				});
+			} else {
+				if (removePersistenceGate) {
+					removePersistenceGate();
+					removePersistenceGate = undefined;
+				}
+				this.#resumePersistencePausedWork();
+			}
+		};
+		syncPersistenceGate();
+		const unsubscribePersistenceStatus = this.sessionManager.onPersistenceStatusChanged?.(syncPersistenceGate);
+		if (unsubscribePersistenceStatus) this.addDisposer(unsubscribePersistenceStatus);
+		this.addDisposer(() => removePersistenceGate?.());
+
 		const handoffHost: SessionHandoffHost = {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
@@ -4973,6 +5015,64 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!refusal) return undefined;
 		this.reportCostCapRefusal(refusal);
 		return refusal;
+	}
+
+	/**
+	 * Pause new model turns once the conversation has remained unsaved past the
+	 * grace window (~1 minute). Attempts one immediate persistence retry first so
+	 * recovery takes effect right away.
+	 */
+	#refusePersistenceBlocked(): string | undefined {
+		const initial = this.sessionManager.getPersistenceStatus?.();
+		if (!initial?.failing || !initial.turnsBlocked) return undefined;
+		if (this.sessionManager.retryPersistenceNow?.()) return undefined;
+		const status = this.sessionManager.getPersistenceStatus?.();
+		if (!status?.failing || !status.turnsBlocked) return undefined;
+		const message = formatPersistenceTurnBlockedMessage(status);
+		this.emitNotice("error", message, "session-persistence");
+		return message;
+	}
+
+	/**
+	 * Resume queued steers/follow-ups and agent-initiated messages that were paused
+	 * specifically because persistence blocked new turns, using the same connection
+	 * and session-transition guards as {@link #drainStrandedQueuedMessages}.
+	 */
+	#resumePersistencePausedWork(): void {
+		if (
+			this.#isDisposed ||
+			this.#abortInProgress ||
+			this.#unsubscribeAgent === undefined ||
+			this.#queueDrainPauseDepth > 0 ||
+			this.sessionManager.getPersistenceStatus?.().failing === true
+		) {
+			return;
+		}
+		if (this.#persistenceBlockedQueuedDrain) {
+			this.#persistenceBlockedQueuedDrain = false;
+			if (this.#queuedMessageDrainBlocked) {
+				this.#allowQueuedMessageDrainRetry();
+				if (this.agent.hasQueuedMessages()) {
+					this.#drainStrandedQueuedMessages();
+				}
+			}
+		}
+		if (
+			!this.isStreaming &&
+			!this.#advisors.autoResumeSuppressed &&
+			this.#persistencePausedAgentMessages.size > 0 &&
+			this.#clientBridge?.deferAgentInitiatedTurns !== true &&
+			this.#workPoolYieldItems.length === 0
+		) {
+			const next = this.#pendingNextTurnMessages.find(msg => this.#persistencePausedAgentMessages.has(msg));
+			if (next) {
+				this.#persistencePausedAgentMessages.delete(next);
+				this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(msg => msg !== next);
+				void this.#promptAgentInitiatedMessage(next).catch(() => {});
+			} else {
+				this.#persistencePausedAgentMessages.clear();
+			}
+		}
 	}
 
 	/** A gate seeded with this session file's recorded spend. */
@@ -7167,6 +7267,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
+				return { status: "skipped", reason: "session-unavailable" };
+			}
+			if (this.#refusePersistenceBlocked()) {
+				this.#persistenceBlockedQueuedDrain = this.agent.hasQueuedMessages();
+				this.#queuedMessageDrainBlocked = this.#persistenceBlockedQueuedDrain;
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			for (;;) {
@@ -9477,11 +9582,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#allowQueuedMessageDrainRetry(): void {
 		this.#queuedMessageDrainBlocked = false;
+		this.#persistenceBlockedQueuedDrain = false;
 	}
 
 	#reconcileQueuedMessageDrain(): void {
 		if (!this.agent.hasQueuedMessages()) {
 			this.#queuedMessageDrainBlocked = false;
+			this.#persistenceBlockedQueuedDrain = false;
 		}
 	}
 
@@ -12392,6 +12499,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// before the judges spares their calls and keeps `escalate` from moving a task that will not run.
 			const refusal = this.#refuseOverCostCap();
 			if (refusal) return refusal;
+			const persistenceBlocked = this.#refusePersistenceBlocked();
+			if (persistenceBlocked) throw new PromptPreflightError(persistenceBlocked);
 			// Auto-parallel splits typed prompts only; a skill prompt's body is instructions, not a list of tasks.
 			const autoParallel =
 				userTask && message.role === "user" ? this.#autoParallel.start(expandedText, setupAbort.signal) : undefined;
@@ -13774,6 +13883,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
 		try {
+			if (this.#refusePersistenceBlocked()) {
+				this.#persistencePausedAgentMessages.add(message);
+				this.#queueHiddenNextTurnMessage(message, false);
+				return false;
+			}
 			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
@@ -15745,6 +15859,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#sessionGeneration++;
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#queuedMessageDrainBlocked = false;
+			this.#persistenceBlockedQueuedDrain = false;
 			this.#usagePreflightReadyForNextModelCall = false;
 
 			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());

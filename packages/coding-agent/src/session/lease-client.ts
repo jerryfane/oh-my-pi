@@ -11,7 +11,10 @@ import type * as LiveProjectMove from "./live-project-move";
 import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
 
 export type LeaseRequest =
-	| { method: "claim"; params: { profile: string; key: string; session?: SessionOwnerInfo } }
+	| {
+			method: "claim";
+			params: { profile: string; key: string; session?: SessionOwnerInfo; holder?: string; holderGen?: number };
+	  }
 	| { method: "release"; params: { profile: string; key: string } }
 	| { method: "updateOwner"; params: { profile: string; key: string; session: SessionOwnerInfo } }
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
@@ -25,6 +28,7 @@ export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveContr
 // Storage is synchronous. Only this worker runs the asynchronous daemon client; its
 // dedicated reply port and futex do not pump user code inside a storage mutation.
 class LeaseBridge {
+	readonly generation = ++nextBridgeGeneration;
 	readonly #worker: Worker;
 	readonly #state = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT)); // [reply counter, connection lost, handoff wait ms]
 	readonly #replies: MessagePort;
@@ -113,7 +117,7 @@ class LeaseBridge {
 		const seen = Atomics.load(this.#state, 0);
 		Atomics.store(this.#state, 2, 0);
 		this.#worker.postMessage({ type: "request", ...request } satisfies LeaseWorkerInput);
-		if (!waitPast(this.#state, seen, 10_000)) {
+		if (!waitPast(this.#state, seen, REQUEST_TIMEOUT_MS)) {
 			const handoff = Atomics.load(this.#state, 2);
 			if (!handoff || !waitPast(this.#state, seen, handoff)) {
 				// A claim the daemon still grants on this connection stays this process's to take back.
@@ -163,8 +167,13 @@ function waitPast(state: Int32Array, seen: number, timeoutMs: number): boolean {
 }
 
 const bridges = new Map<string, LeaseBridge>();
+const REQUEST_TIMEOUT_MS = 10_000;
 const STALL_MIN_MS = 1_000;
 const STALL_MAX_MS = 60_000;
+const OFFLINE_POLL_MS = 500;
+/** Stable per-realm token so a replacement bridge can reclaim a timed-out bridge's claim from this same process. */
+const LEASE_HOLDER_ID = crypto.randomUUID();
+let nextBridgeGeneration = 0;
 /** Endpoints whose daemon did not answer in time, and when a bridge may talk to each again. */
 const stalls = new Map<string, { retryAt: number; delayMs: number }>();
 
@@ -209,11 +218,17 @@ interface HeldLease {
 	rawHolders: number;
 	error?: Error;
 }
+interface OfflineEntry {
+	endpoint: string;
+	retryAt: number;
+	delayMs: number;
+}
 const heldKeys = new Map<string, HeldLease>();
-const offline = new Map<HeldLease, string>();
+const offline = new Map<HeldLease, OfflineEntry>();
 // A managed descriptor can outlive the session's initial offline registration.
 // A refused enrollment must also stop that descriptor from writing unlocked.
 const failedProfiles = new Map<string, Set<HeldLease>>();
+const recoveryListeners = new Set<(profile: string) => void>();
 let retry: Timer | undefined;
 
 function stopEmptyRetry(): void {
@@ -223,46 +238,100 @@ function stopEmptyRetry(): void {
 	}
 }
 
+function clearEnrollmentFailure(lease: HeldLease): boolean {
+	if (!lease.error) return false;
+	lease.error = undefined;
+	const failed = failedProfiles.get(lease.profile);
+	if (failed) {
+		failed.delete(lease);
+		if (!failed.size) failedProfiles.delete(lease.profile);
+	}
+	return true;
+}
+
+function notifyLeaseRecovered(profile: string): void {
+	for (const listener of Array.from(recoveryListeners)) {
+		try {
+			listener(profile);
+		} catch (error) {
+			logger.warn("Session lease recovery listener failed", {
+				profile,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+}
+
 function failEnrollment(lease: HeldLease, error: unknown): void {
-	lease.error = error instanceof Error ? error : new Error(String(error));
+	const nextError = error instanceof Error ? error : new Error(String(error));
+	const shouldLog = lease.error?.message !== nextError.message;
+	lease.error = nextError;
 	let failed = failedProfiles.get(lease.profile);
 	if (!failed) failedProfiles.set(lease.profile, (failed = new Set()));
 	failed.add(lease);
-	logger.error("Could not enroll an offline session lease", { error: lease.error.message });
+	if (shouldLog) logger.error("Could not enroll an offline session lease", { error: nextError.message });
 }
 
-function enrollOffline(client: LeaseBridge): void {
-	for (const [lease, endpoint] of offline) {
-		if (endpoint !== client.endpoint) continue;
+function scheduleOfflineBackoff(entry: OfflineEntry, now = Date.now()): void {
+	const nextDelay = entry.delayMs > 0 ? Math.min(entry.delayMs * 2, STALL_MAX_MS) : STALL_MIN_MS;
+	entry.delayMs = nextDelay;
+	entry.retryAt = now + nextDelay;
+}
+
+function enrollOffline(client: LeaseBridge, options: { force?: boolean } = {}): void {
+	const now = Date.now();
+	const recoveredProfiles = new Set<string>();
+	for (const [lease, entry] of offline) {
+		if (entry.endpoint !== client.endpoint) continue;
+		if (!options.force && now < entry.retryAt) continue;
 		try {
 			const granted = client.request({
 				method: "claim",
-				params: { profile: lease.profile, key: lease.key, session: lease.session },
+				params: {
+					profile: lease.profile,
+					key: lease.key,
+					session: lease.session,
+					holder: LEASE_HOLDER_ID,
+					holderGen: client.generation,
+				},
 			});
-			if (granted === null) return; // Endpoint present but still no running daemon.
+			if (granted === null) return; // Endpoint present but still no running daemon or timed out.
 			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
 			lease.client = client;
+			const hadFailure = clearEnrollmentFailure(lease);
+			offline.delete(lease);
+			if (hadFailure) recoveredProfiles.add(lease.profile);
 		} catch (error) {
 			failEnrollment(lease, error);
+			// Keep the claim queued and retry with growing waits (1s doubling to 60s)
+			// instead of permanently poisoning the profile for the process lifetime.
+			scheduleOfflineBackoff(entry);
 		}
-		offline.delete(lease);
 	}
 	stopEmptyRetry();
+	for (const profile of recoveredProfiles) {
+		if (!failedProfiles.has(profile)) notifyLeaseRecovered(profile);
+	}
 }
 
 /**
  * The endpoint's bridge after enrolling its offline claims. Enrollment can lose the bridge (a restarting
  * daemon refused the claim), so it is resolved again for the caller's own request.
  */
-function enrolledBridge(target = daemonTarget()): LeaseBridge | undefined {
+function enrolledBridge(target = daemonTarget(), options: { force?: boolean } = {}): LeaseBridge | undefined {
 	const client = bridge(target);
 	if (!client || !offline.size) return client;
-	enrollOffline(client);
+	enrollOffline(client, options);
 	return bridge(target);
 }
 
 function watchOffline(lease: HeldLease, endpoint: string): void {
-	offline.set(lease, endpoint);
+	const existing = offline.get(lease);
+	if (existing) {
+		existing.endpoint = endpoint;
+	} else {
+		offline.set(lease, { endpoint, retryAt: 0, delayMs: 0 });
+	}
 	// A CLI can start its daemon lazily, after a draft has already opened.
 	// Idle drafts have no later append on which to notice that transition.
 	if (!retry)
@@ -271,14 +340,16 @@ function watchOffline(lease: HeldLease, endpoint: string): void {
 			try {
 				enrolledBridge(target);
 			} catch (error) {
-				for (const [pending, address] of offline) {
-					if (address !== target.endpoint) continue;
+				const now = Date.now();
+				for (const [pending, entry] of offline) {
+					if (entry.endpoint !== target.endpoint) continue;
+					if (now < entry.retryAt) continue;
 					failEnrollment(pending, error);
-					offline.delete(pending);
+					scheduleOfflineBackoff(entry, now);
 				}
 				stopEmptyRetry();
 			}
-		}, 500).unref();
+		}, OFFLINE_POLL_MS).unref();
 }
 
 /** Hand `lease` to the offline queue when its bridge lost the connection, before the host sees the worker's event. */
@@ -287,8 +358,37 @@ function recoverLost(lease: HeldLease): void {
 }
 
 function assertProfile(profile: string): void {
+	const error = getProfileLeaseError(profile);
+	if (error) throw error;
+}
+
+/** Fast non-throwing check for an active enrollment failure on `profile`. */
+export function getProfileLeaseError(profile: string): Error | undefined {
+	for (const lease of heldKeys.values()) {
+		if (lease.profile === profile) recoverLost(lease);
+	}
 	const failed = failedProfiles.get(profile);
-	if (failed) throw failed.values().next().value!.error;
+	return failed?.values().next().value?.error;
+}
+
+/** Subscribe to notifications when all previously failed leases for a profile enroll again. */
+export function onLeaseRecovered(cb: (profile: string) => void): () => void {
+	recoveryListeners.add(cb);
+	return () => {
+		recoveryListeners.delete(cb);
+	};
+}
+
+/** Attempt offline enrollment now (optionally bypassing per-lease backoff); returns true if `profile` has no lease error. */
+export function retryOfflineLeases(profile: string, options: { force?: boolean } = {}): boolean {
+	if (offline.size) {
+		try {
+			enrolledBridge(daemonTarget(), options);
+		} catch {
+			// Failure is already recorded on the lease.
+		}
+	}
+	return getProfileLeaseError(profile) === undefined;
 }
 
 /** A held key can be shared by managers/writers in this realm, but never by a GC reservation. */
@@ -309,7 +409,10 @@ export function claimLease(
 		const target = daemonTarget();
 		const client = enrolledBridge(target);
 		assertProfile(profile);
-		const granted = client?.request({ method: "claim", params: { profile, key, session } });
+		const granted = client?.request({
+			method: "claim",
+			params: { profile, key, session, holder: LEASE_HOLDER_ID, holderGen: client.generation },
+		});
 		if (granted === false) return null;
 		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
 		heldKeys.set(key, held);
@@ -331,11 +434,7 @@ export function claimLease(
 			if (--claim.refs !== 0) return;
 			heldKeys.delete(key);
 			if (offline.delete(claim)) stopEmptyRetry();
-			if (claim.error) {
-				const failed = failedProfiles.get(profile)!;
-				failed.delete(claim);
-				if (!failed.size) failedProfiles.delete(profile);
-			}
+			clearEnrollmentFailure(claim);
 			// A lost connection's claims expire in the daemon unless this process takes them back.
 			if (claim.client && !claim.client.lost) claim.client.request({ method: "release", params: { profile, key } });
 		},

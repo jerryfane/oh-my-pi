@@ -1635,7 +1635,10 @@ async function runLoopBody(
 					throw error;
 				}
 				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
-				if (config.beforeModelCall && signal?.aborted) {
+				const gateActive = config.hasBeforeModelCall
+					? config.hasBeforeModelCall()
+					: Boolean(config.beforeModelCall);
+				if (gateActive && signal?.aborted) {
 					gateResult = { stop: true };
 				}
 				if (gateResult?.stop) {

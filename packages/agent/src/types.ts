@@ -554,6 +554,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * the run is canceled or its deadline expires.
 	 */
 	beforeModelCall?: AgentBeforeModelCall;
+	/**
+	 * When provided alongside {@link beforeModelCall}, reports whether any gate is currently
+	 * active so the loop can install a live wrapper without altering abort semantics while idle.
+	 */
+	hasBeforeModelCall?: () => boolean;
 
 	/**
 	 * Called once per provider request, immediately before the stream function is invoked: after
