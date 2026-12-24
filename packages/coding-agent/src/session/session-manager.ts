@@ -1276,6 +1276,20 @@ export interface SessionPersistenceNotice {
 	to: string;
 }
 
+/** Live persistence health for pane warnings and turn-start gating. */
+export interface SessionPersistenceStatus {
+	readonly failing: boolean;
+	readonly error?: Error;
+	readonly unsavedSince?: number;
+	readonly lastSavedAt?: number;
+	readonly turnsBlocked: boolean;
+	readonly turnBlockMs: number;
+}
+
+const PERSISTENCE_RETRY_MIN_MS = 1_000;
+const PERSISTENCE_RETRY_MAX_MS = 60_000;
+export const PERSISTENCE_TURN_BLOCK_MS = 60_000;
+
 /**
  * Thrown by {@link SessionManager.forkFrom} when the fork source is missing.
  * The CLI maps this to a clean session-resolution failure at its own boundary
@@ -1412,6 +1426,14 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
+	#lastSavedAt: number | undefined;
+	#unsavedSince: number | undefined;
+	#failedRewriteAttempts = 0;
+	#retryDelayMs = 0;
+	#retryNextAt = 0;
+	#retryTimer: Timer | undefined;
+	#retryInFlight = false;
+	#unsubscribeLeaseRecovery: (() => void) | undefined;
 	/** FIFO reservation for atomic batches and authoritative recovery. */
 	#atomicPersistenceTail: Promise<void> = Promise.resolve();
 	/** Observer notifications withheld until their entries are proven durable. */
@@ -1480,6 +1502,7 @@ export class SessionManager {
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
+	#persistenceStatusCallbacks = new Set<(status: SessionPersistenceStatus) => void>();
 	#persistenceNoticeCallbacks = new Set<(notice: SessionPersistenceNotice) => void>();
 	/** Every notice raised so far, replayed to each later subscriber. */
 	#persistenceNotices: SessionPersistenceNotice[] = [];
@@ -1623,9 +1646,32 @@ export class SessionManager {
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, false);
 	}
 
+	#stopPersistenceRetry(): void {
+		if (this.#retryTimer) {
+			clearTimeout(this.#retryTimer);
+			this.#retryTimer = undefined;
+		}
+		if (this.#unsubscribeLeaseRecovery) {
+			this.#unsubscribeLeaseRecovery();
+			this.#unsubscribeLeaseRecovery = undefined;
+		}
+	}
+
+	#notifyPersistenceStatusObservers(): void {
+		const status = this.getPersistenceStatus();
+		for (const observer of this.#persistenceStatusCallbacks) this.#invokePersistenceObserver(observer, status);
+	}
+
 	#clearDiskError(): void {
+		const wasFailing = this.#diskFailure !== undefined || this.#unsavedSince !== undefined;
 		this.#diskFailure = undefined;
 		this.#diskFailureLogged = false;
+		this.#unsavedSince = undefined;
+		this.#failedRewriteAttempts = 0;
+		this.#retryDelayMs = 0;
+		this.#retryNextAt = 0;
+		this.#stopPersistenceRetry();
+		if (wasFailing) this.#notifyPersistenceStatusObservers();
 	}
 
 	/**
@@ -1646,9 +1692,55 @@ export class SessionManager {
 		for (const observer of this.#persistenceErrorCallbacks) this.#invokePersistenceObserver(observer, error);
 	}
 
+	#schedulePersistenceRetry(options: { bumpBackoff?: boolean } = {}): void {
+		if (this.#released || !this.#persist || !this.#sessionFile || !this.#diskFailure) return;
+		const now = Date.now();
+		if (options.bumpBackoff) {
+			this.#retryDelayMs =
+				this.#retryDelayMs > 0
+					? Math.min(this.#retryDelayMs * 2, PERSISTENCE_RETRY_MAX_MS)
+					: PERSISTENCE_RETRY_MIN_MS;
+			this.#retryNextAt = now + this.#retryDelayMs;
+		} else if (this.#retryDelayMs === 0) {
+			this.#retryDelayMs = PERSISTENCE_RETRY_MIN_MS;
+			this.#retryNextAt = now + this.#retryDelayMs;
+		}
+		if (!this.#unsubscribeLeaseRecovery && this.#storage.onWriteLeaseRecovered) {
+			this.#unsubscribeLeaseRecovery = this.#storage.onWriteLeaseRecovered(() => {
+				this.#retryNextAt = 0;
+				this.#attemptPersistenceRetry();
+			});
+		}
+		if (this.#retryTimer) return;
+		const waitMs = Math.max(0, this.#retryNextAt - now);
+		this.#retryTimer = setTimeout(() => {
+			this.#retryTimer = undefined;
+			this.#attemptPersistenceRetry();
+		}, waitMs);
+		this.#retryTimer.unref?.();
+	}
+
+	#attemptPersistenceRetry(options: { forceLeaseRetry?: boolean } = {}): boolean {
+		if (this.#retryInFlight || this.#released || !this.#persist || !this.#sessionFile) {
+			return this.#diskFailure === undefined;
+		}
+		if (!this.#diskFailure) return true;
+		this.#retryInFlight = true;
+		try {
+			this.#storage.retryWriteLease?.({ force: options.forceLeaseRetry === true });
+			this.#rewriteSynchronously();
+			return this.#diskFailure === undefined;
+		} finally {
+			this.#retryInFlight = false;
+			if (this.#diskFailure && !this.#released) this.#schedulePersistenceRetry();
+		}
+	}
+
 	#noteDiskFailure(errorLike: unknown): Error {
 		const error = toError(errorLike);
+		const wasHealthy = this.#diskFailure === undefined;
 		if (!this.#diskFailure) this.#diskFailure = error;
+		if (this.#unsavedSince === undefined) this.#unsavedSince = Date.now();
 		// A line that failed to land leaves its blob refs unreferenced on disk,
 		// so the next persist must re-check those blobs instead of trusting the memo.
 		forgetExternalizedBlobs(this.#blobs);
@@ -1662,6 +1754,8 @@ export class SessionManager {
 			});
 			this.#notifyPersistenceErrorObservers(error);
 		}
+		this.#schedulePersistenceRetry();
+		if (wasHealthy) this.#notifyPersistenceStatusObservers();
 
 		return this.#diskFailure;
 	}
@@ -2121,10 +2215,12 @@ export class SessionManager {
 	}
 	#recordDurableAppend(line: string): void {
 		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
+		this.#lastSavedAt = Date.now();
 	}
 
 	#recordFullRewrite(bytes: number): void {
 		this.#expectedDiskSize = bytes;
+		this.#lastSavedAt = Date.now();
 	}
 
 	/**
@@ -2256,7 +2352,10 @@ export class SessionManager {
 		if (!targetPath) return;
 
 		try {
+			const blockError = this.#storage.getWriteBlockError?.(targetPath);
+			if (blockError) throw blockError;
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
+			this.#storage.assertWriteLeaseSync?.(targetPath);
 			let body = this.#serializeBody();
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
@@ -2333,7 +2432,9 @@ export class SessionManager {
 				this.#hasTitleSlot = true;
 			}
 		} catch (err) {
+			this.#failedRewriteAttempts++;
 			this.#noteDiskFailure(err);
+			this.#schedulePersistenceRetry({ bumpBackoff: true });
 		}
 	}
 
@@ -2392,6 +2493,9 @@ export class SessionManager {
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return false;
 				if (this.#diskEpoch !== epoch) return false;
+				const blockError = this.#storage.getWriteBlockError?.(sessionFile);
+				if (blockError) throw blockError;
+				this.#storage.assertWriteLeaseSync?.(sessionFile);
 				// An entry that waited until here is in this body; one that waits from
 				// here on is not, and replaces the one read here.
 				const waitingInBody: SessionEntry | undefined = this.#unsavedWaitingEntry;
@@ -2509,11 +2613,18 @@ export class SessionManager {
 			return;
 		}
 		if (this.#diskFailure) {
-			// The failed entry and any later entries remain in memory. A full
-			// replacement is the writability probe and restores all of them once
-			// transient storage pressure clears.
+			// The failed entry and any later entries remain in memory. While a
+			// lease is refused or a rewrite has already failed, retry one attempt
+			// at a time with growing waits instead of rebuilding the whole body
+			// on every entry.
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
+			const leaseBlocked = this.#storage.getWriteBlockError?.(this.#sessionFile) !== undefined;
+			const immediateRetryCap = this.#storage.defersSyncPublish ? 2 : 0;
+			if (leaseBlocked || this.#failedRewriteAttempts > immediateRetryCap) {
+				this.#schedulePersistenceRetry();
+				return;
+			}
 		}
 
 		// Lazy gate: a brand-new session is not written until it has an assistant
@@ -3315,6 +3426,13 @@ export class SessionManager {
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
+		try {
+			this.#lastSavedAt = this.#storage.existsSync(resolvedSessionFile)
+				? this.#storage.statSync(resolvedSessionFile).mtimeMs
+				: Date.now();
+		} catch {
+			this.#lastSavedAt = Date.now();
+		}
 		this.#rewriteRequired = migrated || loaded.malformedRecords > 0;
 		this.#loadedMalformedRecords = loaded.malformedRecords;
 		this.#forceFileCreation = true;
@@ -4030,6 +4148,7 @@ export class SessionManager {
 	/** Flush, then close the append writer. */
 	async close(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
+		this.#stopPersistenceRetry();
 		if (!this.#persist) return;
 		// Closing gives up this process's ownership claims, those that switches in flight hold
 		// included; a later write reclaims the session.
@@ -4105,6 +4224,7 @@ export class SessionManager {
 	seal(): void {
 		if (this.#released) return;
 		this.#released = true;
+		this.#stopPersistenceRetry();
 		this.#diskEpoch++;
 	}
 
@@ -4545,6 +4665,38 @@ export class SessionManager {
 		return () => {
 			this.#persistenceErrorCallbacks.delete(cb);
 		};
+	}
+
+	/** Current durability status, including when the conversation was last saved and whether turns should pause. */
+	getPersistenceStatus(now = Date.now()): SessionPersistenceStatus {
+		const failing = this.#diskFailure !== undefined;
+		const unsavedSince = this.#unsavedSince;
+		const turnsBlocked = failing && unsavedSince !== undefined && now - unsavedSince >= PERSISTENCE_TURN_BLOCK_MS;
+		return {
+			failing,
+			error: this.#diskFailure,
+			unsavedSince,
+			lastSavedAt: this.#lastSavedAt,
+			turnsBlocked,
+			turnBlockMs: PERSISTENCE_TURN_BLOCK_MS,
+		};
+	}
+
+	/** Subscribe to persistence failure/recovery transitions; replays immediately when already failing. */
+	onPersistenceStatusChanged(cb: (status: SessionPersistenceStatus) => void): () => void {
+		this.#persistenceStatusCallbacks.add(cb);
+		const status = this.getPersistenceStatus();
+		if (status.failing) this.#invokePersistenceObserver(cb, status);
+		return () => {
+			this.#persistenceStatusCallbacks.delete(cb);
+		};
+	}
+
+	/** Attempt an immediate single-flight persistence retry (returns true when saving is healthy). */
+	retryPersistenceNow(): boolean {
+		if (!this.#diskFailure) return true;
+		this.#retryNextAt = 0;
+		return this.#attemptPersistenceRetry({ forceLeaseRetry: true });
 	}
 
 	/**

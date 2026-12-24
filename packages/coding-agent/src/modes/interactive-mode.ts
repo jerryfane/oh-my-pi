@@ -147,7 +147,7 @@ import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
 import { type SessionContext } from "../session/session-context";
-import type { SessionManager } from "../session/session-manager";
+import type { SessionManager, SessionPersistenceStatus } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import {
 	canAutoCreateWorktree,
@@ -2624,15 +2624,59 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#syncVimStatus();
 		void this.#syncSessionPinned();
 		// Single side-effect point for title changes; registered before the init steps that can rename.
+		let persistenceBannerTimer: NodeJS.Timeout | undefined;
+		const PERSISTENCE_BANNER_KEY = "session-persistence";
+		const formatLastSavedClock = (timestamp: number | undefined): string => {
+			if (timestamp === undefined) return "never saved";
+			const date = new Date(timestamp);
+			const hh = String(date.getHours()).padStart(2, "0");
+			const mm = String(date.getMinutes()).padStart(2, "0");
+			const ss = String(date.getSeconds()).padStart(2, "0");
+			return `last save ${hh}:${mm}:${ss}`;
+		};
+		const syncPersistenceBanner = (): void => {
+			clearTimeout(persistenceBannerTimer);
+			persistenceBannerTimer = undefined;
+			const status: SessionPersistenceStatus | undefined = this.sessionManager.getPersistenceStatus?.();
+			if (!status?.failing) {
+				this.setHookStatus(PERSISTENCE_BANNER_KEY, undefined);
+				this.setHookWidget(PERSISTENCE_BANNER_KEY, undefined);
+				return;
+			}
+			const saved = formatLastSavedClock(status.lastSavedAt);
+			const line = status.turnsBlocked
+				? `Conversation not saved (${saved}) — new turns paused until saving works`
+				: `Conversation not saved (${saved}) — retrying`;
+			const activeTheme = currentTheme();
+			this.setHookStatus(PERSISTENCE_BANNER_KEY, activeTheme.fg("warning", line));
+			this.setHookWidget(PERSISTENCE_BANNER_KEY, [activeTheme.fg("warning", `⚠ ${line}`)], {
+				placement: "aboveEditor",
+			});
+			if (!status.turnsBlocked && status.unsavedSince !== undefined) {
+				const remaining = Math.max(50, status.unsavedSince + status.turnBlockMs - Date.now());
+				persistenceBannerTimer = setTimeout(syncPersistenceBanner, remaining);
+				persistenceBannerTimer.unref?.();
+			}
+		};
+		const unsubscribePersistenceStatus = this.sessionManager.onPersistenceStatusChanged?.(() =>
+			syncPersistenceBanner(),
+		);
+		syncPersistenceBanner();
 		this.#eventBusUnsubscribers.push(
+			() => {
+				clearTimeout(persistenceBannerTimer);
+				persistenceBannerTimer = undefined;
+				unsubscribePersistenceStatus?.();
+			},
 			this.sessionManager.onPersistenceError(error => {
 				const detail = truncateToWidth(
 					replaceTabs(sanitizeText(error.message)).replace(/[\r\n]+/g, " "),
 					TRUNCATE_LENGTHS.LINE,
 				);
 				this.showWarning(
-					`Session persistence failed: ${detail}. Unsaved entries remain in memory; persistence will retry on the next entry.`,
+					`Session persistence failed: ${detail}. Unsaved entries remain in memory; persistence will retry automatically.`,
 				);
+				syncPersistenceBanner();
 			}),
 			this.sessionManager.onPersistenceNotice(notice => this.showWarning(formatPersistenceNotice(notice))),
 			this.sessionManager.onSessionNameChanged(() => {
@@ -2643,6 +2687,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.registerSessionChangeCallback(() => {
 				reportTernSession();
 				void this.#syncSessionPinned();
+				syncPersistenceBanner();
 			}),
 		);
 		this.#syncEditorMaxHeight();

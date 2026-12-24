@@ -675,6 +675,7 @@ import {
 	extractSessionInit,
 	type SessionClaimHandle,
 	SessionManager,
+	type SessionPersistenceStatus,
 } from "./session-manager";
 import { customSessionStorage } from "./session-storage";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
@@ -899,6 +900,18 @@ class AgentStartPolicyChangedError extends Error {
 
 /** A missing model or credential rejects a prompt before it reaches the agent. */
 class PromptPreflightError extends Error {}
+
+function formatPersistenceTurnBlockedMessage(status: SessionPersistenceStatus): string {
+	let saved = "not yet saved";
+	if (status.lastSavedAt !== undefined) {
+		const date = new Date(status.lastSavedAt);
+		const hh = String(date.getHours()).padStart(2, "0");
+		const mm = String(date.getMinutes()).padStart(2, "0");
+		const ss = String(date.getSeconds()).padStart(2, "0");
+		saved = `last saved ${hh}:${mm}:${ss}`;
+	}
+	return `Conversation could not be saved (${saved}); pausing new model turns until saving works again.`;
+}
 
 /**
  * A user prompt was dropped before reaching the agent or session file.
@@ -4067,6 +4080,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(this.#costGate.onCapChange(syncCostCapGate));
 		this.addDisposer(() => removeCostCapGate?.());
 
+		// Stop starting new model turns once the session has gone unsaved past the
+		// turn-block threshold (~1 minute), registered only while persistence is
+		// failing so normal user aborts keep their interrupted turn for `/retry`.
+		let removePersistenceGate: (() => void) | undefined;
+		const syncPersistenceGate = () => {
+			const failing = this.sessionManager.getPersistenceStatus?.().failing === true;
+			if (failing) {
+				removePersistenceGate ??= this.agent.addBeforeModelCall(() => {
+					const reason = this.#refusePersistenceBlocked();
+					return reason ? { stop: true, reason } : undefined;
+				});
+			} else if (removePersistenceGate) {
+				removePersistenceGate();
+				removePersistenceGate = undefined;
+			}
+		};
+		syncPersistenceGate();
+		const unsubscribePersistenceStatus = this.sessionManager.onPersistenceStatusChanged?.(syncPersistenceGate);
+		if (unsubscribePersistenceStatus) this.addDisposer(unsubscribePersistenceStatus);
+		this.addDisposer(() => removePersistenceGate?.());
+
 		const handoffHost: SessionHandoffHost = {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
@@ -4973,6 +5007,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!refusal) return undefined;
 		this.reportCostCapRefusal(refusal);
 		return refusal;
+	}
+
+	/**
+	 * Pause new model turns once the conversation has remained unsaved past the
+	 * grace window (~1 minute). Attempts one immediate persistence retry first so
+	 * recovery takes effect right away.
+	 */
+	#refusePersistenceBlocked(): string | undefined {
+		const initial = this.sessionManager.getPersistenceStatus?.();
+		if (!initial?.failing || !initial.turnsBlocked) return undefined;
+		if (this.sessionManager.retryPersistenceNow?.()) return undefined;
+		const status = this.sessionManager.getPersistenceStatus?.();
+		if (!status?.failing || !status.turnsBlocked) return undefined;
+		const message = formatPersistenceTurnBlockedMessage(status);
+		this.emitNotice("error", message, "session-persistence");
+		return message;
 	}
 
 	/** A gate seeded with this session file's recorded spend. */
@@ -7167,6 +7217,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
+				return { status: "skipped", reason: "session-unavailable" };
+			}
+			if (this.#refusePersistenceBlocked()) {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			for (;;) {
@@ -12392,6 +12445,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// before the judges spares their calls and keeps `escalate` from moving a task that will not run.
 			const refusal = this.#refuseOverCostCap();
 			if (refusal) return refusal;
+			const persistenceBlocked = this.#refusePersistenceBlocked();
+			if (persistenceBlocked) throw new PromptPreflightError(persistenceBlocked);
 			// Auto-parallel splits typed prompts only; a skill prompt's body is instructions, not a list of tasks.
 			const autoParallel =
 				userTask && message.role === "user" ? this.#autoParallel.start(expandedText, setupAbort.signal) : undefined;
@@ -13774,6 +13829,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
 		try {
+			if (this.#refusePersistenceBlocked()) return false;
 			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
