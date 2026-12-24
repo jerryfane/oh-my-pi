@@ -1844,6 +1844,20 @@ export interface AssistantMessage {
 	 */
 	upstreamModel?: string;
 	/**
+	 * First model name explicitly reported by the upstream provider in the
+	 * delivered attempt (for example Anthropic `message_start.message.model`),
+	 * independent of the requested model id. Undefined when the provider did
+	 * not name a model.
+	 */
+	providerModel?: string;
+	/**
+	 * Distinct non-empty model names reported by the upstream provider in the
+	 * delivered attempt when more than one appeared (for example
+	 * `message_start.message.model` differing from a signed thinking block or
+	 * server-side fallback model). Undefined when zero or one name was seen.
+	 */
+	providerModels?: string[];
+	/**
 	 * Service tier the provider reported serving this turn, when the API echoes
 	 * one (`response.service_tier`), falling back to the tier the request carried
 	 * when the response omits the echo. Absent when the provider reports no tier

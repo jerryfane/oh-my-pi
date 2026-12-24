@@ -808,6 +808,16 @@ export function encodeStream(
 				open.delete(contentIndex);
 			};
 
+			let upstreamCommentEmitted = false;
+			const emitUpstreamComment = (message: AssistantMessage | undefined) => {
+				if (upstreamCommentEmitted || !control?.formatUpstreamComment) return;
+				const comment = control.formatUpstreamComment(message);
+				if (!comment) return;
+				upstreamCommentEmitted = true;
+				controller.enqueue(ENCODER.encode(comment));
+			};
+			let lastPartial: AssistantMessage | undefined;
+
 			pingTimer = setInterval(() => {
 				try {
 					if (cancelled) {
@@ -828,6 +838,7 @@ export function encodeStream(
 				}
 				for await (const ev of events) {
 					if (cancelled) return;
+					if ("partial" in ev) lastPartial = ev.partial;
 					switch (ev.type) {
 						case "start":
 							ensureStart(ev.partial);
@@ -971,12 +982,14 @@ export function encodeStream(
 									usage: encodeUsage(ev.message),
 								}),
 							);
+							emitUpstreamComment(ev.message);
 							controller.enqueue(sseFrame("message_stop", { type: "message_stop" }));
 							controller.close();
 							return;
 						}
 						case "error": {
 							const msg = ev.error.errorMessage ?? "stream error";
+							emitUpstreamComment(ev.error);
 							controller.enqueue(
 								sseFrame("error", { type: "error", error: { type: "api_error", message: msg } }),
 							);
@@ -997,10 +1010,12 @@ export function encodeStream(
 						usage: ZERO_WIRE_USAGE,
 					}),
 				);
+				emitUpstreamComment(lastPartial);
 				controller.enqueue(sseFrame("message_stop", { type: "message_stop" }));
 				controller.close();
 			} catch (err) {
 				if (!cancelled) {
+					emitUpstreamComment(lastPartial);
 					controller.enqueue(
 						sseFrame("error", {
 							type: "error",
@@ -1032,9 +1047,9 @@ export function encodeStream(
  * See https://docs.anthropic.com/en/api/errors. Returned as a `Response` so
  * the gateway can hand it straight back to the client without extra wrapping.
  */
-export function formatError(status: number, type: string, message: string): Response {
+export function formatError(status: number, type: string, message: string, headers?: Record<string, string>): Response {
 	return new Response(JSON.stringify({ type: "error", error: { type, message } }), {
 		status,
-		headers: { "Content-Type": "application/json" },
+		headers: headers ? { ...headers, "Content-Type": "application/json" } : { "Content-Type": "application/json" },
 	});
 }

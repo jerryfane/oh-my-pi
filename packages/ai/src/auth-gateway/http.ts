@@ -9,7 +9,7 @@ import * as os from "node:os";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getInstallId } from "@oh-my-pi/pi-utils";
 import { extractClaudeMetadataSessionId } from "../providers/anthropic-identity";
-import type { Api, Model, ServiceTier } from "../types";
+import type { Api, AssistantMessage, Model, ServiceTier } from "../types";
 import type { ClientUsageIdentity } from "../usage";
 
 const JSON_HEADERS = {
@@ -146,6 +146,136 @@ export function gatewayResponseHeaders(
 		headers["openai-processing-ms"] = elapsed;
 	}
 	return headers;
+}
+
+const MAX_SSE_UPSTREAM_COMMENT_BYTES = 1024;
+const SSE_UPSTREAM_COMMENT_PREFIX = ": omp-upstream ";
+const SSE_UPSTREAM_COMMENT_SUFFIX = "\n\n";
+
+function sanitizeUpstreamModelName(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	// Strip ASCII control characters (including CR/LF) so neither HTTP headers
+	// nor single-line SSE comments can be split or injected.
+	const cleaned = value.replace(/[\x00-\x1f\x7f]/g, "").trim();
+	return cleaned.length > 0 ? cleaned : undefined;
+}
+
+/**
+ * Distinct upstream model names explicitly reported by the provider on the
+ * delivered attempt, in observation order. Returns an empty list when unknown;
+ * never falls back to the requested model id.
+ */
+export function extractUpstreamModels(message: AssistantMessage | undefined): string[] {
+	if (!message) return [];
+	const models: string[] = [];
+	const push = (raw: unknown): void => {
+		const name = sanitizeUpstreamModelName(raw);
+		if (name && !models.includes(name)) models.push(name);
+	};
+	push(message.providerModel);
+	if (message.providerModels) {
+		for (const candidate of message.providerModels) push(candidate);
+	}
+	push(message.upstreamModel);
+	return models;
+}
+
+function normalizeUpstreamAttempts(attempts: number | undefined): number | undefined {
+	return typeof attempts === "number" && Number.isInteger(attempts) && attempts > 0 ? attempts : undefined;
+}
+
+function sanitizeHeaderValue(value: string): string | undefined {
+	// HTTP header field values must be ByteString-safe printable ASCII so a
+	// non-ASCII provider model string can never throw in `new Response()`.
+	const cleaned = value.replace(/[^\x20-\x7e]/g, "").trim();
+	return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function escapeJsonForAsciiHeader(value: unknown): string {
+	return JSON.stringify(value).replace(/[^\x20-\x7e]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/**
+ * Upstream model and attempt-count headers for `/v1/messages` responses.
+ * Unknown model names and uncountable send paths are omitted rather than
+ * substituted with defaults.
+ */
+export function upstreamResponseHeaders(info: {
+	message?: AssistantMessage;
+	attempts?: number;
+}): Record<string, string> {
+	const headers: Record<string, string> = {};
+	const models = extractUpstreamModels(info.message);
+	if (models.length > 0) {
+		const primaryHeader = sanitizeHeaderValue(models[0]);
+		if (primaryHeader) {
+			headers["x-omp-upstream-model"] = primaryHeader;
+		}
+		if (models.length > 1) {
+			headers["x-omp-upstream-models"] = escapeJsonForAsciiHeader(models);
+		}
+	}
+	const attempts = normalizeUpstreamAttempts(info.attempts);
+	if (attempts !== undefined) {
+		headers["x-omp-upstream-attempts"] = String(attempts);
+	}
+	return headers;
+}
+
+function encodeUpstreamSseCommentPayload(payload: Record<string, unknown>): string {
+	const jsonText = JSON.stringify(payload)
+		.replace(/\u2028/g, "\\u2028")
+		.replace(/\u2029/g, "\\u2029");
+	return `${SSE_UPSTREAM_COMMENT_PREFIX}${jsonText}${SSE_UPSTREAM_COMMENT_SUFFIX}`;
+}
+
+/**
+ * Single-line SSE comment block carrying the provider-reported model name(s)
+ * and total upstream HTTP attempt count for streaming `/v1/messages` answers.
+ * Always valid escaped single-line JSON terminated by a blank line and bounded
+ * to at most 1 KiB UTF-8.
+ */
+export function formatUpstreamSseComment(info: { message?: AssistantMessage; attempts?: number }): string {
+	const models = extractUpstreamModels(info.message);
+	const attempts = normalizeUpstreamAttempts(info.attempts);
+
+	const build = (model: string | null, extraModels?: string[]): string => {
+		const payload: Record<string, unknown> = { model };
+		if (extraModels && extraModels.length > 1) payload.models = extraModels;
+		if (attempts !== undefined) payload.attempts = attempts;
+		return encodeUpstreamSseCommentPayload(payload);
+	};
+
+	const primary = models[0] ?? null;
+	const full = build(primary, models.length > 1 ? models : undefined);
+	if (Buffer.byteLength(full, "utf8") <= MAX_SSE_UPSTREAM_COMMENT_BYTES) return full;
+
+	// Drop the auxiliary `models` array first so `model` and `attempts` stay intact.
+	const withoutList = build(primary);
+	if (Buffer.byteLength(withoutList, "utf8") <= MAX_SSE_UPSTREAM_COMMENT_BYTES) return withoutList;
+
+	// Pathologically long single model name: binary-search UTF-16 prefix without
+	// splitting surrogate pairs so the full SSE comment stays within 1 KiB.
+	if (primary !== null) {
+		let lo = 0;
+		let hi = primary.length;
+		while (lo < hi) {
+			const mid = (lo + hi + 1) >> 1;
+			const code = primary.charCodeAt(mid - 1);
+			const end = code >= 0xd800 && code <= 0xdbff ? mid - 1 : mid;
+			const candidate = build(primary.slice(0, end));
+			if (Buffer.byteLength(candidate, "utf8") <= MAX_SSE_UPSTREAM_COMMENT_BYTES) {
+				lo = mid;
+			} else {
+				hi = mid - 1;
+			}
+		}
+		const end = lo > 0 && primary.charCodeAt(lo - 1) >= 0xd800 && primary.charCodeAt(lo - 1) <= 0xdbff ? lo - 1 : lo;
+		const truncated = build(end > 0 ? primary.slice(0, end) : null);
+		if (Buffer.byteLength(truncated, "utf8") <= MAX_SSE_UPSTREAM_COMMENT_BYTES) return truncated;
+	}
+
+	return build(null);
 }
 
 /**

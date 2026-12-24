@@ -71,7 +71,7 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
 export function transportFetch(
 	model: Model<Api>,
 	fetchImpl: FetchImpl | undefined,
-	beforeDispatch?: () => void,
+	beforeDispatch?: (input: string | URL | Request, init?: RequestInit) => void,
 	deltaTunnel?: { sessionId?: string },
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
@@ -92,7 +92,7 @@ export function transportFetch(
 		// when the caller aborts; a fetch that ignores the signal would send anyway.
 		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 		signal?.throwIfAborted();
-		beforeDispatch?.();
+		beforeDispatch?.(input, init);
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 			recordDispatchOrigin(model, input);
 		}

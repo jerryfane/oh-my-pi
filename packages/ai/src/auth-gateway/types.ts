@@ -131,6 +131,11 @@ export interface AuthGatewayStreamControl {
 	signal?: AbortSignal;
 	/** Called when the HTTP response body is cancelled by the client. */
 	onCancel?: (reason?: unknown) => void;
+	/**
+	 * Optional SSE comment block (already terminated with `\n\n`) emitted once
+	 * directly before the terminal `message_stop` or `error` frame.
+	 */
+	formatUpstreamComment?: (message: AssistantMessage | undefined) => string | undefined;
 }
 
 export interface AuthGatewayFormatModule {
@@ -147,7 +152,7 @@ export interface AuthGatewayFormatModule {
 	 * `{ error: { message, type } }`; Anthropic returns
 	 * `{ type: "error", error: { type, message } }`.
 	 */
-	formatError(status: number, type: string, message: string): Response;
+	formatError(status: number, type: string, message: string, headers?: Record<string, string>): Response;
 }
 
 export interface AuthGatewayServerOptions {

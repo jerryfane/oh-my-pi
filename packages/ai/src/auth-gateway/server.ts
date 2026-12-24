@@ -37,6 +37,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { STENCIL_SPEED_HEADER } from "@oh-my-pi/pi-wire";
 import * as AIError from "../error";
 import { classifyGatewayError } from "../error/gateway";
+import { CACHE_TOUCH_PATH } from "../providers/anthropic-cache-keepalive";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
 import * as openaiChat from "../providers/openai-chat-server";
 import * as openaiResponses from "../providers/openai-responses-server";
@@ -48,6 +49,7 @@ import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
+import { transportFetch } from "../utils/transport-fetch";
 import { TUNNEL_SUBPROTOCOL } from "../providers/delta-tunnel-frame";
 import { applyCallerTrust } from "./caller-options";
 import { type AuthGatewayClientScope, AuthGatewayClientTable } from "./clients";
@@ -64,6 +66,7 @@ import {
 import {
 	beginGatewayJsonRequest,
 	corsHeaders,
+	formatUpstreamSseComment,
 	gatewayResponseHeaders,
 	hasMisplacedBearer,
 	isAuthorized,
@@ -71,6 +74,7 @@ import {
 	noStoreErrorResponse,
 	readBearerToken,
 	resolveClientIdentity,
+	upstreamResponseHeaders,
 	withCors,
 } from "./http";
 import { handleEmbeddings } from "./routes/embeddings";
@@ -352,9 +356,21 @@ function chatRouteRejection(model: Model<Api>): string | undefined {
 /** How a chat route speaks its wire: log label, error envelope, and the non-streaming and SSE encoders. */
 interface GatewayTurnWire {
 	label: string;
-	errorResponse: (status: number, type: string, message: string) => Response;
+	errorResponse: (status: number, type: string, message: string, headers?: Record<string, string>) => Response;
 	encodeResponse: (message: AssistantMessage) => unknown;
 	encodeStream: (events: AssistantMessageEventStream, control: AuthGatewayStreamControl) => ReadableStream<Uint8Array>;
+	responseHeaders?: (message: AssistantMessage) => Record<string, string> | undefined;
+	errorHeaders?: () => Record<string, string> | undefined;
+	formatUpstreamComment?: (message: AssistantMessage | undefined) => string | undefined;
+}
+
+function requestPathname(input: string | URL | Request): string | undefined {
+	const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+	try {
+		return new URL(raw).pathname;
+	} catch {
+		return raw.split("?", 1)[0];
+	}
 }
 
 /** A resolved chat turn: credential, provider-state lease and stream options already in place. */
@@ -382,7 +398,8 @@ interface GatewayTurn {
  */
 async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 	const { bootOpts, model, client, context, streamOpts, lease, controller, requestId, startedAt, peer, wire } = turn;
-	const aborted = (): Response => wire.errorResponse(499, "request_aborted", "client closed request");
+	const errorHeaders = (): Record<string, string> | undefined => wire.errorHeaders?.();
+	const aborted = (): Response => wire.errorResponse(499, "request_aborted", "client closed request", errorHeaders());
 
 	logger.info("auth-gateway request", {
 		requestId,
@@ -411,21 +428,20 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 					peer,
 				});
 				if (message.stopReason === "aborted") {
-					return wire.errorResponse(499, "request_aborted", errorMessage);
+					return wire.errorResponse(499, "request_aborted", errorMessage, errorHeaders());
 				}
 				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
-				return wire.errorResponse(classified.status, classified.type, errorMessage);
+				return wire.errorResponse(classified.status, classified.type, errorMessage, errorHeaders());
 			}
-			return json(
-				200,
-				wire.encodeResponse(message),
-				gatewayResponseHeaders(model, { requestId, costUsd: message.usage.cost.total, startedAt }),
-			);
+			return json(200, wire.encodeResponse(message), {
+				...gatewayResponseHeaders(model, { requestId, costUsd: message.usage.cost.total, startedAt }),
+				...wire.responseHeaders?.(message),
+			});
 		} catch (error) {
 			if (controller.signal.aborted) return aborted();
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway non-streaming aborted", { format: wire.label, error: classified.message, peer });
-			return wire.errorResponse(classified.status, classified.type, classified.message);
+			return wire.errorResponse(classified.status, classified.type, classified.message, errorHeaders());
 		} finally {
 			// Every non-streaming outcome — answered, upstream error, thrown,
 			// client gone — is done with the provider state here.
@@ -451,7 +467,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		} catch (error) {
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway streamSimple threw", { format: wire.label, error: classified.message, peer });
-			return wire.errorResponse(classified.status, classified.type, classified.message);
+			return wire.errorResponse(classified.status, classified.type, classified.message, errorHeaders());
 		}
 		if (controller.signal.aborted) return aborted();
 		void events
@@ -470,6 +486,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 					controller.abort(reason instanceof Error ? reason : new Error("client closed request"));
 				}
 			},
+			formatUpstreamComment: wire.formatUpstreamComment,
 		});
 		return new Response(sseStream, {
 			status: 200,
@@ -602,7 +619,28 @@ async function handleFormatEndpoint(
 	// Only the upstream-bound options: `encodeStream` reads the caller's parsed
 	// request, and the Anthropic encoder answers its `anthropic-beta`.
 	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined);
-	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
+	const isAnthropicMessages = route.label === "anthropic-messages";
+	let upstreamHttpAttempts = 0;
+	if (isAnthropicMessages) {
+		// Count physical HTTP sends at the shared transport boundary so provider
+		// retries, account rotations, token-refresh re-sends, and shape replays
+		// are all counted while preserving the model's default transport (cowork
+		// fetch, proxy, extra CA, debug dumps) and excluding background cache touches.
+		streamOpts.fetch = transportFetch(
+			model,
+			bootOpts.fetch,
+			input => {
+				const path = requestPathname(input);
+				if (!path || !path.endsWith(CACHE_TOUCH_PATH)) {
+					upstreamHttpAttempts++;
+				}
+			},
+			streamOpts.deltaTunnel === true ? { sessionId: streamOpts.sessionId } : undefined,
+		);
+	} else if (bootOpts.fetch) {
+		streamOpts.fetch = bootOpts.fetch;
+	}
+	const getUpstreamAttempts = (): number | undefined => (upstreamHttpAttempts > 0 ? upstreamHttpAttempts : undefined);
 	// Per-session provider learning (sticky strict-tools / fast-mode / thinking
 	// fallbacks, Codex transport sessions). Owned by this gateway instance: the
 	// map is non-serializable, so no client can supply it and every turn would
@@ -648,6 +686,17 @@ async function handleFormatEndpoint(
 			errorResponse: route.module.formatError,
 			encodeResponse: message => route.module.encodeResponse(message, parsed.modelId),
 			encodeStream: (events, control) => route.module.encodeStream(events, parsed.modelId, parsed.options, control),
+			...(isAnthropicMessages
+				? {
+						responseHeaders: message => upstreamResponseHeaders({ message, attempts: getUpstreamAttempts() }),
+						errorHeaders: () => {
+							const headers = upstreamResponseHeaders({ attempts: getUpstreamAttempts() });
+							return Object.keys(headers).length > 0 ? headers : undefined;
+						},
+						formatUpstreamComment: message =>
+							formatUpstreamSseComment({ message, attempts: getUpstreamAttempts() }),
+					}
+				: {}),
 		},
 	});
 }

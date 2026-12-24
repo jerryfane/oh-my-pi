@@ -910,6 +910,24 @@ function recordAnthropicSpeed(output: AssistantMessage, model: Model<Api>, usage
 }
 
 /** Copy a pre-warm response's usage onto `output`; its (empty) content is not kept. */
+function recordProviderModel(output: AssistantMessage, candidate: unknown): void {
+	if (typeof candidate !== "string") return;
+	const name = candidate.trim();
+	if (!name) return;
+	if (!output.providerModel) {
+		output.providerModel = name;
+		return;
+	}
+	if (output.providerModel === name) return;
+	if (!output.providerModels) {
+		output.providerModels = [output.providerModel, name];
+		return;
+	}
+	if (!output.providerModels.includes(name)) {
+		output.providerModels.push(name);
+	}
+}
+
 function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, model: Model<Api>): void {
 	if (!isRecord(body) || !isRecord(body.usage)) {
 		throw new AIError.AnthropicStreamEnvelopeError("Anthropic pre-warm response carried no usage");
@@ -921,6 +939,7 @@ function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, 
 	sumUsageTokens(output.usage);
 	calculateCost(model, output.usage, output.timestamp);
 	if (typeof body.id === "string") output.responseId = body.id;
+	recordProviderModel(output, body.model);
 }
 
 type AnthropicStreamResponse = {
@@ -2001,7 +2020,9 @@ const streamAnthropicOnce = (
 						block.thinkingSignature = undefined;
 					} else if (block.thinkingSignature) {
 						// The signature names the model that actually produced the block.
-						output.upstreamModel ||= servedModelFromAnthropicSignature(block.thinkingSignature);
+						const signatureModel = servedModelFromAnthropicSignature(block.thinkingSignature);
+						output.upstreamModel ||= signatureModel;
+						recordProviderModel(output, signatureModel);
 						if (isAnthropicNarrationSignature(block.thinkingSignature)) block.narration = true;
 					}
 					stream.push({ type: "thinking_end", contentIndex, content: block.thinking, partial: output });
@@ -2053,6 +2074,8 @@ const streamAnthropicOnce = (
 				output.serviceTier = undefined;
 				output.responseId = undefined;
 				output.upstreamModel = undefined;
+				output.providerModel = undefined;
+				output.providerModels = undefined;
 				output.errorMessage = undefined;
 				output.stopDetails = undefined;
 				pendingRefusal = undefined;
@@ -2087,7 +2110,10 @@ const streamAnthropicOnce = (
 				sumUsageTokens(output.usage);
 				if (serverSideFallback) {
 					const served = fallbackServedModelFromUsage(source);
-					if (served) output.model = served;
+					if (served) {
+						output.model = served;
+						recordProviderModel(output, served);
+					}
 				}
 				if (
 					!(serverSideFallback || compacted) ||
@@ -2390,6 +2416,7 @@ const streamAnthropicOnce = (
 							sawMessageStart = true;
 							const startMessage = event.message;
 							if (startMessage?.id) output.responseId = startMessage.id;
+							recordProviderModel(output, startMessage?.model);
 							applyReportedInputTransformations(
 								output,
 								startMessage?.input_transformations,
@@ -2457,6 +2484,7 @@ const streamAnthropicOnce = (
 									continue;
 								}
 								openBlock(event.index, "fallback", { ...fallback, ...blockIndex });
+								recordProviderModel(output, fallback.to.model);
 								// Adopt the served id at once so pricing downstream sees it.
 								if (serverSideFallback) output.model = fallback.to.model;
 							} else if (contentBlock.type === "text") {
