@@ -19,6 +19,8 @@ export const CHANGE_JOURNAL_FILE = `${CHANGE_JOURNAL_STEM}.jsonl`;
 export const MCP_MEDIA_DIR = "mcp";
 /** The folder of URL bodies saved for tools that need a file; owned by `tools/fetch.ts`. */
 export const URL_SEARCH_DIR = "url-search";
+/** Immutable pre-compaction archive parts; owned by `session/session-archive.ts`. */
+export const ARCHIVE_DIR = "archive";
 
 /** The id stem of each entry above: an id equal to one, in any letter case, would write into or take that entry. */
 export const RESERVED_AGENT_IDS: readonly string[] = [
@@ -29,4 +31,5 @@ export const RESERVED_AGENT_IDS: readonly string[] = [
 	CHANGE_JOURNAL_STEM,
 	MCP_MEDIA_DIR,
 	URL_SEARCH_DIR,
+	ARCHIVE_DIR,
 ];

@@ -3443,6 +3443,7 @@ export class SessionMaintenance {
 				await compactEmit;
 			}
 		}
+		await this.#host.sessionManager.archiveCompactedHistoryIfNeeded();
 		return savedCompactionEntry;
 	}
 

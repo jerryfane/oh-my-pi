@@ -6772,7 +6772,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// A turn that ended on its own (not the interrupt's aborted message) closes the stopped run.
 			if (!isUserInterruptAbort(msg)) this.#turnSettledSinceUserInterrupt = true;
-			if (msg.stopReason !== "aborted" && msg.stopReason !== "error") this.#maybeRefreshTitleAfterPrompts();
+			if (msg.stopReason !== "aborted" && msg.stopReason !== "error") {
+				this.#maybeRefreshTitleAfterPrompts();
+				void this.sessionManager.archiveCompactedHistoryIfNeeded();
+			}
 
 			const yieldOnThisMessage = this.#assistantEndedWithSuccessfulYield(msg);
 			const successfulYieldMessage = yieldOnThisMessage
@@ -19067,7 +19070,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const targetEntry = this.sessionManager.getEntry(targetId);
 		if (!targetEntry) {
-			throw new Error(`Entry ${targetId} not found`);
+			throw new Error(this.sessionManager.formatMissingEntryError(targetId));
 		}
 		const targetIsAskResult =
 			targetEntry.type === "message" &&

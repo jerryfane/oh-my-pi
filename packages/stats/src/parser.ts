@@ -54,6 +54,9 @@ const ADVISOR_TRANSCRIPT_BASENAME = "__advisor.jsonl";
 /** Characters a persisted tool name may consist of without sanitization. */
 const TOOL_NAME_PATTERN = /^[\w.:-]+$/;
 
+/** Basename pattern for immutable pre-compaction archive parts (`<session>/archive/part-NNNN.jsonl`). */
+const ARCHIVE_PART_BASENAME_RE = /^part-\d+\.jsonl$/;
+
 /**
  * Classify which agent produced a transcript from its path within the sessions
  * directory. Layout: `<sessionsDir>/<project>/<file>.jsonl` is the `main`
@@ -68,6 +71,12 @@ export function classifyAgentType(sessionPath: string): AgentType {
 	const base = path.basename(sessionPath);
 	if (base === ADVISOR_TRANSCRIPT_BASENAME || (base.startsWith("__advisor.") && base.endsWith(".jsonl"))) {
 		return "advisor";
+	}
+	// Pre-compaction archive parts live under `<session>/archive/part-NNNN.jsonl` and belong
+	// to the same agent type as their owning `<session>.jsonl` transcript.
+	const parentDir = path.dirname(sessionPath);
+	if (path.basename(parentDir) === "archive" && ARCHIVE_PART_BASENAME_RE.test(base)) {
+		return classifyAgentType(`${path.dirname(parentDir)}.jsonl`);
 	}
 	const rel = path.relative(getSessionsDir(), sessionPath);
 	// `<project>/<file>.jsonl` -> 2 segments. Deeper nesting is a subagent.

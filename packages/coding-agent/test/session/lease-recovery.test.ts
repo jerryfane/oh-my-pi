@@ -8,6 +8,7 @@ import { daemonBuildId } from "../../src/daemon/build";
 import { daemonClient } from "../../src/daemon/client";
 import { daemonEndpoint } from "../../src/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
+import { claimLease, getProfileLeaseError, onLeaseRecovered, retryOfflineLeases } from "../../src/session/lease-client";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { createModeHarness } from "../helpers/tcodingagen19";
@@ -549,4 +550,37 @@ describe("session lease recovery and persistence protection", () => {
 			await h.dispose();
 		}
 	}, 20_000);
+
+	it("notifies recovery listeners immediately when releasing the last failed lease on a profile", async () => {
+		await using harness = await IsolatedDaemon.create();
+		const profile = `${getSessionsDir()}-release-wakeup-${crypto.randomUUID()}`;
+		const key = `session:subagent-${crypto.randomUUID()}`;
+
+		// Claim while no daemon socket exists yet in `harness.dir`, so the lease sits in the offline queue.
+		const local = claimLease(profile, key, { share: true, managed: true });
+		expect(local).not.toBeNull();
+
+		const recoveredProfiles: string[] = [];
+		const unsubscribe = onLeaseRecovered(p => recoveredProfiles.push(p));
+		let peer: Awaited<ReturnType<typeof daemonClient>> | undefined;
+		try {
+			peer = await daemonClient();
+			harness.track(peer.welcome.daemon.pid);
+			expect(await peer.call(SESSION_LEASES_KIND, "claim", { profile, key })).toBe(true);
+
+			// Enrollment against the live daemon fails because peer holds `key`.
+			expect(retryOfflineLeases(profile, { force: true })).toBe(false);
+			expect(getProfileLeaseError(profile)).toBeDefined();
+			expect(recoveredProfiles).toEqual([]);
+
+			// Releasing the failed subagent lease clears the profile failure and fires onLeaseRecovered immediately.
+			local!.release();
+			expect(getProfileLeaseError(profile)).toBeUndefined();
+			expect(recoveredProfiles).toEqual([profile]);
+		} finally {
+			unsubscribe();
+			local!.release();
+			if (peer) await peer.call(SESSION_LEASES_KIND, "release", { profile, key }).catch(() => {});
+		}
+	}, 15_000);
 });
