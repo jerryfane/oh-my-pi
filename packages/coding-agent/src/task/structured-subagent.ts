@@ -357,13 +357,38 @@ function assertPlanControlsAllowed(request: StructuredSubagentRequest, planMode:
 	}
 }
 
+/** Format a caller-supplied `model` value for diagnostics without quotes for clean selectors. */
+function formatFoundModelValue(model: unknown): string {
+	if (typeof model === "string") {
+		const trimmed = model.trim();
+		if (!/[\s;,"'`]/.test(trimmed)) return trimmed;
+	}
+	return JSON.stringify(model);
+}
+
+/** One caller-supplied `model` occurrence found in a rejected call. */
+export interface RejectedPerCallModelFinding {
+	location: string;
+	model: unknown;
+}
+
 /** The per-call gate's refusal for `invocationKind` calls, or `undefined` when `task.perCallModel` allows them. */
-function perCallModelDisabledReason(settings: Settings, invocationKind: "task" | "eval"): string | undefined {
+export function perCallModelDisabledReason(
+	settings: Settings,
+	invocationKind: "task" | "eval",
+	findings: readonly RejectedPerCallModelFinding[] = [],
+): string | undefined {
 	if (perCallModelEnabled(settings, invocationKind)) return undefined;
 	const mode = cfgTaskPerCallModel.get(settings);
 	const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
 	// Project settings can turn the gate off but never on, so name both values when they differ.
 	const setting = mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`;
+	const found = findings
+		.filter(item => normalizeModelSelector(item.model) !== undefined)
+		.map(item => `${item.location} carries model=${formatFoundModelValue(item.model)}`);
+	if (found.length > 0) {
+		return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${setting}). ${found.join(", ")}; remove the model field and send the call again.`;
+	}
 	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${setting}). Omit model to use the agent's configured model.`;
 }
 
@@ -384,10 +409,12 @@ export function normalizeModelSelector<T>(model: T): T | undefined {
 export function invalidModelSelectorReason(
 	model: unknown,
 	label: string,
-	gate: { settings: Settings; invocationKind: "task" | "eval" },
+	gate: { settings: Settings; invocationKind: "task" | "eval"; location?: string },
 ): string | undefined {
 	if (normalizeModelSelector(model) === undefined) return undefined;
-	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind);
+	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind, [
+		{ location: gate.location ?? label, model },
+	]);
 	if (disabled) return disabled;
 	if (
 		typeof model !== "string" ||
@@ -414,7 +441,9 @@ function preflightPerCallModel(
 		throw new StructuredSubagentError("preflight", message);
 	};
 	if (request.model !== undefined) fail("A call cannot supply both a host model and a per-call model.");
-	const disabled = perCallModelDisabledReason(settings, request.invocationKind);
+	const disabled = perCallModelDisabledReason(settings, request.invocationKind, [
+		{ location: `${request.invocationKind} call`, model: selector },
+	]);
 	if (disabled) fail(disabled);
 	if (hasModelOverride) {
 		fail(
