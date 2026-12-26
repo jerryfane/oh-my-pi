@@ -34,7 +34,7 @@ import {
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { sessionHeaderFromPrefix } from "./session-header-id";
-import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
+import { sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
@@ -71,19 +71,25 @@ import {
 import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta } from "./shake-delta";
 import { isToolArchive } from "./diagnostic-transcript";
 import {
+	accumulateEntryUsage,
 	addUsageStatistics,
 	archiveSegmentRelativeFile,
 	createArchiveSegmentEntry,
+	emptyUsageStatistics,
+	entryUsage,
 	extractArchivedSegments,
+	findBranchCompactionBoundary,
 	hasArchivablePreCompactionHistory,
 	nextArchivePartNumber,
 	planPreCompactionArchive,
 	publishArchiveFileExclusively,
+	resetArchivedSegmentBilling,
 	resolveArchivedSegmentPath,
 	resolveSessionArchiveThresholdBytes,
 	sessionArchiveDir,
 	sumArchivedCompactions,
 	sumArchivedUsage,
+	taskUsageFromDetails,
 } from "./session-archive";
 import {
 	type ArchivedSessionSegment,
@@ -475,39 +481,6 @@ function resolveBreadcrumbToInteractiveRoot(sessionFile: string): string {
 	return current;
 }
 
-function emptyUsageStatistics(): UsageStatistics {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		orchestrationInput: 0,
-		orchestrationOutput: 0,
-		orchestrationCacheRead: 0,
-		premiumRequests: 0,
-		cost: 0,
-		subagentCost: 0,
-		aiuNano: 0,
-		aiuUnknownCalls: 0,
-	};
-}
-
-function taskUsageFrom(details: unknown): Usage | undefined {
-	if (details === null || typeof details !== "object") return undefined;
-	const maybeUsage = (details as Record<string, unknown>).usage;
-	return maybeUsage !== null && typeof maybeUsage === "object" ? (maybeUsage as Usage) : undefined;
-}
-
-function entryUsage(entry: SessionEntry): Usage | undefined {
-	if (entry.type === "model_usage") return entry.usage;
-	if (entry.type !== "message") return undefined;
-	const message = entry.message;
-	if (message.role === "assistant") return message.usage;
-	if (message.role === "toolResult" && message.toolName === "task") return taskUsageFrom(message.details);
-	return undefined;
-}
-
 /** Complete incomplete assistant usage in loaded history; returns how many messages were repaired. */
 function normalizeLoadedUsage(entries: SessionEntry[]): number {
 	let repaired = 0;
@@ -517,20 +490,6 @@ function normalizeLoadedUsage(entries: SessionEntry[]): number {
 		}
 	}
 	return repaired;
-}
-
-function addUsage(target: UsageStatistics, usage: Usage | undefined): void {
-	if (!usage) return;
-	target.input += usage.input;
-	target.output += usage.output;
-	target.cacheRead += usage.cacheRead;
-	target.cacheWrite += usage.cacheWrite;
-	target.totalTokens += usage.totalTokens;
-	target.orchestrationInput += usage.orchestration?.input ?? 0;
-	target.orchestrationOutput += usage.orchestration?.output ?? 0;
-	target.orchestrationCacheRead += usage.orchestration?.cacheRead ?? 0;
-	target.premiumRequests += usage.premiumRequests ?? 0;
-	target.cost += usage.cost.total;
 }
 
 /**
@@ -551,10 +510,10 @@ function resetUsageCost(usage: Usage | undefined): void {
 /** Clear child billing kept in task results without discarding their token counts. */
 function resetTaskResultBilling(details: unknown): void {
 	if (!isTaskToolDetails(details)) return;
-	resetUsageCost(taskUsageFrom(details));
+	resetUsageCost(taskUsageFromDetails(details));
 	for (const result of details.results) {
 		if (result === null || typeof result !== "object") continue;
-		resetUsageCost(taskUsageFrom(result));
+		resetUsageCost(taskUsageFromDetails(result));
 		resetNestedTaskBilling(result.extractedToolData);
 	}
 	const progress = details.progress;
@@ -793,23 +752,7 @@ export class SessionEntryIndex {
 			else this.#labels.delete(entry.targetId);
 		}
 
-		const usage = entryUsage(entry);
-		addUsage(this.#usage, usage);
-		// Completed `task` results carry the child's spend; tracked apart so the
-		// status line can split the session's own cost from its subagents'.
-		if (usage && entry.type === "message" && entry.message.role === "toolResult") {
-			this.#usage.subagentCost += usage.cost.total;
-		}
-		// Credits count only where calls are recorded; a reset fork's copies had theirs cleared.
-		const call: AiuCall | undefined =
-			entry.type === "model_usage"
-				? entry
-				: entry.type === "message" && entry.message.role === "assistant"
-					? entry.message
-					: undefined;
-		const aiu = call ? callAiu(call) : undefined;
-		if (aiu === "unknown") this.#usage.aiuUnknownCalls++;
-		else if (aiu !== undefined) this.#usage.aiuNano += aiu;
+		accumulateEntryUsage(this.#usage, entry);
 	}
 
 	has(id: string): boolean {
@@ -1256,6 +1199,9 @@ interface DurablePrefixWatermark {
 
 /** Maximum UTF-16 chunk buffered per `appendSync` call during append-only tail recovery. */
 const TAIL_APPEND_CHUNK_CHARS = 256 * 1024;
+/** Backoff bounds after a failed automatic pre-compaction archive attempt (60s doubling to 15m). */
+const ARCHIVE_RETRY_MIN_MS = 60_000;
+const ARCHIVE_RETRY_MAX_MS = 15 * 60_000;
 
 /**
  * The storage may have published a write that rejected, and an authoritative
@@ -1480,6 +1426,10 @@ export class SessionManager {
 	#pendingDurabilityNotifications: SessionEntry[] = [];
 	/** Bumped on every sync rewrite / chain reset so stale queued tasks become no-ops. */
 	#diskEpoch = 0;
+	/** Bumped on every session switch, reset, restore, move-off, or seal so background archiving aborts cleanly. */
+	#sessionEpoch = 0;
+	#archiveRetryDelayMs = 0;
+	#archiveRetryAfter = 0;
 	/**
 	 * Epoch of the in-flight atomic rewrite, or `null` when no rewrite is running.
 	 * The fence in {@link #appendToSessionFile} only applies while this matches
@@ -2040,6 +1990,9 @@ export class SessionManager {
 		this.#sessionFile = to;
 		this.#expectedDiskSize = null;
 		this.#durablePrefix = undefined;
+		this.#sessionEpoch++;
+		this.#archiveRetryDelayMs = 0;
+		this.#archiveRetryAfter = 0;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		this.#artifactManager = null;
@@ -2677,14 +2630,16 @@ export class SessionManager {
 	 * synchronous rewrite from being overwritten by the stale body serialized
 	 * before it ran.
 	 */
-	async #rewriteAtomically(): Promise<void> {
-		if (!this.#persist || !this.#sessionFile) return;
-		if (this.#released) return;
+	async #rewriteAtomically(): Promise<boolean> {
+		if (!this.#persist || !this.#sessionFile) return false;
+		if (this.#released) return false;
 
 		const startEpoch = this.#diskEpoch;
+		let landed = false;
 		await this.#scheduleDiskWork(
 			async () => {
 				if (await this.#runFencedAtomicRewrite(startEpoch)) {
+					landed = true;
 					this.#fileIsCurrent = true;
 					this.#materializeBreadcrumb();
 					this.#rewriteRequired = false;
@@ -2693,6 +2648,7 @@ export class SessionManager {
 			},
 			{ epoch: startEpoch },
 		);
+		return landed;
 	}
 
 	/**
@@ -3075,6 +3031,10 @@ export class SessionManager {
 		forcedSessionFile?: string,
 		origin?: SessionBranchOrigin,
 	): string | undefined {
+		this.#diskEpoch++;
+		this.#sessionEpoch++;
+		this.#archiveRetryDelayMs = 0;
+		this.#archiveRetryAfter = 0;
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
@@ -3369,6 +3329,10 @@ export class SessionManager {
 
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
 		this.#moveWriter.assertWritable();
+		this.#diskEpoch++;
+		this.#sessionEpoch++;
+		this.#archiveRetryDelayMs = 0;
+		this.#archiveRetryAfter = 0;
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
@@ -3582,6 +3546,10 @@ export class SessionManager {
 		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions },
 	): Promise<void> {
 		await this.#drainAndCloseWriter();
+		this.#diskEpoch++;
+		this.#sessionEpoch++;
+		this.#archiveRetryDelayMs = 0;
+		this.#archiveRetryAfter = 0;
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
 		const resolvedSessionFile = path.resolve(sessionFile);
@@ -3809,6 +3777,10 @@ export class SessionManager {
 		const oldSessionFile = this.#sessionFile;
 		const parentSessionId = this.#sessionId;
 		await this.#drainAndCloseWriter();
+		this.#diskEpoch++;
+		this.#sessionEpoch++;
+		this.#archiveRetryDelayMs = 0;
+		this.#archiveRetryAfter = 0;
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
 		// The source file holds every entry already: copy its lines rather than serialize the history.
@@ -4402,6 +4374,9 @@ export class SessionManager {
 
 	/** Flush, then close the append writer. */
 	async close(): Promise<void> {
+		// Wait for any in-flight atomic persistence or background archive to settle/abort
+		// before releasing ownership claims or closing the writer.
+		await this.#atomicPersistenceTail.catch(() => undefined);
 		using _writer = this.#moveWriter.enter();
 		// Make one final save attempt ignoring backoff before releasing claims or closing
 		// when backoff deferred appends, while still failing closed on indeterminate or batch errors.
@@ -4492,6 +4467,7 @@ export class SessionManager {
 		this.#released = true;
 		this.#stopPersistenceRetry();
 		this.#diskEpoch++;
+		this.#sessionEpoch++;
 	}
 
 	/**
@@ -5400,14 +5376,8 @@ export class SessionManager {
 		if (this.#released || !this.#persist || !sessionFile || !(this.#storage instanceof FileSessionStorage)) return;
 		if (this.#cold === null) return;
 		const branch = this.#index.branchView();
-		const compactionAt = branch.findLastIndex(entry => entry.type === "compaction");
-		let contextStart = 0;
-		if (compactionAt >= 0) {
-			const compaction = branch[compactionAt] as CompactionEntry;
-			const keptAt = branch.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-			// A kept point off the branch: leave the branch whole rather than guess the context.
-			contextStart = keptAt === -1 ? 0 : Math.min(keptAt, compactionAt);
-		}
+		const boundary = findBranchCompactionBoundary(branch);
+		const contextStart = boundary ? boundary.contextStart : 0;
 		const context = new Set<string>();
 		for (let index = contextStart; index < branch.length; index++) context.add(branch[index].id);
 		for (const entry of this.#entries) {
@@ -5600,19 +5570,6 @@ export class SessionManager {
 		return extractArchivedSegments(this.#entries);
 	}
 
-	/** Resolved absolute paths of archived pre-compaction segments for this session. */
-	getArchivedSegmentPaths(): string[] {
-		const sessionFile = this.#sessionFile;
-		const segments = this.getArchivedSegments();
-		if (!sessionFile || !segments.length) return [];
-		const paths: string[] = [];
-		for (const segment of segments) {
-			const resolved = resolveArchivedSegmentPath(sessionFile, segment);
-			if (resolved) paths.push(resolved);
-		}
-		return paths;
-	}
-
 	/**
 	 * Whether this session's active JSONL file is large enough (and compacted)
 	 * to split its pre-compaction history into an immutable sibling archive file.
@@ -5620,6 +5577,7 @@ export class SessionManager {
 	shouldArchiveCompactedHistory(minBytes?: number): boolean {
 		const threshold = minBytes ?? resolveSessionArchiveThresholdBytes();
 		if (minBytes === undefined && threshold <= 0) return false;
+		if (minBytes === undefined && Date.now() < this.#archiveRetryAfter) return false;
 		if (
 			this.#released ||
 			!this.#persist ||
@@ -5639,14 +5597,16 @@ export class SessionManager {
 	/**
 	 * Losslessly split pre-compaction entries into an immutable standalone JSONL
 	 * file under `<session-artifacts-dir>/archive/part-NNNN.jsonl`, then
-	 * atomically shrink the active `.jsonl` to carried-over metadata + the active
-	 * compaction context. Deletes nothing; rolls back in-memory state if the
-	 * active rewrite fails.
+	 * atomically shrink the active `.jsonl` to carried-over branch state + the
+	 * active compaction context. Deletes nothing; carries forward entries
+	 * appended while the archive streams, aborts cleanly if the session switches
+	 * or resets in flight, and removes any unreferenced archive file on failure.
 	 */
 	async archiveCompactedHistory(options?: { minBytes?: number }): Promise<ArchivedSessionSegment | null> {
 		return this.#withAtomicPersistenceLock(async () => {
 			const threshold = options?.minBytes ?? resolveSessionArchiveThresholdBytes();
 			if (options?.minBytes === undefined && threshold <= 0) return null;
+			if (options?.minBytes === undefined && Date.now() < this.#archiveRetryAfter) return null;
 			if (
 				this.#released ||
 				!this.#persist ||
@@ -5659,10 +5619,14 @@ export class SessionManager {
 				return null;
 			}
 
+			const startSessionEpoch = this.#sessionEpoch;
 			await this.flush();
-			if (this.#released || this.#diskFailure || !this.#sessionFile) return null;
+			if (this.#released || this.#diskFailure || !this.#sessionFile || this.#sessionEpoch !== startSessionEpoch) {
+				return null;
+			}
 
 			const sessionFile = this.#sessionFile;
+			const sessionId = this.#sessionId;
 			const previousBytes = this.#expectedDiskSize;
 			if (previousBytes === null || previousBytes < threshold) return null;
 
@@ -5671,7 +5635,11 @@ export class SessionManager {
 			if (this.#sessionOwnedElsewhere()) return null;
 			this.#storage.assertWriteLeaseSync?.(sessionFile);
 
-			const plan = planPreCompactionArchive(this.#entries, this.#index.branchView());
+			const snapshotEntriesRef = this.#entries;
+			const snapshotEntryCount = snapshotEntriesRef.length;
+			const snapshotLastEntry = snapshotEntriesRef.at(-1);
+			const snapshotBodyRevision = this.#bodyRevision;
+			const plan = planPreCompactionArchive(snapshotEntriesRef, this.#index.branchView());
 			if (!plan) return null;
 
 			const archiveDir = sessionArchiveDir(sessionFile);
@@ -5679,6 +5647,7 @@ export class SessionManager {
 
 			const existingSegments = this.getArchivedSegments();
 			const part = await nextArchivePartNumber(archiveDir, existingSegments);
+			if (this.#released || this.#sessionEpoch !== startSessionEpoch) return null;
 			const relFile = archiveSegmentRelativeFile(part);
 			const archivePath = resolveArchivedSegmentPath(sessionFile, { file: relFile });
 			if (!archivePath) return null;
@@ -5687,14 +5656,14 @@ export class SessionManager {
 			const archiveHeader: SessionHeader = {
 				type: "session",
 				version: CURRENT_SESSION_VERSION,
-				id: `${this.#sessionId}-part-${String(part).padStart(4, "0")}`,
+				id: `${sessionId}-part-${String(part).padStart(4, "0")}`,
 				title: this.#sessionName ? `${this.#sessionName} (archive part ${part})` : `Archive part ${part}`,
 				titleSource: this.#titleSource,
 				timestamp: this.#header.timestamp,
 				cwd: this.#header.cwd,
-				parentSession: this.#sessionId,
+				parentSession: sessionId,
 				archivedFrom: {
-					sessionId: this.#sessionId,
+					sessionId,
 					part,
 					archivedAt,
 				},
@@ -5722,12 +5691,35 @@ export class SessionManager {
 				await publishArchiveFileExclusively(tempArchivePath, archivePath);
 			} catch (err) {
 				await fs.promises.unlink(tempArchivePath).catch(() => {});
+				this.#bumpArchiveRetryBackoff();
 				throw err;
 			}
 
 			const archiveBytes = (await fs.promises.stat(archivePath)).size;
 			if (archiveBytes <= 0) {
+				await fs.promises.unlink(archivePath).catch(() => {});
+				this.#bumpArchiveRetryBackoff();
 				throw new Error(`Archived session segment was written empty: ${archivePath}`);
+			}
+
+			// Revalidate session identity and journal invariants synchronously right before
+			// installing the compacted entry list so concurrent prompts, `/new`, `/resume`,
+			// or in-place rewrites are never lost or mixed across sessions.
+			if (
+				this.#released ||
+				!this.#persist ||
+				this.#sessionFileRelocating ||
+				this.#atomicEntryBatch ||
+				this.#sessionEpoch !== startSessionEpoch ||
+				this.#sessionId !== sessionId ||
+				this.#sessionFile !== sessionFile ||
+				this.#entries !== snapshotEntriesRef ||
+				this.#bodyRevision !== snapshotBodyRevision ||
+				this.#entries.length < snapshotEntryCount ||
+				(snapshotEntryCount > 0 && this.#entries[snapshotEntryCount - 1] !== snapshotLastEntry)
+			) {
+				await fs.promises.unlink(archivePath).catch(() => {});
+				return null;
 			}
 
 			const segment: ArchivedSessionSegment = {
@@ -5754,12 +5746,26 @@ export class SessionManager {
 				}
 			}
 
+			// Carry forward any entries appended while the archive file streamed to disk.
+			// If a concurrent append branched onto an entry that was archived, abort cleanly.
+			const concurrentAppends = this.#entries.slice(snapshotEntryCount);
+			const survivingIds = new Set<string>(nextEntries.map(e => e.id));
+			for (const appended of concurrentAppends) {
+				if (appended.parentId !== null && !survivingIds.has(appended.parentId)) {
+					await fs.promises.unlink(archivePath).catch(() => {});
+					return null;
+				}
+				survivingIds.add(appended.id);
+				nextEntries.push(appended);
+			}
+
 			const prevEntries = this.#entries;
 			const prevLeafId = this.#index.leafId();
 			const prevBodyRevision = this.#bodyRevision;
 			const prevFileIsCurrent = this.#fileIsCurrent;
 			const prevRewriteRequired = this.#rewriteRequired;
 			const prevDurablePrefix = this.#durablePrefix;
+			const swapEntryCount = nextEntries.length;
 
 			this.#entries = nextEntries;
 			this.#index.rebuild(this.#entries);
@@ -5768,23 +5774,58 @@ export class SessionManager {
 			this.#rewriteRequired = true;
 			this.#durablePrefix = undefined;
 
+			const isLandedBySyncTakeover = (): boolean =>
+				this.#sessionEpoch === startSessionEpoch &&
+				this.#entries === nextEntries &&
+				this.#fileIsCurrent &&
+				!this.#diskFailure &&
+				this.#durablePrefix?.entries === nextEntries;
+
+			let landed = false;
 			try {
-				await this.#rewriteAtomically();
+				landed = await this.#rewriteAtomically();
 			} catch (err) {
-				// Restore in-memory state and clear the failed-rewrite latch because the
-				// original active file on disk was not modified; the immutable archive
-				// segment remains safely on disk.
-				this.#entries = prevEntries;
-				this.#index.rebuild(this.#entries);
-				if (prevLeafId && this.#index.has(prevLeafId)) this.#index.setLeaf(prevLeafId);
-				this.#bodyRevision = prevBodyRevision + 1;
-				this.#fileIsCurrent = prevFileIsCurrent;
-				this.#rewriteRequired = prevRewriteRequired;
-				this.#durablePrefix = prevDurablePrefix;
-				this.#clearDiskError();
-				throw err;
+				if (!isLandedBySyncTakeover()) {
+					await fs.promises.unlink(archivePath).catch(() => {});
+					this.#bumpArchiveRetryBackoff();
+					if (this.#sessionEpoch === startSessionEpoch) {
+						// Preserve any entries appended during the failed rewrite alongside `prevEntries`.
+						const duringRewriteAppends = this.#entries === nextEntries ? this.#entries.slice(swapEntryCount) : [];
+						const currentLeaf = this.#index.leafId();
+						if (duringRewriteAppends.length > 0) prevEntries.push(...duringRewriteAppends);
+						this.#entries = prevEntries;
+						this.#index.rebuild(this.#entries);
+						if (currentLeaf && this.#index.has(currentLeaf)) this.#index.setLeaf(currentLeaf);
+						else if (prevLeafId && this.#index.has(prevLeafId)) this.#index.setLeaf(prevLeafId);
+						this.#bodyRevision = prevBodyRevision + 1;
+						this.#clearDiskError();
+						if (duringRewriteAppends.length === 0) {
+							this.#fileIsCurrent = prevFileIsCurrent;
+							this.#rewriteRequired = prevRewriteRequired;
+							this.#durablePrefix = prevDurablePrefix;
+						} else {
+							this.#fileIsCurrent = false;
+							this.#rewriteRequired = false;
+							this.#durablePrefix = prevDurablePrefix;
+						}
+					}
+					throw err;
+				}
+				landed = true;
 			}
 
+			const archivedOnDisk = landed || isLandedBySyncTakeover();
+			// A session switch or reset may have happened while `#rewriteAtomically()` ran.
+			// If the rewrite did NOT land (aborted by commitGuard), clean up the unreferenced archive part;
+			// if it DID land on the old session before the switch, keep the archive part and avoid
+			// mutating the new session's state.
+			if (this.#sessionEpoch !== startSessionEpoch) {
+				if (!archivedOnDisk) await fs.promises.unlink(archivePath).catch(() => {});
+				return archivedOnDisk ? segment : null;
+			}
+
+			this.#archiveRetryDelayMs = 0;
+			this.#archiveRetryAfter = 0;
 			// Drop the old ColdStore so its unlinked multi-hundred-MB spill file is freed.
 			this.#cold = undefined;
 			this.#stowColdEntries();
@@ -5800,6 +5841,14 @@ export class SessionManager {
 			});
 			return segment;
 		});
+	}
+
+	#bumpArchiveRetryBackoff(): void {
+		this.#archiveRetryDelayMs =
+			this.#archiveRetryDelayMs > 0
+				? Math.min(this.#archiveRetryDelayMs * 2, ARCHIVE_RETRY_MAX_MS)
+				: ARCHIVE_RETRY_MIN_MS;
+		this.#archiveRetryAfter = Date.now() + this.#archiveRetryDelayMs;
 	}
 
 	/** The active branch's newest compaction entry (the live object, so in-place updates show), or null. */
@@ -6389,6 +6438,7 @@ export class SessionManager {
 	static #resetInheritedUsageCost(history: SessionEntry[]): void {
 		for (const entry of history) {
 			resetUsageCost(entryUsage(entry));
+			resetArchivedSegmentBilling(entry);
 			if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "task") {
 				resetTaskResultBilling(entry.message.details);
 			}

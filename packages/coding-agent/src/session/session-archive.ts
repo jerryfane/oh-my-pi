@@ -6,10 +6,11 @@
  * compacted file exceeds {@link DEFAULT_SESSION_ARCHIVE_THRESHOLD_BYTES}, this
  * module splits the pre-compaction prefix into an immutable, standalone JSONL
  * file under `<session-artifacts-dir>/archive/part-NNNN.jsonl` without deleting
- * any entry, and re-chains the small active tail plus carried-over metadata
- * (model, thinking level, mode, pins, TTSR, context notes, committed head) so
- * resume, spend totals, compaction count, and stitched full-history reads all
- * stay exact.
+ * any entry, and re-chains the small active tail plus carried-over branch state
+ * (model, thinking level, mode, pins, TTSR, todo snapshot, latest custom state
+ * per customType, and any ancestors still needed by surviving sibling branches)
+ * so resume, spend totals, compaction count, and stitched full-history reads
+ * all stay exact.
  */
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
@@ -18,21 +19,20 @@ import type { Usage } from "@oh-my-pi/pi-ai";
 import { isEexist, isEnoent, logger, pathIsWithin } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
 import { type AiuCall, callAiu } from "./aiu-billing";
-import { CONTEXT_NOTES_ENTRY_TYPE } from "./context-notes";
-import { SESSION_ACTIVATION_CUSTOM_TYPE } from "./exit-diagnostics";
+import { ARCHIVE_DIR } from "./artifacts-dir-entries";
+import { readColdTransiently } from "./cold-store";
 import {
 	type ArchivedSessionReparentLink,
 	type ArchivedSessionSegment,
-	COMMITTED_HEAD_CUSTOM_TYPE,
 	type CompactionEntry,
 	type CustomEntry,
 	type ModelChangeEntry,
 	SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE,
 	type SessionEntry,
-	TAN_FORK_BOUNDARY_CUSTOM_TYPE,
 	type UsageStatistics,
 } from "./session-entries";
 import { sessionPublishTarget } from "./session-storage";
+import { SHAKE_DELTA_TYPE } from "./shake-delta";
 
 /** Default active file size above which pre-compaction history is split into an immutable archive part (32 MiB). */
 export const DEFAULT_SESSION_ARCHIVE_THRESHOLD_BYTES = 32 * 1024 * 1024;
@@ -61,7 +61,7 @@ export function sessionArtifactsDirForArchive(sessionFile: string | undefined): 
 /** Directory holding immutable archived parts for `sessionFile` (`<artifactsDir>/archive`). */
 export function sessionArchiveDir(sessionFile: string | undefined): string | null {
 	const artifactsDir = sessionArtifactsDirForArchive(sessionFile);
-	return artifactsDir ? path.join(artifactsDir, "archive") : null;
+	return artifactsDir ? path.join(artifactsDir, ARCHIVE_DIR) : null;
 }
 
 /** Resolve one archived segment's relative path against `sessionFile`'s artifacts directory, rejecting escapes. */
@@ -78,10 +78,10 @@ export function resolveArchivedSegmentPath(
 
 /** Relative archive path inside `<artifactsDir>` for 1-based `part` (`archive/part-0001.jsonl`). */
 export function archiveSegmentRelativeFile(part: number): string {
-	return `archive/part-${String(part).padStart(4, "0")}.jsonl`;
+	return `${ARCHIVE_DIR}/part-${String(part).padStart(4, "0")}.jsonl`;
 }
 
-/** Allocate the next unused 1-based part number, considering both header metadata and files already on disk. */
+/** Allocate the next unused 1-based part number, considering both segment records and files already on disk. */
 export async function nextArchivePartNumber(
 	archiveDir: string,
 	existingSegments: readonly ArchivedSessionSegment[] | undefined,
@@ -128,7 +128,7 @@ export async function publishArchiveFileExclusively(tempPath: string, finalPath:
 	}
 }
 
-export function emptyArchiveUsage(): UsageStatistics {
+export function emptyUsageStatistics(): UsageStatistics {
 	return {
 		input: 0,
 		output: 0,
@@ -144,6 +144,50 @@ export function emptyArchiveUsage(): UsageStatistics {
 		aiuNano: 0,
 		aiuUnknownCalls: 0,
 	};
+}
+
+export function taskUsageFromDetails(details: unknown): Usage | undefined {
+	if (!isTaskToolDetails(details)) return undefined;
+	const maybeUsage = (details as unknown as Record<string, unknown>).usage;
+	return maybeUsage !== null && typeof maybeUsage === "object" ? (maybeUsage as Usage) : undefined;
+}
+
+export function entryUsage(entry: SessionEntry): Usage | undefined {
+	if (entry.type === "model_usage") return entry.usage;
+	if (entry.type !== "message") return undefined;
+	const message = entry.message;
+	if (message.role === "assistant") return message.usage;
+	if (message.role === "toolResult" && message.toolName === "task") return taskUsageFromDetails(message.details);
+	return undefined;
+}
+
+/** Accumulate one journal entry's token, cost, subagent-cost, and AI-credit accounting into `target`. */
+export function accumulateEntryUsage(target: UsageStatistics, entry: SessionEntry): void {
+	const usage = entryUsage(entry);
+	if (usage) {
+		target.input += usage.input;
+		target.output += usage.output;
+		target.cacheRead += usage.cacheRead;
+		target.cacheWrite += usage.cacheWrite;
+		target.totalTokens += usage.totalTokens;
+		target.orchestrationInput += usage.orchestration?.input ?? 0;
+		target.orchestrationOutput += usage.orchestration?.output ?? 0;
+		target.orchestrationCacheRead += usage.orchestration?.cacheRead ?? 0;
+		target.premiumRequests += usage.premiumRequests ?? 0;
+		target.cost += usage.cost.total;
+		if (entry.type === "message" && entry.message.role === "toolResult") {
+			target.subagentCost += usage.cost.total;
+		}
+	}
+	const call: AiuCall | undefined =
+		entry.type === "model_usage"
+			? entry
+			: entry.type === "message" && entry.message.role === "assistant"
+				? entry.message
+				: undefined;
+	const aiu = call ? callAiu(call) : undefined;
+	if (aiu === "unknown") target.aiuUnknownCalls++;
+	else if (aiu !== undefined) target.aiuNano += aiu;
 }
 
 export function addUsageStatistics(target: UsageStatistics, delta: UsageStatistics | undefined): void {
@@ -164,7 +208,7 @@ export function addUsageStatistics(target: UsageStatistics, delta: UsageStatisti
 }
 
 export function sumArchivedUsage(segments: readonly ArchivedSessionSegment[] | undefined): UsageStatistics {
-	const total = emptyArchiveUsage();
+	const total = emptyUsageStatistics();
 	if (!segments) return total;
 	for (const seg of segments) addUsageStatistics(total, seg.usage);
 	return total;
@@ -214,51 +258,25 @@ export function createArchiveSegmentEntry(
 	};
 }
 
-function taskUsageFromDetails(details: unknown): Usage | undefined {
-	if (!isTaskToolDetails(details)) return undefined;
-	const maybeUsage = (details as unknown as Record<string, unknown>).usage;
-	return maybeUsage !== null && typeof maybeUsage === "object" ? (maybeUsage as Usage) : undefined;
-}
-
-function computeEntriesUsage(entries: readonly SessionEntry[]): UsageStatistics {
-	const total = emptyArchiveUsage();
-	for (const entry of entries) {
-		let usage: Usage | undefined;
-		if (entry.type === "model_usage") {
-			usage = entry.usage;
-		} else if (entry.type === "message") {
-			if (entry.message.role === "assistant") {
-				usage = entry.message.usage;
-			} else if (entry.message.role === "toolResult" && entry.message.toolName === "task") {
-				usage = taskUsageFromDetails(entry.message.details);
-			}
-		}
-		if (usage) {
-			total.input += usage.input;
-			total.output += usage.output;
-			total.cacheRead += usage.cacheRead;
-			total.cacheWrite += usage.cacheWrite;
-			total.totalTokens += usage.totalTokens;
-			total.orchestrationInput += usage.orchestration?.input ?? 0;
-			total.orchestrationOutput += usage.orchestration?.output ?? 0;
-			total.orchestrationCacheRead += usage.orchestration?.cacheRead ?? 0;
-			total.premiumRequests += usage.premiumRequests ?? 0;
-			total.cost += usage.cost.total;
-			if (entry.type === "message" && entry.message.role === "toolResult") {
-				total.subagentCost += usage.cost.total;
-			}
-		}
-		const call: AiuCall | undefined =
-			entry.type === "model_usage"
-				? entry
-				: entry.type === "message" && entry.message.role === "assistant"
-					? entry.message
-					: undefined;
-		const aiu = call ? callAiu(call) : undefined;
-		if (aiu === "unknown") total.aiuUnknownCalls++;
-		else if (aiu !== undefined) total.aiuNano += aiu;
-	}
-	return total;
+/**
+ * Zero billing attribution (cost, subagentCost, premiumRequests, AI credits) on an
+ * archived segment entry's usage snapshot while keeping token totals intact.
+ */
+export function resetArchivedSegmentBilling(entry: SessionEntry): void {
+	if (entry.type !== "custom" || entry.customType !== SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE) return;
+	const data = entry.data as ArchivedSessionSegment | undefined;
+	if (!data || typeof data !== "object" || !data.usage) return;
+	entry.data = {
+		...data,
+		usage: {
+			...data.usage,
+			cost: 0,
+			subagentCost: 0,
+			premiumRequests: 0,
+			aiuNano: 0,
+			aiuUnknownCalls: 0,
+		},
+	};
 }
 
 function isSubstantiveConversationEntry(entry: SessionEntry): boolean {
@@ -270,18 +288,112 @@ function isSubstantiveConversationEntry(entry: SessionEntry): boolean {
 	);
 }
 
+function isCanonicalTodoToolResult(entry: SessionEntry): boolean {
+	if (entry.type !== "message") return false;
+	const message = entry.message as {
+		role?: string;
+		toolName?: string;
+		isError?: boolean;
+		details?: { op?: unknown; phases?: unknown };
+	};
+	if (message.role !== "toolResult" || message.toolName !== "todo" || message.isError) return false;
+	return readColdTransiently(() => message.details?.op !== "view" && Array.isArray(message.details?.phases));
+}
+
+export interface BranchCompactionBoundary {
+	compaction: CompactionEntry;
+	compactionAt: number;
+	keptAt: number;
+	/** Start index in `branch` of the live post-compaction context window (`min(keptAt, compactionAt)`). */
+	contextStart: number;
+}
+
+/**
+ * Locate the active branch's latest valid compaction keep boundary, or `null` when
+ * the branch has no compaction or its `firstKeptEntryId` is not on the branch.
+ * Shared by cold-stowing and pre-compaction archiving so both use the exact same cut.
+ */
+export function findBranchCompactionBoundary(branch: readonly SessionEntry[]): BranchCompactionBoundary | null {
+	const compactionAt = branch.findLastIndex(entry => entry.type === "compaction");
+	if (compactionAt < 0) return null;
+	const compaction = branch[compactionAt] as CompactionEntry;
+	const keptAt = branch.findIndex(entry => entry.id === compaction.firstKeptEntryId);
+	if (keptAt < 0) return null;
+	return {
+		compaction,
+		compactionAt,
+		keptAt,
+		contextStart: Math.min(keptAt, compactionAt),
+	};
+}
+
+interface ArchivableSplit {
+	boundary: BranchCompactionBoundary;
+	splitIndex: number;
+	tailIds: Set<string>;
+	protectedPreSplitIds: Set<string>;
+}
+
+/** Locate the split index and any pre-split ancestors still required by surviving off-branch turns. */
+function locateArchivableSplit(
+	entries: readonly SessionEntry[],
+	branch: readonly SessionEntry[],
+): ArchivableSplit | null {
+	const boundary = findBranchCompactionBoundary(branch);
+	if (!boundary) return null;
+
+	const tailIds = new Set<string>();
+	for (let i = boundary.contextStart; i < branch.length; i++) tailIds.add(branch[i].id);
+
+	const splitIndex = entries.findIndex(entry => tailIds.has(entry.id));
+	if (splitIndex <= 0) return null;
+
+	// Any surviving off-branch conversation entry after `splitIndex` may depend on
+	// pre-split ancestors that were never compacted. Keep those ancestors in the
+	// active file so switching back to that sibling branch preserves its full context.
+	const byId = new Map<string, SessionEntry>();
+	for (let i = 0; i < splitIndex; i++) byId.set(entries[i].id, entries[i]);
+
+	const protectedPreSplitIds = new Set<string>();
+	for (let i = splitIndex; i < entries.length; i++) {
+		const entry = entries[i];
+		if (tailIds.has(entry.id) || !isSubstantiveConversationEntry(entry)) continue;
+		let cursorId = entry.parentId;
+		while (cursorId !== null && !protectedPreSplitIds.has(cursorId)) {
+			const ancestor = byId.get(cursorId);
+			if (!ancestor) break;
+			protectedPreSplitIds.add(ancestor.id);
+			cursorId = ancestor.parentId;
+		}
+	}
+
+	let hasArchivableSubstantive = false;
+	for (let i = 0; i < splitIndex; i++) {
+		const entry = entries[i];
+		if (protectedPreSplitIds.has(entry.id)) continue;
+		if (entry.type === "custom" && entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE) continue;
+		if (isSubstantiveConversationEntry(entry)) {
+			hasArchivableSubstantive = true;
+			break;
+		}
+	}
+	if (!hasArchivableSubstantive) return null;
+
+	return { boundary, splitIndex, tailIds, protectedPreSplitIds };
+}
+
 export interface PreCompactionArchivePlan {
 	/** Entries to copy verbatim into the immutable archive segment file. */
 	archivedEntries: readonly SessionEntry[];
-	/** Replacement entries for the compact active session file (carried metadata + active tail). */
+	/** Replacement entries for the compact active session file (protected ancestors + carried state + active tail). */
 	activeEntries: SessionEntry[];
 	/** Compaction entry id at which the split was anchored. */
 	compactionEntryId: string;
-	/** Number of compaction entries on the active branch moved into the archive segment. */
+	/** Number of compaction entries on the active branch moved into the archive segment (excluding protected ones). */
 	archivedCompactionCount: number;
-	/** Cumulative usage statistics of `archivedEntries`. */
+	/** Cumulative usage statistics of archived entries NOT kept in `activeEntries`. */
 	archivedUsage: UsageStatistics;
-	/** Original `parentId` values of active-tail entries that were re-parented across the split. */
+	/** Original `parentId` values of active-tail entries that were re-parented across this split. */
 	reparentedLinks: ArchivedSessionReparentLink[];
 }
 
@@ -293,27 +405,50 @@ export function planPreCompactionArchive(
 	entries: readonly SessionEntry[],
 	branch: readonly SessionEntry[],
 ): PreCompactionArchivePlan | null {
-	const compactionAt = branch.findLastIndex(entry => entry.type === "compaction");
-	if (compactionAt < 0) return null;
-	const compaction = branch[compactionAt] as CompactionEntry;
-	const keptAt = branch.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-	if (keptAt < 0) return null;
+	const located = locateArchivableSplit(entries, branch);
+	if (!located) return null;
 
-	const contextStart = Math.min(keptAt, compactionAt);
-	const tailIds = new Set<string>();
-	for (let i = contextStart; i < branch.length; i++) tailIds.add(branch[i].id);
-
-	const splitIndex = entries.findIndex(entry => tailIds.has(entry.id));
-	if (splitIndex <= 0) return null;
-
-	const archivedEntries = entries.slice(0, splitIndex);
-	if (!archivedEntries.some(isSubstantiveConversationEntry)) return null;
-
+	const { boundary, splitIndex, protectedPreSplitIds } = located;
+	const { compaction, contextStart } = boundary;
+	const preSplitEntries = entries.slice(0, splitIndex);
 	const branchPrefix = branch.slice(0, contextStart);
 	const activeTail = entries.slice(splitIndex);
 
-	// Select tiny metadata entries from the pre-compaction branch prefix so resumed
-	// model/thinking/mode/pin/TTSR/notes/head state stays identical to the unsplit session.
+	// The archive segment stores all pre-split history verbatim (excluding prior archive-segment markers)
+	// so every archive part is a standalone, readable transcript. Usage and compaction counts only sum
+	// entries actually removed from `activeEntries` so protected sibling-branch ancestors are never double-counted.
+	const archivedHistory = preSplitEntries.filter(
+		entry => !(entry.type === "custom" && entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE),
+	);
+
+	// Protected ancestors stay in `activeEntries` with their original `parentId` chain intact.
+	// Clone transiently so none of them pins the old ColdStore spill file after archiving.
+	const protectedEntries = preSplitEntries
+		.filter(entry => protectedPreSplitIds.has(entry.id))
+		.map(entry => readColdTransiently(() => structuredClone(entry)));
+
+	// Find the deepest entry on `branchPrefix` already preserved via `protectedPreSplitIds`.
+	// All of its ancestors are already in `protectedPreSplitIds`, so carried metadata only needs
+	// entries after that LCA (and attaches cleanly onto it).
+	let lcaIndexInBranch = -1;
+	for (let i = branchPrefix.length - 1; i >= 0; i--) {
+		if (protectedPreSplitIds.has(branchPrefix[i].id)) {
+			lcaIndexInBranch = i;
+			break;
+		}
+	}
+	const lcaId: string | null = lcaIndexInBranch >= 0 ? branchPrefix[lcaIndexInBranch].id : null;
+	const unpreservedBranchPrefix = branchPrefix.slice(lcaIndexInBranch + 1);
+
+	// Select carried branch state from `unpreservedBranchPrefix`:
+	// - latest session_init, service_tier_change, model_preset, mode_change, title_change
+	// - latest non-fallback + latest overall model_change per role
+	// - latest non-fallback thinking_level_change
+	// - latest credential_pin per provider
+	// - all ttsr_injection entries
+	// - all prior session-archive-segment entries
+	// - latest custom entry per customType (except shake-delta, which only applies to compacted messages)
+	// - latest canonical `todo` toolResult (if no newer canonical todo exists in activeTail)
 	const keepMetadataIds = new Set<string>();
 	let latestSessionInit: SessionEntry | undefined;
 	const latestModelByRole = new Map<string, ModelChangeEntry>();
@@ -324,79 +459,101 @@ export function planPreCompactionArchive(
 	let latestMode: SessionEntry | undefined;
 	const latestCredentialPinByProvider = new Map<string, SessionEntry>();
 	let latestTitleChange: SessionEntry | undefined;
-	let latestContextNotes: SessionEntry | undefined;
-	let latestCommittedHead: SessionEntry | undefined;
-	let latestTanBoundary: SessionEntry | undefined;
-	let latestActivation: SessionEntry | undefined;
+	const latestCustomByType = new Map<string, SessionEntry>();
+	let latestTodoResult: SessionEntry | undefined;
 	let inferredDefaultModel: { model: string; timestamp: string } | undefined;
 	let hasExplicitDefaultModel = false;
 	let archivedCompactionCount = 0;
 
+	// Scan the whole `branchPrefix` for default-model presence, but only collect carried entries
+	// from `unpreservedBranchPrefix` (earlier ones are already live on the protected prefix).
 	let previousBranchEntry: SessionEntry | undefined;
-	for (const entry of branchPrefix) {
-		switch (entry.type) {
-			case "session_init":
-				latestSessionInit = entry;
-				break;
-			case "model_change": {
-				const role = entry.role ?? "default";
-				latestModelByRole.set(role, entry);
-				if (entry.resolvedModelIsFallback !== true) latestNonFallbackModelByRole.set(role, entry);
-				if (role === "default" && entry.model) hasExplicitDefaultModel = true;
-				break;
-			}
-			case "thinking_level_change": {
-				const fromFallback =
-					previousBranchEntry?.type === "model_change" && previousBranchEntry.resolvedModelIsFallback === true;
-				if (!fromFallback) latestNonFallbackThinking = entry;
-				break;
-			}
-			case "service_tier_change":
-				latestServiceTier = entry;
-				break;
-			case "model_preset":
-				latestModelPreset = entry;
-				break;
-			case "mode_change":
-				latestMode = entry;
-				break;
-			case "credential_pin":
-				latestCredentialPinByProvider.set(entry.provider, entry);
-				break;
-			case "ttsr_injection":
-				keepMetadataIds.add(entry.id);
-				break;
-			case "title_change":
-				latestTitleChange = entry;
-				break;
-			case "compaction":
-				archivedCompactionCount++;
-				break;
-			case "custom":
-				if (entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE) keepMetadataIds.add(entry.id);
-				else if (entry.customType === CONTEXT_NOTES_ENTRY_TYPE) latestContextNotes = entry;
-				else if (entry.customType === COMMITTED_HEAD_CUSTOM_TYPE) latestCommittedHead = entry;
-				else if (entry.customType === TAN_FORK_BOUNDARY_CUSTOM_TYPE) latestTanBoundary = entry;
-				else if (entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE) latestActivation = entry;
-				break;
-			case "message":
-				if (
-					!hasExplicitDefaultModel &&
-					entry.message.role === "assistant" &&
-					entry.message.model !== "<synthetic>" &&
-					entry.message.provider &&
-					entry.message.model
-				) {
-					inferredDefaultModel = {
-						model: `${entry.message.provider}/${entry.message.model}`,
-						timestamp: entry.timestamp,
-					};
+	for (let i = 0; i < branchPrefix.length; i++) {
+		const entry = branchPrefix[i];
+		const isProtected = i <= lcaIndexInBranch;
+		if (entry.type === "model_change" && (entry.role ?? "default") === "default" && entry.model) {
+			hasExplicitDefaultModel = true;
+		}
+		if (!isProtected) {
+			switch (entry.type) {
+				case "session_init":
+					latestSessionInit = entry;
+					break;
+				case "model_change": {
+					const role = entry.role ?? "default";
+					latestModelByRole.set(role, entry);
+					if (entry.resolvedModelIsFallback !== true) latestNonFallbackModelByRole.set(role, entry);
+					break;
 				}
-				break;
+				case "thinking_level_change": {
+					const fromFallback =
+						previousBranchEntry?.type === "model_change" && previousBranchEntry.resolvedModelIsFallback === true;
+					if (!fromFallback) latestNonFallbackThinking = entry;
+					break;
+				}
+				case "service_tier_change":
+					latestServiceTier = entry;
+					break;
+				case "model_preset":
+					latestModelPreset = entry;
+					break;
+				case "mode_change":
+					latestMode = entry;
+					break;
+				case "credential_pin":
+					latestCredentialPinByProvider.set(entry.provider, entry);
+					break;
+				case "ttsr_injection":
+					keepMetadataIds.add(entry.id);
+					break;
+				case "title_change":
+					latestTitleChange = entry;
+					break;
+				case "compaction":
+					archivedCompactionCount++;
+					break;
+				case "custom":
+					if (entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE) {
+						keepMetadataIds.add(entry.id);
+					} else if (entry.customType !== SHAKE_DELTA_TYPE) {
+						latestCustomByType.set(entry.customType, entry);
+					}
+					break;
+				case "message":
+					if (
+						!hasExplicitDefaultModel &&
+						entry.message.role === "assistant" &&
+						entry.message.model !== "<synthetic>" &&
+						entry.message.provider &&
+						entry.message.model
+					) {
+						inferredDefaultModel = {
+							model: `${entry.message.provider}/${entry.message.model}`,
+							timestamp: entry.timestamp,
+						};
+					} else if (isCanonicalTodoToolResult(entry)) {
+						latestTodoResult = entry;
+					}
+					break;
+			}
 		}
 		previousBranchEntry = entry;
 	}
 
+	// Preserve any prior `session-archive-segment` markers that lived off-branch in `preSplitEntries` too.
+	const priorOffBranchSegments: SessionEntry[] = [];
+	for (const entry of preSplitEntries) {
+		if (
+			entry.type === "custom" &&
+			entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE &&
+			!protectedPreSplitIds.has(entry.id) &&
+			!keepMetadataIds.has(entry.id)
+		) {
+			priorOffBranchSegments.push(entry);
+		}
+	}
+
+	const tailHasCanonicalTodo = activeTail.some(isCanonicalTodoToolResult);
 	for (const candidate of [
 		latestSessionInit,
 		...latestNonFallbackModelByRole.values(),
@@ -407,20 +564,18 @@ export function planPreCompactionArchive(
 		latestMode,
 		...latestCredentialPinByProvider.values(),
 		latestTitleChange,
-		latestContextNotes,
-		latestCommittedHead,
-		latestTanBoundary,
-		latestActivation,
+		...latestCustomByType.values(),
+		tailHasCanonicalTodo ? undefined : latestTodoResult,
 	]) {
 		if (candidate) keepMetadataIds.add(candidate.id);
 	}
 
-	// Preserve original order of carried branch metadata and re-chain into an unbroken prefix.
+	// Preserve chronological order of carried branch metadata and re-chain onto `lcaId`.
 	// Emit fallback `model_change` entries after non-fallback metadata so removing intermediate
 	// conversation turns never places a fallback hop immediately before a saved `thinking_level_change`.
 	const nonFallbackCarried: SessionEntry[] = [];
 	const fallbackModelCarried: SessionEntry[] = [];
-	for (const entry of branchPrefix) {
+	for (const entry of unpreservedBranchPrefix) {
 		if (!keepMetadataIds.has(entry.id)) continue;
 		if (entry.type === "model_change" && entry.resolvedModelIsFallback === true) {
 			fallbackModelCarried.push(entry);
@@ -429,19 +584,16 @@ export function planPreCompactionArchive(
 		}
 	}
 	const carriedBranch: SessionEntry[] = [];
-	let prevId: string | null = null;
-	for (const entry of [...nonFallbackCarried, ...fallbackModelCarried]) {
-		const cloned: SessionEntry = { ...entry, parentId: prevId };
+	let prevId: string | null = lcaId;
+	for (const entry of [...priorOffBranchSegments, ...nonFallbackCarried, ...fallbackModelCarried]) {
+		// Materialize any cold-stowed field (e.g. carried todo toolResult details) onto the shallow clone
+		// so the carried entry survives dropping the old ColdStore.
+		const cloned: SessionEntry = readColdTransiently(() => structuredClone(entry));
+		cloned.parentId = prevId;
 		delete cloned.activeLeafId;
 		carriedBranch.push(cloned);
 		prevId = cloned.id;
 	}
-
-	// Filter prior archive-segment marker entries out of `archivedEntries` so each part holds only actual history.
-	const archivedHistory = archivedEntries.filter(
-		entry => !(entry.type === "custom" && entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE),
-	);
-	if (!archivedHistory.some(isSubstantiveConversationEntry)) return null;
 
 	// Legacy sessions without explicit `model_change` relied on assistant message inference;
 	// preserve that inferred default model when activeTail doesn't set one.
@@ -466,35 +618,44 @@ export function planPreCompactionArchive(
 	const tailHasSampling = activeTail.some(e => e.type === "sampling_change");
 	let carriedSampling: SessionEntry | undefined;
 	if (!tailHasSampling) {
-		const latestSampling = archivedEntries.findLast(e => e.type === "sampling_change");
+		const latestSampling = preSplitEntries.findLast(
+			e => e.type === "sampling_change" && !protectedPreSplitIds.has(e.id),
+		);
 		if (latestSampling) {
 			carriedSampling = { ...latestSampling, parentId: prevId, activeLeafId: prevId };
 		}
 	}
 
-	// Re-parent any active-tail entry whose parentId was before `splitIndex` onto the end of
-	// `carriedBranch` (`prevId`) so every carried metadata entry sits on the active branch,
-	// while recording the original link for lossless stitched reconstruction.
+	// Re-parent any active-tail entry whose parent was removed (not in `activeTail` and not in
+	// `protectedPreSplitIds`) onto the end of `carriedBranch` (`prevId`), recording the original link.
 	const activeTailIds = new Set<string>(activeTail.map(e => e.id));
 	const reparentedLinks: ArchivedSessionReparentLink[] = [];
 	const adjustedTail: SessionEntry[] = activeTail.map(entry => {
-		if (entry.parentId !== null && !activeTailIds.has(entry.parentId)) {
+		if (entry.parentId !== null && !activeTailIds.has(entry.parentId) && !protectedPreSplitIds.has(entry.parentId)) {
 			reparentedLinks.push({ entryId: entry.id, originalParentId: entry.parentId });
 			return { ...entry, parentId: prevId };
 		}
 		return entry;
 	});
 
-	const activeEntries: SessionEntry[] = [...carriedBranch];
+	const activeEntries: SessionEntry[] = [...protectedEntries, ...carriedBranch];
 	if (carriedSampling) activeEntries.push(carriedSampling);
 	activeEntries.push(...adjustedTail);
+
+	// Accumulate usage only for entries actually removed from `activeEntries` so protected
+	// ancestors kept in `activeEntries` are never double-counted by `getUsageStatistics()`.
+	const activeEntryIds = new Set<string>(activeEntries.map(e => e.id));
+	const archivedUsage = emptyUsageStatistics();
+	for (const entry of archivedHistory) {
+		if (!activeEntryIds.has(entry.id)) accumulateEntryUsage(archivedUsage, entry);
+	}
 
 	return {
 		archivedEntries: archivedHistory,
 		activeEntries,
 		compactionEntryId: compaction.id,
 		archivedCompactionCount,
-		archivedUsage: computeEntriesUsage(archivedHistory),
+		archivedUsage,
 		reparentedLinks,
 	};
 }
@@ -504,18 +665,5 @@ export function hasArchivablePreCompactionHistory(
 	entries: readonly SessionEntry[],
 	branch: readonly SessionEntry[],
 ): boolean {
-	const compactionAt = branch.findLastIndex(entry => entry.type === "compaction");
-	if (compactionAt < 0) return false;
-	const compaction = branch[compactionAt] as CompactionEntry;
-	const keptAt = branch.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-	if (keptAt < 0) return false;
-	const contextStart = Math.min(keptAt, compactionAt);
-	const tailIds = new Set<string>();
-	for (let i = contextStart; i < branch.length; i++) tailIds.add(branch[i].id);
-	const splitIndex = entries.findIndex(entry => tailIds.has(entry.id));
-	if (splitIndex <= 0) return false;
-	for (let i = 0; i < splitIndex; i++) {
-		if (isSubstantiveConversationEntry(entries[i])) return true;
-	}
-	return false;
+	return locateArchivableSplit(entries, branch) !== null;
 }

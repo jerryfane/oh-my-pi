@@ -817,9 +817,10 @@ export async function loadSessionMessagesReadOnly(filePath: string, storage?: Se
 
 /**
  * Load a session's complete history by stitching any immutable archived
- * pre-compaction segments referenced in `header.archivedSegments` ahead of the
- * active session file's entries, deduplicating carried-over metadata entries
- * and restoring re-parented links so the full original tree is preserved.
+ * pre-compaction segments recorded in `session-archive-segment` custom entries
+ * ahead of the active session file's entries, deduplicating carried-over
+ * metadata entries and restoring re-parented links so the full original tree is
+ * preserved.
  */
 export async function loadSessionEntriesWithArchives(
 	filePath: string,

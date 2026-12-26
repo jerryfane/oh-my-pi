@@ -140,6 +140,11 @@ export interface SessionHeader {
 }
 
 /** A session's spend as the status line bills it: its own calls, its subagent tree's, and their AI credits. */
+export interface SessionSpend {
+	own: number;
+	subagents: number;
+	aiu?: AiuTotals;
+}
 
 /** Restores an active entry's original parent link when stitching archived segments back together. */
 export interface ArchivedSessionReparentLink {
@@ -174,11 +179,6 @@ export interface ArchivedSessionOrigin {
 	sessionId: string;
 	part: number;
 	archivedAt: string;
-}
-export interface SessionSpend {
-	own: number;
-	subagents: number;
-	aiu?: AiuTotals;
 }
 
 /**
