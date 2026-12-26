@@ -6774,13 +6774,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!isUserInterruptAbort(msg)) this.#turnSettledSinceUserInterrupt = true;
 			if (msg.stopReason !== "aborted" && msg.stopReason !== "error") {
 				this.#maybeRefreshTitleAfterPrompts();
-				if (this.sessionManager.shouldArchiveCompactedHistory()) {
-					void this.sessionManager.archiveCompactedHistory().catch(error => {
-						logger.warn("Failed to archive pre-compaction session history", {
-							error: error instanceof Error ? error.message : String(error),
-						});
-					});
-				}
+				void this.sessionManager.archiveCompactedHistoryIfNeeded();
 			}
 
 			const yieldOnThisMessage = this.#assistantEndedWithSuccessfulYield(msg);

@@ -7,10 +7,10 @@
  * module splits the pre-compaction prefix into an immutable, standalone JSONL
  * file under `<session-artifacts-dir>/archive/part-NNNN.jsonl` without deleting
  * any entry, and re-chains the small active tail plus carried-over branch state
- * (model, thinking level, mode, pins, TTSR, todo snapshot, latest custom state
- * per customType, and any ancestors still needed by surviving sibling branches)
- * so resume, spend totals, compaction count, and stitched full-history reads
- * all stay exact.
+ * (model, thinking level, mode, pins, TTSR, todo snapshot, custom extension
+ * state/event logs, and any ancestors still needed by surviving sibling
+ * branches) so resume, spend totals, compaction count, and stitched
+ * full-history reads all stay exact.
  */
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
@@ -21,9 +21,11 @@ import { isTaskToolDetails } from "../task/task-details";
 import { type AiuCall, callAiu } from "./aiu-billing";
 import { ARCHIVE_DIR } from "./artifacts-dir-entries";
 import { readColdTransiently } from "./cold-store";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "./context-notes";
 import {
 	type ArchivedSessionReparentLink,
 	type ArchivedSessionSegment,
+	COMMITTED_HEAD_CUSTOM_TYPE,
 	type CompactionEntry,
 	type CustomEntry,
 	type ModelChangeEntry,
@@ -41,6 +43,9 @@ export const SESSION_ARCHIVE_THRESHOLD_ENV = "OMP_SESSION_ARCHIVE_THRESHOLD_BYTE
 
 const ARCHIVE_PART_RE = /^part-(\d+)\.jsonl$/;
 const JSONL_EXT_LEN = ".jsonl".length;
+
+/** Custom entry types whose latest record supersedes earlier records (snapshot-only). */
+const SNAPSHOT_ONLY_CUSTOM_TYPES = new Set<string>([CONTEXT_NOTES_ENTRY_TYPE, COMMITTED_HEAD_CUSTOM_TYPE]);
 
 export function resolveSessionArchiveThresholdBytes(): number {
 	const raw = process.env[SESSION_ARCHIVE_THRESHOLD_ENV];
@@ -64,16 +69,30 @@ export function sessionArchiveDir(sessionFile: string | undefined): string | nul
 	return artifactsDir ? path.join(artifactsDir, ARCHIVE_DIR) : null;
 }
 
-/** Resolve one archived segment's relative path against `sessionFile`'s artifacts directory, rejecting escapes. */
-export function resolveArchivedSegmentPath(
-	sessionFile: string | undefined,
-	segment: Pick<ArchivedSessionSegment, "file">,
-): string | null {
+function resolveRelativeArchiveFile(sessionFile: string | undefined, relFile: string): string | null {
 	const artifactsDir = sessionArtifactsDirForArchive(sessionFile);
-	if (!artifactsDir || !segment.file || path.isAbsolute(segment.file)) return null;
-	const resolved = path.resolve(artifactsDir, segment.file);
+	if (!artifactsDir || !relFile || path.isAbsolute(relFile)) return null;
+	const resolved = path.resolve(artifactsDir, relFile);
 	if (!pathIsWithin(artifactsDir, resolved)) return null;
 	return resolved;
+}
+
+/**
+ * Resolve one archived segment's path against `sessionFile`'s artifacts directory,
+ * falling back to `segment.sourceSessionFile` when a branch/fork (`/btw`, `/tan`)
+ * copied the segment reference without duplicating the parent's artifacts directory.
+ */
+export function resolveArchivedSegmentPath(
+	sessionFile: string | undefined,
+	segment: Pick<ArchivedSessionSegment, "file" | "sourceSessionFile">,
+): string | null {
+	const local = resolveRelativeArchiveFile(sessionFile, segment.file);
+	if (local && fs.existsSync(local)) return local;
+	if (segment.sourceSessionFile) {
+		const fallback = resolveRelativeArchiveFile(segment.sourceSessionFile, segment.file);
+		if (fallback && fs.existsSync(fallback)) return fallback;
+	}
+	return local;
 }
 
 /** Relative archive path inside `<artifactsDir>` for 1-based `part` (`archive/part-0001.jsonl`). */
@@ -146,9 +165,10 @@ export function emptyUsageStatistics(): UsageStatistics {
 	};
 }
 
-export function taskUsageFromDetails(details: unknown): Usage | undefined {
-	if (!isTaskToolDetails(details)) return undefined;
-	const maybeUsage = (details as unknown as Record<string, unknown>).usage;
+/** Extract an embedded `usage` object from any record (task details or individual task result items). */
+export function usageFieldFrom(value: unknown): Usage | undefined {
+	if (value === null || typeof value !== "object") return undefined;
+	const maybeUsage = (value as Record<string, unknown>).usage;
 	return maybeUsage !== null && typeof maybeUsage === "object" ? (maybeUsage as Usage) : undefined;
 }
 
@@ -157,7 +177,9 @@ export function entryUsage(entry: SessionEntry): Usage | undefined {
 	if (entry.type !== "message") return undefined;
 	const message = entry.message;
 	if (message.role === "assistant") return message.usage;
-	if (message.role === "toolResult" && message.toolName === "task") return taskUsageFromDetails(message.details);
+	if (message.role === "toolResult" && message.toolName === "task" && isTaskToolDetails(message.details)) {
+		return usageFieldFrom(message.details);
+	}
 	return undefined;
 }
 
@@ -207,38 +229,31 @@ export function addUsageStatistics(target: UsageStatistics, delta: UsageStatisti
 	target.aiuUnknownCalls += delta.aiuUnknownCalls;
 }
 
-export function sumArchivedUsage(segments: readonly ArchivedSessionSegment[] | undefined): UsageStatistics {
-	const total = emptyUsageStatistics();
-	if (!segments) return total;
-	for (const seg of segments) addUsageStatistics(total, seg.usage);
-	return total;
-}
-
-export function sumArchivedCompactions(segments: readonly ArchivedSessionSegment[] | undefined): number {
-	if (!segments) return 0;
-	let total = 0;
-	for (const seg of segments) total += seg.compactionCount ?? 0;
-	return total;
+/** Parse one `session-archive-segment` custom entry, or `undefined` if `entry` is not a valid segment record. */
+export function parseArchivedSegmentEntry(entry: SessionEntry): ArchivedSessionSegment | undefined {
+	if (entry.type !== "custom" || entry.customType !== SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE) return undefined;
+	const data = entry.data as Partial<ArchivedSessionSegment> | undefined;
+	if (
+		data &&
+		typeof data === "object" &&
+		typeof data.file === "string" &&
+		typeof data.part === "number" &&
+		typeof data.entryCount === "number" &&
+		typeof data.compactionEntryId === "string" &&
+		typeof data.archivedAt === "string" &&
+		typeof data.bytes === "number"
+	) {
+		return data as ArchivedSessionSegment;
+	}
+	return undefined;
 }
 
 /** Extract all archived segment metadata records carried in `entries` (sorted by part number). */
 export function extractArchivedSegments(entries: readonly SessionEntry[]): ArchivedSessionSegment[] {
 	const segments: ArchivedSessionSegment[] = [];
 	for (const entry of entries) {
-		if (entry.type !== "custom" || entry.customType !== SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE) continue;
-		const data = entry.data as Partial<ArchivedSessionSegment> | undefined;
-		if (
-			data &&
-			typeof data === "object" &&
-			typeof data.file === "string" &&
-			typeof data.part === "number" &&
-			typeof data.entryCount === "number" &&
-			typeof data.compactionEntryId === "string" &&
-			typeof data.archivedAt === "string" &&
-			typeof data.bytes === "number"
-		) {
-			segments.push(data as ArchivedSessionSegment);
-		}
+		const segment = parseArchivedSegmentEntry(entry);
+		if (segment) segments.push(segment);
 	}
 	return segments.sort((a, b) => a.part - b.part);
 }
@@ -263,10 +278,9 @@ export function createArchiveSegmentEntry(
  * archived segment entry's usage snapshot while keeping token totals intact.
  */
 export function resetArchivedSegmentBilling(entry: SessionEntry): void {
-	if (entry.type !== "custom" || entry.customType !== SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE) return;
-	const data = entry.data as ArchivedSessionSegment | undefined;
-	if (!data || typeof data !== "object" || !data.usage) return;
-	entry.data = {
+	const data = parseArchivedSegmentEntry(entry);
+	if (!data?.usage) return;
+	(entry as CustomEntry<ArchivedSessionSegment>).data = {
 		...data,
 		usage: {
 			...data.usage,
@@ -332,9 +346,10 @@ interface ArchivableSplit {
 	splitIndex: number;
 	tailIds: Set<string>;
 	protectedPreSplitIds: Set<string>;
+	carriedTodoId: string | undefined;
 }
 
-/** Locate the split index and any pre-split ancestors still required by surviving off-branch turns. */
+/** Locate the split index, protected sibling-branch ancestors, and any carried todo snapshot. */
 function locateArchivableSplit(
 	entries: readonly SessionEntry[],
 	branch: readonly SessionEntry[],
@@ -367,10 +382,27 @@ function locateArchivableSplit(
 		}
 	}
 
+	// Check ONLY the active branch after `contextStart` for a newer canonical todo result
+	// (a side-branch todo must never suppress carrying the main branch's live todo list).
+	const activeBranchHasTodo = branch.slice(boundary.contextStart).some(isCanonicalTodoToolResult);
+	let carriedTodoId: string | undefined;
+	if (!activeBranchHasTodo) {
+		for (let i = boundary.contextStart - 1; i >= 0; i--) {
+			const candidate = branch[i];
+			if (protectedPreSplitIds.has(candidate.id)) break;
+			if (isCanonicalTodoToolResult(candidate)) {
+				carriedTodoId = candidate.id;
+				break;
+			}
+		}
+	}
+
+	// Only report archivable work when at least one substantive entry is actually being
+	// moved out of `activeEntries` (never looping on protected ancestors or a carried todo).
 	let hasArchivableSubstantive = false;
 	for (let i = 0; i < splitIndex; i++) {
 		const entry = entries[i];
-		if (protectedPreSplitIds.has(entry.id)) continue;
+		if (protectedPreSplitIds.has(entry.id) || entry.id === carriedTodoId) continue;
 		if (entry.type === "custom" && entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE) continue;
 		if (isSubstantiveConversationEntry(entry)) {
 			hasArchivableSubstantive = true;
@@ -379,11 +411,11 @@ function locateArchivableSplit(
 	}
 	if (!hasArchivableSubstantive) return null;
 
-	return { boundary, splitIndex, tailIds, protectedPreSplitIds };
+	return { boundary, splitIndex, tailIds, protectedPreSplitIds, carriedTodoId };
 }
 
 export interface PreCompactionArchivePlan {
-	/** Entries to copy verbatim into the immutable archive segment file. */
+	/** Entries moved out of the active file into the immutable archive segment file. */
 	archivedEntries: readonly SessionEntry[];
 	/** Replacement entries for the compact active session file (protected ancestors + carried state + active tail). */
 	activeEntries: SessionEntry[];
@@ -399,7 +431,7 @@ export interface PreCompactionArchivePlan {
 
 /**
  * Plan a lossless split of `entries` before the active branch's latest compaction keep boundary.
- * Returns `null` when there is no valid compaction boundary or no substantive history before it.
+ * Returns `null` when there is no valid compaction boundary or no substantive history to move out.
  */
 export function planPreCompactionArchive(
 	entries: readonly SessionEntry[],
@@ -408,24 +440,27 @@ export function planPreCompactionArchive(
 	const located = locateArchivableSplit(entries, branch);
 	if (!located) return null;
 
-	const { boundary, splitIndex, protectedPreSplitIds } = located;
+	const { boundary, splitIndex, protectedPreSplitIds, carriedTodoId } = located;
 	const { compaction, contextStart } = boundary;
 	const preSplitEntries = entries.slice(0, splitIndex);
 	const branchPrefix = branch.slice(0, contextStart);
 	const activeTail = entries.slice(splitIndex);
-
-	// The archive segment stores all pre-split history verbatim (excluding prior archive-segment markers)
-	// so every archive part is a standalone, readable transcript. Usage and compaction counts only sum
-	// entries actually removed from `activeEntries` so protected sibling-branch ancestors are never double-counted.
-	const archivedHistory = preSplitEntries.filter(
-		entry => !(entry.type === "custom" && entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE),
-	);
 
 	// Protected ancestors stay in `activeEntries` with their original `parentId` chain intact.
 	// Clone transiently so none of them pins the old ColdStore spill file after archiving.
 	const protectedEntries = preSplitEntries
 		.filter(entry => protectedPreSplitIds.has(entry.id))
 		.map(entry => readColdTransiently(() => structuredClone(entry)));
+
+	// Only move entries that are actually leaving `activeEntries` into `archivedHistory`
+	// (protected sibling ancestors and the carried todo snapshot stay in `activeEntries`
+	// and are never re-copied into successive archive parts).
+	const archivedHistory = preSplitEntries.filter(
+		entry =>
+			!protectedPreSplitIds.has(entry.id) &&
+			entry.id !== carriedTodoId &&
+			!(entry.type === "custom" && entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE),
+	);
 
 	// Find the deepest entry on `branchPrefix` already preserved via `protectedPreSplitIds`.
 	// All of its ancestors are already in `protectedPreSplitIds`, so carried metadata only needs
@@ -447,8 +482,10 @@ export function planPreCompactionArchive(
 	// - latest credential_pin per provider
 	// - all ttsr_injection entries
 	// - all prior session-archive-segment entries
-	// - latest custom entry per customType (except shake-delta, which only applies to compacted messages)
-	// - latest canonical `todo` toolResult (if no newer canonical todo exists in activeTail)
+	// - latest entry for snapshot-only custom types (context-notes, committed-head), and ALL entries
+	//   for every other custom type (vibe-session-lifecycle, task-steps, extension event logs),
+	//   excluding shake-delta which only applies to compacted messages
+	// - latest canonical `todo` toolResult (`carriedTodoId`) when active branch has no newer todo
 	const keepMetadataIds = new Set<string>();
 	let latestSessionInit: SessionEntry | undefined;
 	const latestModelByRole = new Map<string, ModelChangeEntry>();
@@ -459,14 +496,11 @@ export function planPreCompactionArchive(
 	let latestMode: SessionEntry | undefined;
 	const latestCredentialPinByProvider = new Map<string, SessionEntry>();
 	let latestTitleChange: SessionEntry | undefined;
-	const latestCustomByType = new Map<string, SessionEntry>();
-	let latestTodoResult: SessionEntry | undefined;
+	const latestSnapshotCustomByType = new Map<string, SessionEntry>();
 	let inferredDefaultModel: { model: string; timestamp: string } | undefined;
 	let hasExplicitDefaultModel = false;
 	let archivedCompactionCount = 0;
 
-	// Scan the whole `branchPrefix` for default-model presence, but only collect carried entries
-	// from `unpreservedBranchPrefix` (earlier ones are already live on the protected prefix).
 	let previousBranchEntry: SessionEntry | undefined;
 	for (let i = 0; i < branchPrefix.length; i++) {
 		const entry = branchPrefix[i];
@@ -513,10 +547,13 @@ export function planPreCompactionArchive(
 					archivedCompactionCount++;
 					break;
 				case "custom":
-					if (entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE) {
+					if (entry.customType === SHAKE_DELTA_TYPE) break;
+					if (SNAPSHOT_ONLY_CUSTOM_TYPES.has(entry.customType)) {
+						latestSnapshotCustomByType.set(entry.customType, entry);
+					} else {
+						// Preserve every event-log custom entry (vibe-session-lifecycle, task-steps,
+						// session-archive-segment, and arbitrary extension state).
 						keepMetadataIds.add(entry.id);
-					} else if (entry.customType !== SHAKE_DELTA_TYPE) {
-						latestCustomByType.set(entry.customType, entry);
 					}
 					break;
 				case "message":
@@ -531,29 +568,30 @@ export function planPreCompactionArchive(
 							model: `${entry.message.provider}/${entry.message.model}`,
 							timestamp: entry.timestamp,
 						};
-					} else if (isCanonicalTodoToolResult(entry)) {
-						latestTodoResult = entry;
 					}
+					if (entry.id === carriedTodoId) keepMetadataIds.add(entry.id);
 					break;
 			}
 		}
 		previousBranchEntry = entry;
 	}
 
-	// Preserve any prior `session-archive-segment` markers that lived off-branch in `preSplitEntries` too.
-	const priorOffBranchSegments: SessionEntry[] = [];
+	// Also preserve off-branch event-log custom entries (e.g. off-branch session-archive-segment,
+	// vibe-session-lifecycle, or task-steps records read by `entries` scans).
+	const offBranchCarriedCustoms: SessionEntry[] = [];
+	const branchPrefixIds = new Set<string>(branchPrefix.map(e => e.id));
 	for (const entry of preSplitEntries) {
 		if (
 			entry.type === "custom" &&
-			entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE &&
+			entry.customType !== SHAKE_DELTA_TYPE &&
+			!SNAPSHOT_ONLY_CUSTOM_TYPES.has(entry.customType) &&
 			!protectedPreSplitIds.has(entry.id) &&
-			!keepMetadataIds.has(entry.id)
+			!branchPrefixIds.has(entry.id)
 		) {
-			priorOffBranchSegments.push(entry);
+			offBranchCarriedCustoms.push(entry);
 		}
 	}
 
-	const tailHasCanonicalTodo = activeTail.some(isCanonicalTodoToolResult);
 	for (const candidate of [
 		latestSessionInit,
 		...latestNonFallbackModelByRole.values(),
@@ -564,8 +602,7 @@ export function planPreCompactionArchive(
 		latestMode,
 		...latestCredentialPinByProvider.values(),
 		latestTitleChange,
-		...latestCustomByType.values(),
-		tailHasCanonicalTodo ? undefined : latestTodoResult,
+		...latestSnapshotCustomByType.values(),
 	]) {
 		if (candidate) keepMetadataIds.add(candidate.id);
 	}
@@ -585,8 +622,8 @@ export function planPreCompactionArchive(
 	}
 	const carriedBranch: SessionEntry[] = [];
 	let prevId: string | null = lcaId;
-	for (const entry of [...priorOffBranchSegments, ...nonFallbackCarried, ...fallbackModelCarried]) {
-		// Materialize any cold-stowed field (e.g. carried todo toolResult details) onto the shallow clone
+	for (const entry of [...offBranchCarriedCustoms, ...nonFallbackCarried, ...fallbackModelCarried]) {
+		// Materialize any cold-stowed field (e.g. carried todo toolResult details) onto the clone
 		// so the carried entry survives dropping the old ColdStore.
 		const cloned: SessionEntry = readColdTransiently(() => structuredClone(entry));
 		cloned.parentId = prevId;
@@ -643,7 +680,7 @@ export function planPreCompactionArchive(
 	activeEntries.push(...adjustedTail);
 
 	// Accumulate usage only for entries actually removed from `activeEntries` so protected
-	// ancestors kept in `activeEntries` are never double-counted by `getUsageStatistics()`.
+	// ancestors or carried entries kept in `activeEntries` are never double-counted.
 	const activeEntryIds = new Set<string>(activeEntries.map(e => e.id));
 	const archivedUsage = emptyUsageStatistics();
 	for (const entry of archivedHistory) {

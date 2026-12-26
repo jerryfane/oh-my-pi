@@ -21,7 +21,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { readStepProgress } from "@oh-my-pi/pi-coding-agent/task/steps";
 import { getLatestTodoPhasesFromEntries } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { persistedVibeChildIds } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
 
 function createAssistant(text: string, cost = 0.05, input = 100, output = 40): AssistantMessage {
 	return {
@@ -433,6 +435,199 @@ describe("SessionManager lossless pre-compaction archive split", () => {
 		expect(classifyAgentType(path.join(sessionsRoot, "proj", "2026_abc", "sub1", "archive", "part-0001.jsonl"))).toBe(
 			"subagent",
 		);
+	});
+
+	it("keeps the archive part when a sync takeover during the swap is immediately followed by seal/close or /new", async () => {
+		for (const action of ["seal", "newSession"] as const) {
+			using dir = TempDir.createSync(`omp-archive-sync-takeover-${action}-`);
+			const storage = new FileSessionStorage(dir.path());
+			const manager = SessionManager.create(dir.path(), dir.path(), storage);
+			const sessionFile = manager.getSessionFile()!;
+			seedBulkyCompactedSession(manager, 12, 16 * 1024);
+			await manager.flush();
+
+			const origAtomic = storage.writeLinesAtomic.bind(storage);
+			let triggered = false;
+			const atomicSpy = spyOn(storage, "writeLinesAtomic").mockImplementation(async (p, lines, opts) => {
+				if (!triggered) {
+					triggered = true;
+					// Appending during the active atomic rewrite triggers a synchronous full-body rewrite
+					// of `nextEntries` (which references part-0001) and supersedes the async rewrite.
+					manager.appendMessage({ role: "user", content: `SYNC-TAKEOVER-${action}`, timestamp: Date.now() });
+					if (action === "seal") {
+						manager.seal();
+					} else {
+						await manager.newSession();
+					}
+				}
+				return origAtomic(p, lines, opts);
+			});
+
+			try {
+				await manager.archiveCompactedHistory({ minBytes: 32 * 1024 });
+			} finally {
+				atomicSpy.mockRestore();
+				await manager.close();
+			}
+
+			// The shrunken session file landed on disk via sync takeover, so part-0001 MUST still exist
+			// and the stitched transcript MUST retain both the first turn and the takeover turn.
+			const part1Path = path.join(sessionArchiveDir(sessionFile)!, "part-0001.jsonl");
+			expect(fs.existsSync(part1Path)).toBe(true);
+			const stitched = await loadSessionTranscriptReadOnly(sessionFile, storage);
+			const text = JSON.stringify(stitched);
+			expect(text).toContain("first-user-turn");
+			expect(text).toContain(`SYNC-TAKEOVER-${action}`);
+		}
+	});
+
+	it("preserves event-log custom types (vibe-session-lifecycle, task-steps), main-branch todos despite side-branch todos, and avoids repeated archiving", async () => {
+		using dir = TempDir.createSync("omp-archive-event-logs-and-loop-");
+		const storage = new FileSessionStorage(dir.path());
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		const sessionFile = manager.getSessionFile()!;
+
+		const now = Date.now();
+		manager.appendMessage({ role: "user", content: "early-root", timestamp: now });
+		const earlyId = manager.appendMessage(createAssistant("early-reply", 0.1));
+		// Multiple event-log custom entries before compaction
+		for (const id of ["w1", "w2", "w3"]) {
+			manager.appendCustomEntry("vibe-session-lifecycle", {
+				version: 1,
+				action: "spawn",
+				id,
+				ownerId: "owner-1",
+				parentSessionId: manager.getSessionId(),
+				cli: "fast",
+				agent: "worker",
+				childSessionFile: `${id}.jsonl`,
+				createdAt: now,
+			});
+		}
+		manager.appendCustomEntry("vibe-session-lifecycle", {
+			version: 1,
+			action: "turn-started",
+			id: "w1",
+			ownerId: "owner-1",
+			parentSessionId: manager.getSessionId(),
+			turn: 1,
+		});
+		manager.appendCustomEntry("task-steps", { prompts: ["step-1", "step-2", "step-3"], sent: 1 });
+		manager.appendCustomEntry("task-steps", { sent: 2 });
+		// Main-branch todo before compaction
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "todo-main",
+			toolName: "todo",
+			content: [{ type: "text", text: "main todo" }],
+			details: {
+				op: "init",
+				phases: [{ name: "Main", tasks: [{ content: "MAIN-TASK", status: "in_progress" }] }],
+			},
+			isError: false,
+			timestamp: now,
+		});
+
+		const bulky = "k".repeat(16 * 1024);
+		for (let i = 0; i < 8; i++) {
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: `bulk-${i}`,
+				toolName: "bash",
+				content: [{ type: "text", text: `bulk-${i}:${bulky}` }],
+				isError: false,
+				timestamp: now,
+			});
+		}
+		const keptId = manager.appendMessage({ role: "user", content: "kept", timestamp: now });
+		manager.appendCompaction("Summary", "Summary", keptId, 80_000);
+		const mainLeaf = manager.appendMessage(createAssistant("main-after", 0.05));
+
+		// Side branch off earlyId with its own todo result and bulky protected payload
+		manager.branch(earlyId);
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "todo-side",
+			toolName: "todo",
+			content: [{ type: "text", text: "side todo" }],
+			details: {
+				op: "init",
+				phases: [{ name: "Side", tasks: [{ content: "SIDE-TASK", status: "in_progress" }] }],
+			},
+			isError: false,
+			timestamp: now,
+		});
+		manager.branch(mainLeaf);
+		await manager.flush();
+
+		const seg1 = await manager.archiveCompactedHistory({ minBytes: 32 * 1024 });
+		expect(seg1).not.toBeNull();
+		expect([...persistedVibeChildIds(manager.getEntriesView())].sort()).toEqual(["w1", "w2", "w3"]);
+		expect(readStepProgress(manager.getEntriesView())).toEqual({
+			prompts: ["step-1", "step-2", "step-3"],
+			sent: 2,
+		});
+		expect(getLatestTodoPhasesFromEntries(manager.getBranch())[0]?.tasks[0]?.content).toBe("MAIN-TASK");
+
+		// Even if file stays above a tiny threshold, subsequent turns MUST NOT trigger repeated archiving on the carried todo.
+		for (let i = 0; i < 3; i++) {
+			manager.appendMessage({ role: "user", content: `followup-${i}`, timestamp: Date.now() });
+			expect(manager.shouldArchiveCompactedHistory(1024)).toBe(false);
+			expect(await manager.archiveCompactedHistory({ minBytes: 1024 })).toBeNull();
+		}
+		const archiveFiles = fs.readdirSync(sessionArchiveDir(sessionFile)!);
+		expect(archiveFiles).toEqual(["part-0001.jsonl"]);
+		await manager.close();
+	});
+
+	it("aborts archiving without losing leaf selection when /tree branch() runs in flight, and explains archived ids on branch()", async () => {
+		using dir = TempDir.createSync("omp-archive-tree-nav-");
+		const storage = new FileSessionStorage(dir.path());
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		const sessionFile = manager.getSessionFile()!;
+
+		const firstTurnId = manager.appendMessage({ role: "user", content: "nav-target-turn", timestamp: Date.now() });
+		seedBulkyCompactedSession(manager, 96, 64 * 1024);
+		await manager.flush();
+
+		const pending = manager.archiveCompactedHistory({ minBytes: 32 * 1024 });
+		await Bun.sleep(2);
+		manager.branch(firstTurnId);
+		const aborted = await pending;
+		expect(aborted).toBeNull();
+		expect(manager.getLeafId()).toBe(firstTurnId);
+		const archiveDir = sessionArchiveDir(sessionFile)!;
+		expect(fs.existsSync(archiveDir) ? fs.readdirSync(archiveDir) : []).toEqual([]);
+
+		// Navigate back to the latest entry, archive cleanly, and verify branching to an archived id explains why.
+		const lastId = manager.getEntriesView().at(-1)!.id;
+		manager.branch(lastId);
+		const seg = await manager.archiveCompactedHistory({ minBytes: 32 * 1024 });
+		expect(seg).not.toBeNull();
+		expect(() => manager.branch(firstTurnId)).toThrow(/archived to archive\/part-0001\.jsonl/i);
+		await manager.close();
+	});
+
+	it("resolves parent archive parts on /btw branches created without copying artifacts", async () => {
+		using dir = TempDir.createSync("omp-archive-btw-branch-");
+		const storage = new FileSessionStorage(dir.path());
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		seedBulkyCompactedSession(manager, 12, 16 * 1024);
+		await manager.flush();
+
+		const seg = await manager.archiveCompactedHistory({ minBytes: 32 * 1024 });
+		expect(seg).not.toBeNull();
+
+		const leafId = manager.getLeafId()!;
+		const btwFile = manager.createBranchedSession(leafId, { copyArtifacts: false, trigger: "btw" });
+		expect(btwFile).toBeDefined();
+
+		const stitched = await loadSessionEntriesWithArchives(btwFile!, storage);
+		expect(stitched.archivedSegmentCount).toBe(1);
+		const transcript = await loadSessionTranscriptReadOnly(btwFile!, storage);
+		expect(JSON.stringify(transcript)).toContain("first-user-turn");
+		expect(JSON.stringify(transcript)).toContain("post-compaction-assistant");
+		await manager.close();
 	});
 
 	it("preserves context, entry count, and acyclic parent chain across 250 seeded randomized session trees", () => {

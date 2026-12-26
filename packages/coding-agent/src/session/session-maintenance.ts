@@ -3443,15 +3443,7 @@ export class SessionMaintenance {
 				await compactEmit;
 			}
 		}
-		if (this.#host.sessionManager.shouldArchiveCompactedHistory()) {
-			try {
-				await this.#host.sessionManager.archiveCompactedHistory();
-			} catch (error) {
-				logger.warn("Failed to archive pre-compaction session history", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
+		await this.#host.sessionManager.archiveCompactedHistoryIfNeeded();
 		return savedCompactionEntry;
 	}
 

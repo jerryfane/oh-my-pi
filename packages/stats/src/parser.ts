@@ -54,6 +54,9 @@ const ADVISOR_TRANSCRIPT_BASENAME = "__advisor.jsonl";
 /** Characters a persisted tool name may consist of without sanitization. */
 const TOOL_NAME_PATTERN = /^[\w.:-]+$/;
 
+/** Basename pattern for immutable pre-compaction archive parts (`<session>/archive/part-NNNN.jsonl`). */
+const ARCHIVE_PART_BASENAME_RE = /^part-\d+\.jsonl$/;
+
 /**
  * Classify which agent produced a transcript from its path within the sessions
  * directory. Layout: `<sessionsDir>/<project>/<file>.jsonl` is the `main`
@@ -64,9 +67,6 @@ const TOOL_NAME_PATTERN = /^[\w.:-]+$/;
  * subagent's own advisor — counts as `advisor`; every other nested transcript
  * is a task `subagent`.
  */
-/** Basename pattern for immutable pre-compaction archive parts (`<session>/archive/part-NNNN.jsonl`). */
-const ARCHIVE_PART_BASENAME_RE = /^part-\d+\.jsonl$/;
-
 export function classifyAgentType(sessionPath: string): AgentType {
 	const base = path.basename(sessionPath);
 	if (base === ADVISOR_TRANSCRIPT_BASENAME || (base.startsWith("__advisor.") && base.endsWith(".jsonl"))) {

@@ -172,6 +172,8 @@ export interface ArchivedSessionSegment {
 	usage?: UsageStatistics;
 	/** Original `parentId` values of active-tail entries re-parented across this split. */
 	reparentedLinks?: ArchivedSessionReparentLink[];
+	/** Absolute path of the owning session file that created this part (fallback for forks without copied artifacts). */
+	sourceSessionFile?: string;
 }
 
 /** Provenance recorded in the header of an immutable archived segment file. */
