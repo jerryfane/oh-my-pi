@@ -366,10 +366,67 @@ describe("task.batch validation", () => {
 			);
 
 			expect(firstText(toolResult)).toContain("Per-call model is disabled for task calls (task.perCallModel: off).");
+			expect(firstText(toolResult)).toContain(
+				options.batch
+					? "tasks[0] 'Alpha' carries model=stub/model-b; remove the model field and send the call again."
+					: "task call 'Alpha' carries model=stub/model-b; remove the model field and send the call again.",
+			);
 			expect(toolResult.isError).toBe(true);
 			expect(spawns.spy).not.toHaveBeenCalled();
 		},
 	);
+
+	it("names every offending task item and value when task.perCallModel is eval (including top-level batch model)", async () => {
+		const spawns = captureSpawns();
+		const tool = await taskTool({ "task.batch": true, "task.perCallModel": "eval" });
+
+		const singleNamed = await tool.execute("eval-named", {
+			context: "# Goal\nArchive",
+			tasks: [
+				{
+					name: "ArchiveEvidence",
+					agent: "task",
+					task: "Archive it.",
+					solutionSpace: "bounded",
+					model: "anthropic/claude-opus-5-5",
+				},
+			],
+		} as TaskParams);
+		expect(singleNamed.isError).toBe(true);
+		expect(firstText(singleNamed)).toBe(
+			"Per-call model is disabled for task calls (task.perCallModel: eval). tasks[0] 'ArchiveEvidence' carries model=anthropic/claude-opus-5-5; remove the model field and send the call again.",
+		);
+
+		const multiItems = await tool.execute("eval-multi", {
+			context: "# Goal\nCheck",
+			tasks: [
+				{ agent: "task", task: "Clean.", solutionSpace: "bounded" },
+				{ agent: "task", task: "Unnamed.", solutionSpace: "bounded", model: "openai/gpt-6-sol" },
+				{
+					name: "Verify",
+					agent: "task",
+					task: "Verify.",
+					solutionSpace: "bounded",
+					model: "anthropic/claude-opus-5-6",
+				},
+			],
+		} as TaskParams);
+		expect(multiItems.isError).toBe(true);
+		expect(firstText(multiItems)).toBe(
+			"Per-call model is disabled for task calls (task.perCallModel: eval). tasks[1] carries model=openai/gpt-6-sol, tasks[2] 'Verify' carries model=anthropic/claude-opus-5-6; remove the model field and send the call again.",
+		);
+
+		const topLevelModel = await tool.execute("eval-top-level", {
+			context: "# Goal\nCheck",
+			model: "anthropic/claude-opus-5-5",
+			tasks: [{ name: "ArchiveEvidence", agent: "task", task: "Archive it.", solutionSpace: "bounded" }],
+		} as TaskParams);
+		expect(topLevelModel.isError).toBe(true);
+		expect(firstText(topLevelModel)).toBe(
+			"Per-call model is disabled for task calls (task.perCallModel: eval). top-level call (not valid at batch root or on tasks[] items) carries model=anthropic/claude-opus-5-5; remove the model field and send the call again.",
+		);
+		expect(spawns.spy).not.toHaveBeenCalled();
+	});
 });
 
 describe("task.batch spawning", () => {

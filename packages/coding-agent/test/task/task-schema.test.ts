@@ -186,7 +186,11 @@ describe("task spawn validation", () => {
 		expect(schema(params) instanceof type.errors).toBe(false);
 		const scout = loadBundledAgents().find(agent => agent.name === "scout");
 		if (!scout) throw new Error("Expected the bundled scout agent");
-		expect(await executeText(params, [scout])).toContain("task.perCallModel: off");
+		const refusal = await executeText(params, [scout]);
+		expect(refusal).toContain("task.perCallModel: off");
+		expect(refusal).toContain(
+			"task call carries model=anthropic/claude-sonnet-4-5; remove the model field and send the call again.",
+		);
 	});
 
 	it("advertises approved selectors only while task.perCallModel is on", async () => {

@@ -65,6 +65,8 @@ import { repairTaskParams } from "./repair-args";
 import {
 	invalidModelSelectorReason,
 	normalizeModelSelector,
+	perCallModelDisabledReason,
+	type RejectedPerCallModelFinding,
 	renderSubagentUserPrompt,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
@@ -284,12 +286,33 @@ function createTaskModeError(text: string): AgentToolResult<TaskToolDetails> {
 	};
 }
 
+function taskItemModelLocation(index: number, item: TaskItem | undefined): string {
+	const name = typeof item?.name === "string" ? item.name.trim() : "";
+	return name ? `tasks[${index}] '${name}'` : `tasks[${index}]`;
+}
+
+function flatTaskModelLocation(params: TaskParams): string {
+	const name = typeof params.name === "string" ? params.name.trim() : "";
+	return name ? `task call '${name}'` : "task call";
+}
+
+function collectBatchModelFindings(tasks: readonly TaskItem[], startIndex = 0): RejectedPerCallModelFinding[] {
+	const findings: RejectedPerCallModelFinding[] = [];
+	for (let i = startIndex; i < tasks.length; i++) {
+		const item = tasks[i];
+		if (isRecord(item) && normalizeModelSelector(item.model) !== undefined) {
+			findings.push({ location: taskItemModelLocation(i, item), model: item.model });
+		}
+	}
+	return findings;
+}
+
 /**
  * Reject legacy fields and shape/configuration combinations the current tool
  * cannot accept. `outputSchema` is a first-class per-spawn field; stale
  * `schema` remains an eval-only alias and is rejected.
  */
-function validateShapeParams(batchEnabled: boolean, params: TaskParams): string | undefined {
+function validateShapeParams(batchEnabled: boolean, params: TaskParams, settings: Settings): string | undefined {
 	if (Object.hasOwn(params, "schema")) {
 		return "The task tool uses `outputSchema`; rename the stale `schema` field.";
 	}
@@ -297,6 +320,13 @@ function validateShapeParams(batchEnabled: boolean, params: TaskParams): string 
 		return "Top-level `agent` is not part of the batch shape. Set `tasks[].agent` instead.";
 	}
 	if (batchEnabled && params.tasks !== undefined && params.model !== undefined) {
+		if (!perCallModelEnabled(settings, "task")) {
+			const findings: RejectedPerCallModelFinding[] = [
+				{ location: "top-level call (not valid at batch root or on tasks[] items)", model: params.model },
+			];
+			if (Array.isArray(params.tasks)) findings.push(...collectBatchModelFindings(params.tasks));
+			return perCallModelDisabledReason(settings, "task", findings);
+		}
 		return "Top-level `model` is not part of the batch shape. Set `tasks[].model` instead.";
 	}
 	if (!batchEnabled) {
@@ -385,7 +415,10 @@ function validateSpawnParams(
 			if (inputError) return inputError;
 			const effortError = validateEffort(item.effort, label);
 			if (effortError) return effortError;
-			const modelError = validateModel(item, label, settings);
+			if (normalizeModelSelector(item.model) !== undefined && !perCallModelEnabled(settings, "task")) {
+				return perCallModelDisabledReason(settings, "task", collectBatchModelFindings(tasks, i));
+			}
+			const modelError = validateModel(item, label, settings, taskItemModelLocation(i, item));
 			if (modelError) return modelError;
 			const wakeError = validateWake(item.wake, label);
 			if (wakeError) return wakeError;
@@ -412,12 +445,17 @@ function validateSpawnParams(
 	return (
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
-		validateModel(params, "The call", settings)
+		validateModel(params, "The call", settings, flatTaskModelLocation(params))
 	);
 }
 
-function validateModel(item: TaskItem | TaskParams, label: string, settings: Settings): string | undefined {
-	return invalidModelSelectorReason(item.model, label, { settings, invocationKind: "task" });
+function validateModel(
+	item: TaskItem | TaskParams,
+	label: string,
+	settings: Settings,
+	location?: string,
+): string | undefined {
+	return invalidModelSelectorReason(item.model, label, { settings, invocationKind: "task", location });
 }
 
 function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "perCallModel"> {
@@ -528,7 +566,8 @@ function planSpawns(
 ): SpawnPlan | string {
 	const params = normalizeTaskModelPlaceholders(repairTaskParams(rawParams as TaskParams));
 	const error =
-		validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled, stepsEnabled, settings);
+		validateShapeParams(batchEnabled, params, settings) ??
+		validateSpawnParams(params, batchEnabled, stepsEnabled, settings);
 	if (error) return error;
 	const items = resolveSpawnItems(params);
 	return { params, items, spawns: items.map(item => spawnParamsFor(params, item, defaultAgent)) };
