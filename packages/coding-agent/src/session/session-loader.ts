@@ -862,7 +862,7 @@ export async function loadSessionEntriesWithArchives(
 
 	let archivedSegmentCount = 0;
 	for (const segment of segments) {
-		const segPath = resolveArchivedSegmentPath(filePath, segment);
+		const segPath = resolveArchivedSegmentPath(filePath, segment, header?.parentSession);
 		if (!segPath) continue;
 		const segFileEntries = await loadEntriesFromFile(segPath, storage);
 		if (segFileEntries.length === 0) continue;

@@ -17,11 +17,21 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { isEexist, isEnoent, logger, pathIsWithin } from "@oh-my-pi/pi-utils";
+import { MEMORY_RECALL_ENTRY_TYPE } from "../memory-backend/recall-entry";
 import { isTaskToolDetails } from "../task/task-details";
+import { TASK_STEPS_ENTRY } from "../task/steps";
+import { TODO_HUD_STATE_CUSTOM_TYPE, USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
+import { VIBE_LIFECYCLE_CUSTOM_TYPE } from "../vibe/lifecycle";
 import { type AiuCall, callAiu } from "./aiu-billing";
 import { ARCHIVE_DIR } from "./artifacts-dir-entries";
 import { readColdTransiently } from "./cold-store";
 import { CONTEXT_NOTES_ENTRY_TYPE } from "./context-notes";
+import {
+	SESSION_ACTIVATION_CUSTOM_TYPE,
+	SESSION_EXIT_CUSTOM_TYPE,
+	TOOL_EXECUTION_START_CUSTOM_TYPE,
+} from "./exit-diagnostics";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "./provider-refusal";
 import {
 	type ArchivedSessionReparentLink,
 	type ArchivedSessionSegment,
@@ -35,6 +45,8 @@ import {
 } from "./session-entries";
 import { sessionPublishTarget } from "./session-storage";
 import { SHAKE_DELTA_TYPE } from "./shake-delta";
+import { LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
+import { JOB_RESULT_CUSTOM_TYPE } from "./transcript/tool-execution";
 
 /** Default active file size above which pre-compaction history is split into an immutable archive part (32 MiB). */
 export const DEFAULT_SESSION_ARCHIVE_THRESHOLD_BYTES = 32 * 1024 * 1024;
@@ -45,7 +57,38 @@ const ARCHIVE_PART_RE = /^part-(\d+)\.jsonl$/;
 const JSONL_EXT_LEN = ".jsonl".length;
 
 /** Custom entry types whose latest record supersedes earlier records (snapshot-only). */
-const SNAPSHOT_ONLY_CUSTOM_TYPES = new Set<string>([CONTEXT_NOTES_ENTRY_TYPE, COMMITTED_HEAD_CUSTOM_TYPE]);
+const SNAPSHOT_ONLY_CUSTOM_TYPES = new Set<string>([
+	CONTEXT_NOTES_ENTRY_TYPE,
+	COMMITTED_HEAD_CUSTOM_TYPE,
+	USER_TODO_EDIT_CUSTOM_TYPE,
+	TODO_HUD_STATE_CUSTOM_TYPE,
+	SESSION_ACTIVATION_CUSTOM_TYPE,
+]);
+
+/**
+ * Per-turn / per-call diagnostic custom entries that belong only to pre-compaction
+ * turns and must be archived out rather than carried forward into the active file.
+ */
+const ARCHIVABLE_EPHEMERAL_CUSTOM_TYPES = new Set<string>([
+	SHAKE_DELTA_TYPE,
+	TOOL_EXECUTION_START_CUSTOM_TYPE,
+	SESSION_EXIT_CUSTOM_TYPE,
+	JOB_RESULT_CUSTOM_TYPE,
+	PROVIDER_REFUSAL_CUSTOM_TYPE,
+	LIVE_TRANSCRIPT_ENTRY_TYPE,
+	MEMORY_RECALL_ENTRY_TYPE,
+	"subagent_reactivation",
+]);
+
+/**
+ * Custom entry types read via whole-journal (`entries`) scans rather than active-branch
+ * walks, so off-branch records of these types are carried as off-branch siblings.
+ */
+const WHOLE_JOURNAL_CUSTOM_TYPES = new Set<string>([
+	SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE,
+	VIBE_LIFECYCLE_CUSTOM_TYPE,
+	TASK_STEPS_ENTRY,
+]);
 
 export function resolveSessionArchiveThresholdBytes(): number {
 	const raw = process.env[SESSION_ARCHIVE_THRESHOLD_ENV];
@@ -79,20 +122,67 @@ function resolveRelativeArchiveFile(sessionFile: string | undefined, relFile: st
 
 /**
  * Resolve one archived segment's path against `sessionFile`'s artifacts directory,
- * falling back to `segment.sourceSessionFile` when a branch/fork (`/btw`, `/tan`)
- * copied the segment reference without duplicating the parent's artifacts directory.
+ * falling back to `fallbackSessionFile` (e.g. `header.parentSession`) and then
+ * `segment.sourceSessionFile` when a branch/fork (`/btw`, `/tan`) copied the
+ * segment reference without duplicating the parent's artifacts directory.
  */
 export function resolveArchivedSegmentPath(
 	sessionFile: string | undefined,
 	segment: Pick<ArchivedSessionSegment, "file" | "sourceSessionFile">,
+	fallbackSessionFile?: string,
 ): string | null {
 	const local = resolveRelativeArchiveFile(sessionFile, segment.file);
 	if (local && fs.existsSync(local)) return local;
+	if (fallbackSessionFile) {
+		const parentFallback = resolveRelativeArchiveFile(fallbackSessionFile, segment.file);
+		if (parentFallback && fs.existsSync(parentFallback)) return parentFallback;
+	}
 	if (segment.sourceSessionFile) {
 		const fallback = resolveRelativeArchiveFile(segment.sourceSessionFile, segment.file);
 		if (fallback && fs.existsSync(fallback)) return fallback;
 	}
 	return local;
+}
+
+/**
+ * Update `sourceSessionFile` on `session-archive-segment` entries in `entries` using `remap`.
+ * Returns `true` if any segment entry was updated.
+ */
+export function remapArchivedSegmentSources(
+	entries: SessionEntry[],
+	remap: (segment: ArchivedSessionSegment) => string | undefined,
+): boolean {
+	let changed = false;
+	for (let i = 0; i < entries.length; i++) {
+		const entry = entries[i];
+		const segment = parseArchivedSegmentEntry(entry);
+		if (!segment) continue;
+		const nextSource = remap(segment);
+		if (nextSource === segment.sourceSessionFile) continue;
+		entries[i] = {
+			...(entry as CustomEntry<ArchivedSessionSegment>),
+			data: {
+				...segment,
+				sourceSessionFile: nextSource,
+			},
+		};
+		changed = true;
+	}
+	return changed;
+}
+
+/**
+ * Refresh `sourceSessionFile` on copied `session-archive-segment` entries to point at
+ * `sourceSessionFile` when that file holds the archive part (or when no source was set),
+ * so child branches/forks with `copyArtifacts: false` keep resolving moved parents.
+ */
+export function refreshArchivedSegmentSources(entries: SessionEntry[], sourceSessionFile: string | undefined): boolean {
+	if (!sourceSessionFile) return false;
+	return remapArchivedSegmentSources(entries, segment => {
+		const candidate = resolveRelativeArchiveFile(sourceSessionFile, segment.file);
+		if (candidate && fs.existsSync(candidate)) return sourceSessionFile;
+		return segment.sourceSessionFile ?? sourceSessionFile;
+	});
 }
 
 /** Relative archive path inside `<artifactsDir>` for 1-based `part` (`archive/part-0001.jsonl`). */
@@ -419,6 +509,8 @@ export interface PreCompactionArchivePlan {
 	archivedEntries: readonly SessionEntry[];
 	/** Replacement entries for the compact active session file (protected ancestors + carried state + active tail). */
 	activeEntries: SessionEntry[];
+	/** Whole-journal off-branch custom entries kept as off-branch siblings (never chained onto the active branch). */
+	offBranchEntries: SessionEntry[];
 	/** Compaction entry id at which the split was anchored. */
 	compactionEntryId: string;
 	/** Number of compaction entries on the active branch moved into the archive segment (excluding protected ones). */
@@ -452,13 +544,12 @@ export function planPreCompactionArchive(
 		.filter(entry => protectedPreSplitIds.has(entry.id))
 		.map(entry => readColdTransiently(() => structuredClone(entry)));
 
-	// Only move entries that are actually leaving `activeEntries` into `archivedHistory`
-	// (protected sibling ancestors and the carried todo snapshot stay in `activeEntries`
-	// and are never re-copied into successive archive parts).
+	// Archive all non-protected pre-split entries (including any carried todo snapshot with its
+	// original `parentId` intact so stitched full-history reads preserve every pre-todo link,
+	// while `locateArchivableSplit` still ignores `carriedTodoId` to prevent repeat-archive loops).
 	const archivedHistory = preSplitEntries.filter(
 		entry =>
 			!protectedPreSplitIds.has(entry.id) &&
-			entry.id !== carriedTodoId &&
 			!(entry.type === "custom" && entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE),
 	);
 
@@ -547,12 +638,12 @@ export function planPreCompactionArchive(
 					archivedCompactionCount++;
 					break;
 				case "custom":
-					if (entry.customType === SHAKE_DELTA_TYPE) break;
+					if (ARCHIVABLE_EPHEMERAL_CUSTOM_TYPES.has(entry.customType)) break;
 					if (SNAPSHOT_ONLY_CUSTOM_TYPES.has(entry.customType)) {
 						latestSnapshotCustomByType.set(entry.customType, entry);
 					} else {
-						// Preserve every event-log custom entry (vibe-session-lifecycle, task-steps,
-						// session-archive-segment, and arbitrary extension state).
+						// Preserve every non-ephemeral event-log custom entry (vibe-session-lifecycle,
+						// task-steps, session-archive-segment, and arbitrary extension state).
 						keepMetadataIds.add(entry.id);
 					}
 					break;
@@ -576,19 +667,22 @@ export function planPreCompactionArchive(
 		previousBranchEntry = entry;
 	}
 
-	// Also preserve off-branch event-log custom entries (e.g. off-branch session-archive-segment,
-	// vibe-session-lifecycle, or task-steps records read by `entries` scans).
-	const offBranchCarriedCustoms: SessionEntry[] = [];
+	// Preserve ONLY off-branch whole-journal custom entries (e.g. off-branch session-archive-segment,
+	// vibe-session-lifecycle, or task-steps records read by `entries` scans), keeping them off the
+	// active branch so abandoned side-branch state never leaks onto `getBranch()`.
+	const offBranchEntries: SessionEntry[] = [];
 	const branchPrefixIds = new Set<string>(branchPrefix.map(e => e.id));
 	for (const entry of preSplitEntries) {
 		if (
 			entry.type === "custom" &&
-			entry.customType !== SHAKE_DELTA_TYPE &&
-			!SNAPSHOT_ONLY_CUSTOM_TYPES.has(entry.customType) &&
+			WHOLE_JOURNAL_CUSTOM_TYPES.has(entry.customType) &&
 			!protectedPreSplitIds.has(entry.id) &&
 			!branchPrefixIds.has(entry.id)
 		) {
-			offBranchCarriedCustoms.push(entry);
+			const cloned = readColdTransiently(() => structuredClone(entry));
+			cloned.parentId = null;
+			delete cloned.activeLeafId;
+			offBranchEntries.push(cloned);
 		}
 	}
 
@@ -622,7 +716,7 @@ export function planPreCompactionArchive(
 	}
 	const carriedBranch: SessionEntry[] = [];
 	let prevId: string | null = lcaId;
-	for (const entry of [...offBranchCarriedCustoms, ...nonFallbackCarried, ...fallbackModelCarried]) {
+	for (const entry of [...nonFallbackCarried, ...fallbackModelCarried]) {
 		// Materialize any cold-stowed field (e.g. carried todo toolResult details) onto the clone
 		// so the carried entry survives dropping the old ColdStore.
 		const cloned: SessionEntry = readColdTransiently(() => structuredClone(entry));
@@ -690,6 +784,7 @@ export function planPreCompactionArchive(
 	return {
 		archivedEntries: archivedHistory,
 		activeEntries,
+		offBranchEntries,
 		compactionEntryId: compaction.id,
 		archivedCompactionCount,
 		archivedUsage,

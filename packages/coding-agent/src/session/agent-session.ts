@@ -19070,7 +19070,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const targetEntry = this.sessionManager.getEntry(targetId);
 		if (!targetEntry) {
-			throw new Error(`Entry ${targetId} not found`);
+			throw new Error(this.sessionManager.formatMissingEntryError(targetId));
 		}
 		const targetIsAskResult =
 			targetEntry.type === "message" &&

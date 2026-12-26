@@ -87,6 +87,8 @@ import {
 	resetArchivedSegmentBilling,
 	resolveArchivedSegmentPath,
 	resolveSessionArchiveThresholdBytes,
+	refreshArchivedSegmentSources,
+	remapArchivedSegmentSources,
 	sessionArchiveDir,
 	usageFieldFrom,
 } from "./session-archive";
@@ -1616,6 +1618,13 @@ export class SessionManager {
 		if (this.#header.parentSession) this.#header.parentSession = map(this.#header.parentSession);
 		if (this.#header.additionalDirectories) {
 			this.#header.additionalDirectories = this.#header.additionalDirectories.map(map);
+		}
+		if (
+			remapArchivedSegmentSources(this.#entries, segment =>
+				segment.sourceSessionFile ? map(segment.sourceSessionFile) : segment.sourceSessionFile,
+			)
+		) {
+			this.#index.rebuild(this.#entries);
 		}
 		if (this.#artifactManagerLocalRoot) this.#artifactManagerLocalRoot = map(this.#artifactManagerLocalRoot);
 		this.#landedRewrite = undefined;
@@ -4045,6 +4054,21 @@ export class SessionManager {
 				}
 
 				this.#sessionFile = newSessionFile;
+				if (sessionPathChanged) {
+					const resolvedOld = path.resolve(oldSessionFile);
+					if (
+						remapArchivedSegmentSources(this.#entries, segment =>
+							!segment.sourceSessionFile || path.resolve(segment.sourceSessionFile) === resolvedOld
+								? newSessionFile
+								: segment.sourceSessionFile,
+						)
+					) {
+						this.#index.rebuild(this.#entries);
+						this.#bodyRevision++;
+						this.#rewriteRequired = true;
+						this.#durablePrefix = undefined;
+					}
+				}
 				// The freshness expectation must describe the NEW path. A successful
 				// rename carried this manager's tracked bytes to `newSessionFile`, so
 				// #expectedDiskSize still applies; without a rename the destination
@@ -5754,6 +5778,9 @@ export class SessionManager {
 			// so SessionHeader stays compact (< 4 KB) even after hundreds of splits.
 			const segmentEntry = createArchiveSegmentEntry(segment, null);
 			const nextEntries: SessionEntry[] = [segmentEntry];
+			for (const offBranch of plan.offBranchEntries) {
+				nextEntries.push({ ...offBranch, parentId: segmentEntry.id });
+			}
 			for (const entry of plan.activeEntries) {
 				if (entry.parentId === null) {
 					nextEntries.push({ ...entry, parentId: segmentEntry.id });
@@ -6035,20 +6062,23 @@ export class SessionManager {
 		return this.#index.tree(this.#entries);
 	}
 
+	/** Format a missing-entry error, explaining archived history when older segments were split out. */
+	formatMissingEntryError(entryId: string): string {
+		const segments = this.getArchivedSegments();
+		if (segments.length > 0) {
+			const parts = segments.map(s => s.file).join(", ");
+			return `Entry ${entryId} is not in the active journal; earlier history was archived to ${parts}`;
+		}
+		return `Entry ${entryId} not found`;
+	}
+
 	/**
 	 * Move the leaf to an earlier entry so the next append forms a new branch.
 	 * Existing entries are never modified or deleted.
 	 */
 	branch(branchFromId: string): void {
 		if (!this.#index.has(branchFromId)) {
-			const segments = this.getArchivedSegments();
-			if (segments.length > 0) {
-				const parts = segments.map(s => s.file).join(", ");
-				throw new Error(
-					`Entry ${branchFromId} is not in the active journal; earlier history was archived to ${parts}`,
-				);
-			}
-			throw new Error(`Entry ${branchFromId} not found`);
+			throw new Error(this.formatMissingEntryError(branchFromId));
 		}
 		this.#branchNavigationRevision++;
 		this.#setLeaf(branchFromId);
@@ -6162,7 +6192,7 @@ export class SessionManager {
 		const sourceSessionFile = this.#sessionFile;
 		const branchPath = this.getBranch(leafId);
 		const samplingChange = this.#latestSamplingChange();
-		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
+		if (branchPath.length === 0) throw new Error(this.formatMissingEntryError(leafId));
 
 		// Drop label entries from the path; recreate them fresh from the resolved map.
 		// Every kept entry lies on the forked path, so a late-usage or off-branch leaf
@@ -6171,6 +6201,9 @@ export class SessionManager {
 		for (const entry of branchPath) {
 			if (entry.type === "label") continue;
 			entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
+		}
+		if (!options?.copyArtifacts && sourceSessionFile) {
+			refreshArchivedSegmentSources(entriesToKeep, sourceSessionFile);
 		}
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));
 		const labelsToCarry: Array<{ targetId: string; label: string }> = [];
@@ -6369,6 +6402,8 @@ export class SessionManager {
 		const history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
 		const repairedUsage = normalizeLoadedUsage(history);
 		if (options?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(history);
+		const remappedArchives =
+			options?.copyArtifacts === false ? refreshArchivedSegmentSources(history, sourcePath) : false;
 		// The copy loads as the source does when nothing here changed what the source's lines hold:
 		// publish those lines instead of serializing the history again. A transfer re-persists its
 		// staged entries so their blobs land in this store.
@@ -6381,6 +6416,7 @@ export class SessionManager {
 			!migrated &&
 			loaded.malformedRecords === 0 &&
 			repairedUsage === 0 &&
+			!remappedArchives &&
 			!options?.resetInheritedCost &&
 			options?.trigger !== "transfer"
 		) {

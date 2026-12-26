@@ -4,8 +4,14 @@ import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { classifyAgentType } from "@oh-my-pi/omp-stats/parser";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { MEMORY_RECALL_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { ARCHIVE_DIR, RESERVED_AGENT_IDS } from "@oh-my-pi/pi-coding-agent/session/artifacts-dir-entries";
 import { CONTEXT_NOTES_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/context-notes";
+import {
+	SESSION_EXIT_CUSTOM_TYPE,
+	TOOL_EXECUTION_START_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import {
 	planPreCompactionArchive,
 	resolveArchivedSegmentPath,
@@ -21,9 +27,14 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { readStepProgress } from "@oh-my-pi/pi-coding-agent/task/steps";
-import { getLatestTodoPhasesFromEntries } from "@oh-my-pi/pi-coding-agent/tools/todo";
-import { persistedVibeChildIds } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
+import { JOB_RESULT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
+import { readStepProgress, TASK_STEPS_ENTRY } from "@oh-my-pi/pi-coding-agent/task/steps";
+import {
+	getLatestTodoPhasesFromEntries,
+	TODO_HUD_STATE_CUSTOM_TYPE,
+	USER_TODO_EDIT_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { persistedVibeChildIds, VIBE_LIFECYCLE_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
 
 function createAssistant(text: string, cost = 0.05, input = 100, output = 40): AssistantMessage {
 	return {
@@ -602,9 +613,266 @@ describe("SessionManager lossless pre-compaction archive split", () => {
 		// Navigate back to the latest entry, archive cleanly, and verify branching to an archived id explains why.
 		const lastId = manager.getEntriesView().at(-1)!.id;
 		manager.branch(lastId);
+		expect(manager.formatMissingEntryError("nonexistent-before-archive")).toBe(
+			"Entry nonexistent-before-archive not found",
+		);
 		const seg = await manager.archiveCompactedHistory({ minBytes: 32 * 1024 });
 		expect(seg).not.toBeNull();
 		expect(() => manager.branch(firstTurnId)).toThrow(/archived to archive\/part-0001\.jsonl/i);
+		expect(() => manager.createBranchedSession(firstTurnId)).toThrow(/archived to archive\/part-0001\.jsonl/i);
+		expect(manager.formatMissingEntryError(firstTurnId)).toMatch(/archived to archive\/part-0001\.jsonl/i);
+		await manager.close();
+	});
+
+	it("preserves full stitched parent chain across carried todo snapshots and multiple archive splits", async () => {
+		using dir = TempDir.createSync("omp-archive-todo-stitch-");
+		const storage = new FileSessionStorage(dir.path());
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		const sessionFile = manager.getSessionFile()!;
+		const pad = "q".repeat(16 * 1024);
+
+		// Parallel [readfile, todo] batch before compaction, with NO markers before it.
+		manager.appendMessage({ role: "user", content: "turn-before-parallel-batch", timestamp: Date.now() });
+		manager.appendMessage(createAssistant(`assistant-parallel-batch ${pad}`, 0.05));
+		const readResultId = manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "tc-read-1",
+			toolName: "read",
+			content: [{ type: "text", text: `readfile-sibling-payload ${pad}` }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		const todoResultId = manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "tc-todo-1",
+			toolName: "todo",
+			content: [{ type: "text", text: "Updated todo list" }],
+			details: {
+				op: "write",
+				phases: [{ id: "p1", name: "Phase 1", tasks: [{ id: "t1", content: "ship fix", status: "in_progress" }] }],
+			},
+			isError: false,
+			timestamp: Date.now(),
+		});
+		manager.appendMessage({ role: "user", content: "turn-after-todo-before-compaction", timestamp: Date.now() });
+		manager.appendMessage(createAssistant(`assistant-mid ${pad}`, 0.05));
+		const kept1 = manager.appendMessage({ role: "user", content: "kept-turn-1", timestamp: Date.now() });
+		manager.appendCompaction("summary-1", "s1", kept1, 80_000);
+		manager.appendMessage(createAssistant(`post-compaction-1 ${pad}`, 0.05));
+		await manager.flush();
+
+		const seg1 = await manager.archiveCompactedHistory({ minBytes: 16 * 1024 });
+		expect(seg1).not.toBeNull();
+		// Repeating archive immediately must NOT loop on the carried todo snapshot.
+		expect(await manager.archiveCompactedHistory({ minBytes: 1 })).toBeNull();
+
+		// Active file retains the live todo list, while stitched history retains readfile + turn-before-parallel-batch.
+		expect(getLatestTodoPhasesFromEntries(manager.getBranch())).toEqual([
+			{ name: "Phase 1", tasks: [{ content: "ship fix", status: "in_progress" }] },
+		]);
+		const stitched1 = await loadSessionEntriesWithArchives(sessionFile, storage);
+		const stitchedTodo1 = stitched1.entries.find(e => e.id === todoResultId);
+		expect(stitchedTodo1?.parentId).toBe(readResultId);
+		const transcript1 = JSON.stringify(await loadSessionTranscriptReadOnly(sessionFile, storage));
+		expect(transcript1).toContain("turn-before-parallel-batch");
+		expect(transcript1).toContain("readfile-sibling-payload");
+		expect(transcript1).toContain("turn-after-todo-before-compaction");
+		expect(transcript1).toContain("post-compaction-1");
+
+		// Second compaction + second archive split (still carrying the same todo snapshot).
+		manager.appendMessage({ role: "user", content: `turn-before-second-split ${pad}`, timestamp: Date.now() });
+		manager.appendMessage(createAssistant(`assistant-before-second-split ${pad}`, 0.05));
+		const kept2 = manager.appendMessage({ role: "user", content: "kept-turn-2", timestamp: Date.now() });
+		manager.appendCompaction("summary-2", "s2", kept2, 90_000);
+		manager.appendMessage(createAssistant("post-compaction-2", 0.05));
+		await manager.flush();
+
+		const seg2 = await manager.archiveCompactedHistory({ minBytes: 16 * 1024 });
+		expect(seg2).not.toBeNull();
+		expect(seg2!.part).toBe(2);
+
+		const stitched2 = await loadSessionEntriesWithArchives(sessionFile, storage);
+		expect(stitched2.archivedSegmentCount).toBe(2);
+		expect(stitched2.entries.find(e => e.id === todoResultId)?.parentId).toBe(readResultId);
+		const transcript2 = JSON.stringify(await loadSessionTranscriptReadOnly(sessionFile, storage));
+		expect(transcript2).toContain("turn-before-parallel-batch");
+		expect(transcript2).toContain("readfile-sibling-payload");
+		expect(transcript2).toContain("turn-after-todo-before-compaction");
+		expect(transcript2).toContain("kept-turn-1");
+		expect(transcript2).toContain("turn-before-second-split");
+		expect(transcript2).toContain("post-compaction-2");
+		await manager.close();
+	});
+
+	it("archives ephemeral per-call custom markers out while deduplicating snapshot custom entries", async () => {
+		using dir = TempDir.createSync("omp-archive-ephemeral-customs-");
+		const storage = new FileSessionStorage(dir.path());
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		const sessionFile = manager.getSessionFile()!;
+
+		manager.appendMessage({ role: "user", content: "start", timestamp: Date.now() });
+		for (let i = 0; i < 400; i++) {
+			manager.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, {
+				toolCallId: `tc-${i}`,
+				toolName: "bash",
+				args: { command: `echo ${i}` },
+			});
+		}
+		manager.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, { reason: "signal" });
+		manager.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, { jobId: "j1" });
+		manager.appendCustomEntry(PROVIDER_REFUSAL_CUSTOM_TYPE, { reason: "safety" });
+		manager.appendCustomEntry(MEMORY_RECALL_ENTRY_TYPE, { query: "q" });
+		manager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, {
+			phases: [{ name: "Old", tasks: [{ content: "stale", status: "pending" }] }],
+		});
+		manager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, {
+			phases: [{ name: "Current", tasks: [{ content: "live", status: "in_progress" }] }],
+		});
+		manager.appendCustomEntry(TODO_HUD_STATE_CUSTOM_TYPE, {
+			sourceEntryId: "a",
+			fingerprint: "fp1",
+			visibility: "revealed",
+		});
+		manager.appendCustomEntry(TODO_HUD_STATE_CUSTOM_TYPE, {
+			sourceEntryId: "b",
+			fingerprint: "fp2",
+			visibility: "dismissed",
+		});
+		manager.appendMessage(createAssistant("x".repeat(32 * 1024), 0.05));
+		const keptId = manager.appendMessage({ role: "user", content: "kept", timestamp: Date.now() });
+		manager.appendCompaction("summary", "s", keptId, 50_000);
+		manager.appendMessage(createAssistant("after", 0.02));
+		await manager.flush();
+
+		const seg = await manager.archiveCompactedHistory({ minBytes: 16 * 1024 });
+		expect(seg).not.toBeNull();
+
+		const activeCustoms = manager.getEntriesView().filter(e => e.type === "custom");
+		expect(activeCustoms.filter(e => e.customType === TOOL_EXECUTION_START_CUSTOM_TYPE)).toHaveLength(0);
+		expect(activeCustoms.filter(e => e.customType === SESSION_EXIT_CUSTOM_TYPE)).toHaveLength(0);
+		expect(activeCustoms.filter(e => e.customType === JOB_RESULT_CUSTOM_TYPE)).toHaveLength(0);
+		expect(activeCustoms.filter(e => e.customType === PROVIDER_REFUSAL_CUSTOM_TYPE)).toHaveLength(0);
+		expect(activeCustoms.filter(e => e.customType === MEMORY_RECALL_ENTRY_TYPE)).toHaveLength(0);
+
+		const todoEdits = activeCustoms.filter(e => e.customType === USER_TODO_EDIT_CUSTOM_TYPE);
+		expect(todoEdits).toHaveLength(1);
+		expect(getLatestTodoPhasesFromEntries(manager.getBranch())).toEqual([
+			{ name: "Current", tasks: [{ content: "live", status: "in_progress" }] },
+		]);
+		expect(activeCustoms.filter(e => e.customType === TODO_HUD_STATE_CUSTOM_TYPE)).toHaveLength(1);
+
+		// Ephemeral entries remain intact inside the immutable archive part.
+		const partPath = resolveArchivedSegmentPath(sessionFile, seg!)!;
+		const partLoaded = await loadSessionFile(partPath, storage);
+		const archivedToolStarts = partLoaded.entries.filter(
+			e => e.type === "custom" && e.customType === TOOL_EXECUTION_START_CUSTOM_TYPE,
+		);
+		expect(archivedToolStarts).toHaveLength(400);
+		await manager.close();
+	});
+
+	it("does not leak abandoned side-branch custom state onto the main branch while preserving off-branch whole-journal entries", async () => {
+		using dir = TempDir.createSync("omp-archive-offbranch-customs-");
+		const storage = new FileSessionStorage(dir.path());
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+
+		const rootId = manager.appendMessage({ role: "user", content: "root", timestamp: Date.now() });
+		manager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, {
+			phases: [{ name: "Main", tasks: [{ content: "main-task", status: "in_progress" }] }],
+		});
+		manager.appendCustomEntry("custom-ext-state", { branch: "main" });
+		const mainTip = manager.appendMessage(createAssistant("m".repeat(40 * 1024), 0.05));
+
+		// Abandoned side branch off `rootId` with its own todo edit, extension state, and whole-journal entries.
+		manager.branch(rootId);
+		manager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, {
+			phases: [{ name: "Abandoned", tasks: [{ content: "abandoned-task", status: "pending" }] }],
+		});
+		manager.appendCustomEntry("custom-ext-state", { branch: "abandoned" });
+		manager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, {
+			version: 1,
+			action: "spawn",
+			id: "vibe-offbranch-child",
+			ownerId: "owner-1",
+			parentSessionId: manager.getSessionId(),
+			cli: "fast",
+			agent: "worker",
+			childSessionFile: "vibe-offbranch-child.jsonl",
+			createdAt: Date.now(),
+		});
+		manager.appendCustomEntry(TASK_STEPS_ENTRY, { sent: 2, prompts: ["s1", "s2"] });
+
+		// Return to main branch, compact, and archive.
+		manager.branch(mainTip);
+		const keptId = manager.appendMessage({ role: "user", content: "kept-main", timestamp: Date.now() });
+		manager.appendCompaction("main-summary", "ms", keptId, 60_000);
+		manager.appendMessage(createAssistant("post-main", 0.02));
+		await manager.flush();
+
+		const seg = await manager.archiveCompactedHistory({ minBytes: 16 * 1024 });
+		expect(seg).not.toBeNull();
+
+		// Main branch sees ONLY main's todo edit & extension state — zero abandoned side-branch leakage.
+		const activeBranch = manager.getBranch();
+		expect(getLatestTodoPhasesFromEntries(activeBranch)).toEqual([
+			{ name: "Main", tasks: [{ content: "main-task", status: "in_progress" }] },
+		]);
+		const branchExtStates = activeBranch
+			.filter(e => e.type === "custom" && e.customType === "custom-ext-state")
+			.map(e => (e.type === "custom" ? e.data : undefined));
+		expect(branchExtStates).toEqual([{ branch: "main" }]);
+		expect(activeBranch.some(e => e.type === "custom" && e.customType === VIBE_LIFECYCLE_CUSTOM_TYPE)).toBe(false);
+		expect(activeBranch.some(e => e.type === "custom" && e.customType === TASK_STEPS_ENTRY)).toBe(false);
+
+		// Whole-journal scanners still read the off-branch vibe lifecycle and task-steps records.
+		expect([...persistedVibeChildIds(manager.getEntriesView())]).toEqual(["vibe-offbranch-child"]);
+		expect(readStepProgress(manager.getEntriesView())?.sent).toBe(2);
+		await manager.close();
+	});
+
+	it("keeps parent archive parts resolvable on /btw branches and copyArtifacts=false forks after moveTo()", async () => {
+		using dirA = TempDir.createSync("omp-archive-move-a-");
+		using dirB = TempDir.createSync("omp-archive-move-b-");
+		const storage = new FileSessionStorage(dirA.path());
+		const manager = SessionManager.create(dirA.path(), dirA.path(), storage);
+		seedBulkyCompactedSession(manager, 12, 16 * 1024);
+		await manager.flush();
+
+		const seg = await manager.archiveCompactedHistory({ minBytes: 32 * 1024 });
+		expect(seg).not.toBeNull();
+
+		// Relocate the archived parent session to a new cwd/sessionDir before creating a /btw branch or fork.
+		await manager.moveTo(dirB.path(), dirB.path());
+		const movedFile = manager.getSessionFile()!;
+		expect(movedFile.startsWith(dirB.path())).toBe(true);
+		expect(manager.getArchivedSegments()[0]?.sourceSessionFile).toBe(movedFile);
+
+		const fork = await SessionManager.forkFrom(
+			movedFile,
+			dirB.path(),
+			dirB.path(),
+			new FileSessionStorage(dirB.path()),
+			{
+				copyArtifacts: false,
+				trigger: "tan",
+			},
+		);
+		const forkFile = fork.getSessionFile()!;
+		const stitchedFork = await loadSessionEntriesWithArchives(forkFile, new FileSessionStorage(dirB.path()));
+		expect(stitchedFork.archivedSegmentCount).toBe(1);
+		expect(
+			JSON.stringify(await loadSessionTranscriptReadOnly(forkFile, new FileSessionStorage(dirB.path()))),
+		).toContain("first-user-turn");
+		await fork.close();
+
+		const leafId = manager.getLeafId()!;
+		const btwFile = manager.createBranchedSession(leafId, { copyArtifacts: false, trigger: "btw" });
+		expect(btwFile).toBeDefined();
+		const stitchedBtw = await loadSessionEntriesWithArchives(btwFile!, new FileSessionStorage(dirB.path()));
+		expect(stitchedBtw.archivedSegmentCount).toBe(1);
+		expect(
+			JSON.stringify(await loadSessionTranscriptReadOnly(btwFile!, new FileSessionStorage(dirB.path()))),
+		).toContain("first-user-turn");
 		await manager.close();
 	});
 
