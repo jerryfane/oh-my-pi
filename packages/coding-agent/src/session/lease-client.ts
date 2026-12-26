@@ -434,9 +434,10 @@ export function claimLease(
 			if (--claim.refs !== 0) return;
 			heldKeys.delete(key);
 			if (offline.delete(claim)) stopEmptyRetry();
-			clearEnrollmentFailure(claim);
+			const hadFailure = clearEnrollmentFailure(claim);
 			// A lost connection's claims expire in the daemon unless this process takes them back.
 			if (claim.client && !claim.client.lost) claim.client.request({ method: "release", params: { profile, key } });
+			if (hadFailure && !failedProfiles.has(claim.profile)) notifyLeaseRecovered(claim.profile);
 		},
 	};
 }

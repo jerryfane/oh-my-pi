@@ -6772,7 +6772,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// A turn that ended on its own (not the interrupt's aborted message) closes the stopped run.
 			if (!isUserInterruptAbort(msg)) this.#turnSettledSinceUserInterrupt = true;
-			if (msg.stopReason !== "aborted" && msg.stopReason !== "error") this.#maybeRefreshTitleAfterPrompts();
+			if (msg.stopReason !== "aborted" && msg.stopReason !== "error") {
+				this.#maybeRefreshTitleAfterPrompts();
+				if (this.sessionManager.shouldArchiveCompactedHistory()) {
+					void this.sessionManager.archiveCompactedHistory().catch(error => {
+						logger.warn("Failed to archive pre-compaction session history", {
+							error: error instanceof Error ? error.message : String(error),
+						});
+					});
+				}
+			}
 
 			const yieldOnThisMessage = this.#assistantEndedWithSuccessfulYield(msg);
 			const successfulYieldMessage = yieldOnThisMessage

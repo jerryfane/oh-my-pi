@@ -38,6 +38,9 @@ export const TITLE_CHANGE_ENTRY_TYPE = "title_change";
  */
 export const COMMITTED_HEAD_CUSTOM_TYPE = "committed-head";
 
+/** Custom entry recording one immutable pre-compaction archive segment split off from this session. */
+export const SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE = "session-archive-segment";
+
 /** Marks the end of a `/tan` session's inherited history; data is the fork's session ID. */
 export const TAN_FORK_BOUNDARY_CUSTOM_TYPE = "tan-fork-boundary";
 
@@ -132,9 +135,46 @@ export interface SessionHeader {
 	inheritedThroughEntryId?: string;
 	/** Spend this session already held when it was forked: its counters start from zero above it. */
 	forkBaseline?: SessionSpend;
+	/** Present when this file is an immutable archived pre-compaction segment of another session. */
+	archivedFrom?: ArchivedSessionOrigin;
 }
 
 /** A session's spend as the status line bills it: its own calls, its subagent tree's, and their AI credits. */
+
+/** Restores an active entry's original parent link when stitching archived segments back together. */
+export interface ArchivedSessionReparentLink {
+	entryId: string;
+	originalParentId: string | null;
+}
+
+/** Metadata for one immutable pre-compaction segment split out of the active session journal. */
+export interface ArchivedSessionSegment {
+	/** Path relative to the session's artifacts directory (e.g. "archive/part-0001.jsonl"). */
+	file: string;
+	/** 1-based archive part number. */
+	part: number;
+	/** Number of entries stored in this segment (excluding its header). */
+	entryCount: number;
+	/** Compaction entry id whose keep boundary ended this archived segment. */
+	compactionEntryId: string;
+	/** ISO timestamp when this segment was written. */
+	archivedAt: string;
+	/** UTF-8 byte size of the archived segment file. */
+	bytes: number;
+	/** Compaction entries on the active branch that were moved into this segment. */
+	compactionCount?: number;
+	/** Cumulative usage of entries moved into this segment so session totals remain exact. */
+	usage?: UsageStatistics;
+	/** Original `parentId` values of active-tail entries re-parented across this split. */
+	reparentedLinks?: ArchivedSessionReparentLink[];
+}
+
+/** Provenance recorded in the header of an immutable archived segment file. */
+export interface ArchivedSessionOrigin {
+	sessionId: string;
+	part: number;
+	archivedAt: string;
+}
 export interface SessionSpend {
 	own: number;
 	subagents: number;

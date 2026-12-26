@@ -26,7 +26,13 @@ import {
 	resolveImageDataUrlSync,
 } from "./blob-store";
 import { buildSessionContext } from "./session-context";
-import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
+import { extractArchivedSegments, resolveArchivedSegmentPath } from "./session-archive";
+import {
+	type FileEntry,
+	SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE,
+	type SessionEntry,
+	type SessionHeader,
+} from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
 import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
@@ -810,16 +816,83 @@ export async function loadSessionMessagesReadOnly(filePath: string, storage?: Se
 }
 
 /**
+ * Load a session's complete history by stitching any immutable archived
+ * pre-compaction segments referenced in `header.archivedSegments` ahead of the
+ * active session file's entries, deduplicating carried-over metadata entries
+ * and restoring re-parented links so the full original tree is preserved.
+ */
+export async function loadSessionEntriesWithArchives(
+	filePath: string,
+	storage?: SessionStorage,
+): Promise<{ header: SessionHeader | undefined; entries: SessionEntry[]; archivedSegmentCount: number }> {
+	const activeFileEntries = await loadEntriesFromFile(filePath, storage);
+	if (activeFileEntries.length === 0) return { header: undefined, entries: [], archivedSegmentCount: 0 };
+	migrateToCurrentVersion(activeFileEntries);
+	for (const entry of activeFileEntries) repairTruncatedSnapcompactFrames(entry);
+
+	const header = activeFileEntries[0]?.type === "session" ? activeFileEntries[0] : undefined;
+	const activeEntries = activeFileEntries.filter((e): e is SessionEntry => e.type !== "session");
+	const segments = extractArchivedSegments(activeEntries);
+	if (!segments.length) {
+		return { header, entries: activeEntries, archivedSegmentCount: 0 };
+	}
+
+	const stitched: SessionEntry[] = [];
+	const seenIds = new Set<string>();
+	const reparentMap = new Map<string, string | null>();
+	for (const segment of segments) {
+		if (!segment.reparentedLinks) continue;
+		for (const link of segment.reparentedLinks) {
+			if (!reparentMap.has(link.entryId)) reparentMap.set(link.entryId, link.originalParentId);
+		}
+	}
+
+	const pushWithOriginalParent = (entry: SessionEntry): void => {
+		if (entry.type === "custom" && entry.customType === SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE) return;
+		if (seenIds.has(entry.id)) return;
+		seenIds.add(entry.id);
+		const originalParentId = reparentMap.get(entry.id);
+		if (originalParentId !== undefined && (originalParentId === null || seenIds.has(originalParentId))) {
+			stitched.push({ ...entry, parentId: originalParentId });
+		} else {
+			stitched.push(entry);
+		}
+	};
+
+	let archivedSegmentCount = 0;
+	for (const segment of segments) {
+		const segPath = resolveArchivedSegmentPath(filePath, segment);
+		if (!segPath) continue;
+		const segFileEntries = await loadEntriesFromFile(segPath, storage);
+		if (segFileEntries.length === 0) continue;
+		migrateToCurrentVersion(segFileEntries);
+		archivedSegmentCount++;
+		for (const raw of segFileEntries) {
+			if (raw.type === "session") continue;
+			repairTruncatedSnapcompactFrames(raw);
+			pushWithOriginalParent(raw);
+		}
+	}
+
+	for (const entry of activeEntries) {
+		pushWithOriginalParent(entry);
+	}
+
+	return { header, entries: stitched, archivedSegmentCount };
+}
+
+/**
  * Whole text transcript of a session file along the persisted leaf path: every
  * turn, each compaction inline as its summary, so turns number as in the file
- * however often the context was compacted. Image blob refs stay unresolved; the
- * transcript renders text only. No writer, no session lock.
+ * however often the context was compacted. Transparently stitches archived
+ * pre-compaction segments so full-history reads see every earlier turn too.
+ * Image blob refs stay unresolved; the transcript renders text only. No writer, no session lock.
  */
 export async function loadSessionTranscriptReadOnly(
 	filePath: string,
 	storage?: SessionStorage,
 ): Promise<AgentMessage[]> {
-	const sessionEntries = await loadSessionEntriesReadOnly(filePath, storage);
+	const { entries: sessionEntries } = await loadSessionEntriesWithArchives(filePath, storage);
 	if (sessionEntries.length === 0) return [];
 	return buildSessionContext(sessionEntries, undefined, undefined, { transcript: true }).messages;
 }

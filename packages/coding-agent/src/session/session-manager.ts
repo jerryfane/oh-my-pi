@@ -30,7 +30,6 @@ import {
 	spillIdOfFileName,
 	stringifyJson,
 	toError,
-	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
@@ -72,6 +71,22 @@ import {
 import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta } from "./shake-delta";
 import { isToolArchive } from "./diagnostic-transcript";
 import {
+	addUsageStatistics,
+	archiveSegmentRelativeFile,
+	createArchiveSegmentEntry,
+	extractArchivedSegments,
+	hasArchivablePreCompactionHistory,
+	nextArchivePartNumber,
+	planPreCompactionArchive,
+	publishArchiveFileExclusively,
+	resolveArchivedSegmentPath,
+	resolveSessionArchiveThresholdBytes,
+	sessionArchiveDir,
+	sumArchivedCompactions,
+	sumArchivedUsage,
+} from "./session-archive";
+import {
+	type ArchivedSessionSegment,
 	type AssistantCacheStatistics,
 	type BranchSummaryEntry,
 	type CompactionEntry,
@@ -159,13 +174,16 @@ import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	customSessionStorage,
 	FileSessionStorage,
+	hashFileSha256,
 	joinSessionLines,
 	MemorySessionStorage,
 	SessionFileMissingError,
 	type SessionLine,
+	sessionPublishTarget,
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
+	writeLinesToFile,
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
@@ -1207,29 +1225,37 @@ function verbatimEntryBytes(
 }
 
 /**
- * One full-file serialization: title slot, header, and entry lines in file
- * order plus their total UTF-8 byte length. Kept as lines so the file backend
- * streams them instead of materializing one string the size of the session.
- * A fork's copied entry lines arrive as one byte run ({@link VerbatimEntryLines}).
+ * Streaming full-file body: yields title slot, header, and entry lines lazily
+ * one entry at a time without materializing a whole-transcript `SessionLine[]`
+ * array in memory. Tracks total UTF-8 bytes and SHA-256 incrementally as the
+ * storage consumes the generator.
  */
-interface SessionFileBody {
-	lines: SessionLine[];
-	bytes: number;
-	stamp: SessionBodyStamp;
+interface StreamedSessionBody {
+	lines(): Generator<SessionLine, void, void>;
+	readonly stamp: SessionBodyStamp;
+	readonly bytes: number;
+	readonly completed: boolean;
+	digest(): string;
 }
 
-const bodyDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
-
-/** Whether `text` is exactly the concatenation of `lines`, compared without building it. */
-function textMatchesLines(text: string, lines: readonly SessionLine[]): boolean {
-	let offset = 0;
-	for (const line of lines) {
-		const part = typeof line === "string" ? line : bodyDecoder.decode(line);
-		if (!text.startsWith(part, offset)) return false;
-		offset += part.length;
-	}
-	return offset === text.length;
+/**
+ * Watermark of the exact journal prefix already durable on disk. Lets recovery
+ * after a transient append failure flush only the unsaved trailing entries
+ * instead of rewriting a multi-hundred-MB session file from scratch.
+ */
+interface DurablePrefixWatermark {
+	sessionFile: string;
+	entries: readonly SessionEntry[];
+	entryCount: number;
+	lastEntry: SessionEntry | undefined;
+	revision: number;
+	/** Serialized title slot and header lines already on disk. */
+	prefix: string;
+	diskSize: number;
 }
+
+/** Maximum UTF-16 chunk buffered per `appendSync` call during append-only tail recovery. */
+const TAIL_APPEND_CHUNK_CHARS = 256 * 1024;
 
 /**
  * The storage may have published a write that rejected, and an authoritative
@@ -1389,6 +1415,8 @@ export class SessionManager {
 	#loadedMalformedRecords = 0;
 	/** Byte length this manager last loaded or durably wrote; `null` means the path was absent. */
 	#expectedDiskSize: number | null = null;
+	/** Exact durable prefix on disk for append-only recovery after transient append failures. */
+	#durablePrefix: DurablePrefixWatermark | undefined;
 	/**
 	 * Generation of the latest deferred publish queued on a `defersSyncPublish`
 	 * backend. A deferred-rewrite confirmation older than the latest queued
@@ -1633,6 +1661,7 @@ export class SessionManager {
 		}
 		if (this.#artifactManagerLocalRoot) this.#artifactManagerLocalRoot = map(this.#artifactManagerLocalRoot);
 		this.#landedRewrite = undefined;
+		this.#durablePrefix = undefined;
 		this.#notifyLocationListeners();
 	}
 
@@ -1901,6 +1930,7 @@ export class SessionManager {
 		}
 		this.#index.setLeaf(leaf);
 		this.#expectedDiskSize = diskSize;
+		this.#durablePrefix = undefined;
 		if (adopted > 0)
 			logger.warn("Kept session entries another writer added", { sessionFile: this.#sessionFile, adopted });
 	}
@@ -2009,6 +2039,7 @@ export class SessionManager {
 		this.#closeWriterEventually();
 		this.#sessionFile = to;
 		this.#expectedDiskSize = null;
+		this.#durablePrefix = undefined;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		this.#artifactManager = null;
@@ -2203,12 +2234,12 @@ export class SessionManager {
 			sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()
 				? this.#moveOffSessionFile("open-elsewhere")
 				: sessionFile;
-		const body = this.#serializeBody();
+		const body = this.#streamBody();
 		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
 		try {
 			await (this.#storage.writeLinesAtomic
-				? this.#storage.writeLinesAtomic(target, body.lines, options)
-				: this.#storage.writeTextAtomic(target, joinSessionLines(body.lines), options));
+				? this.#storage.writeLinesAtomic(target, body.lines(), options)
+				: this.#storage.writeTextAtomic(target, joinSessionLines(body.lines()), options));
 		} catch (error) {
 			const retryPath = await this.#recoverFromWriteConflict(error, recoveries);
 			if (retryPath) return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
@@ -2218,19 +2249,33 @@ export class SessionManager {
 			} catch (drainFailure) {
 				recoveryErrors.push(toError(drainFailure));
 			}
-			let actual: string;
+			let matched = false;
 			try {
-				actual = await this.#storage.readText(target);
+				matched = await this.#bodyMatchesStorage(target, body);
 			} catch (readFailure) {
 				recoveryErrors.push(toError(readFailure));
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
-			if (!textMatchesLines(actual, body.lines)) {
+			if (!matched) {
 				recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
 		}
-		this.#recordFullRewrite(body.bytes);
+		this.#recordFullRewrite(body.bytes, target, body.stamp);
+	}
+
+	async #bodyMatchesStorage(sessionFile: string, body: StreamedSessionBody): Promise<boolean> {
+		if (!body.completed) return false;
+		const expectedDigest = body.digest();
+		if (this.#storage instanceof FileSessionStorage) {
+			const actual = await hashFileSha256(sessionPublishTarget(sessionFile));
+			return actual.bytes === body.bytes && actual.sha256 === expectedDigest;
+		}
+		const actualText = await this.#storage.readText(sessionFile);
+		if (Buffer.byteLength(actualText, "utf8") !== body.bytes) return false;
+		const hasher = new Bun.CryptoHasher("sha256");
+		hasher.update(actualText);
+		return hasher.digest("hex") === expectedDigest;
 	}
 
 	#appendWriter(): SessionStorageWriter {
@@ -2249,14 +2294,43 @@ export class SessionManager {
 	#lineFor(entry: FileEntry): string {
 		return `${stringifyJson(prepareEntryForPersistence(entry, this.#blobs)) ?? "null"}\n`;
 	}
-	#recordDurableAppend(line: string): void {
-		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
+	#recordDurableAppend(line: string, appendedCount = 0): void {
+		const nextSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
+		this.#expectedDiskSize = nextSize;
 		this.#lastSavedAt = Date.now();
+		const wm = this.#durablePrefix;
+		if (
+			wm &&
+			appendedCount > 0 &&
+			wm.sessionFile === this.#sessionFile &&
+			wm.entries === this.#entries &&
+			wm.revision === this.#bodyRevision &&
+			wm.entryCount + appendedCount <= this.#entries.length
+		) {
+			wm.entryCount += appendedCount;
+			wm.lastEntry = this.#entries[wm.entryCount - 1];
+			wm.diskSize = nextSize;
+		} else if (appendedCount === 0) {
+			this.#durablePrefix = undefined;
+		}
 	}
 
-	#recordFullRewrite(bytes: number): void {
+	#recordFullRewrite(bytes: number, sessionFile?: string, stamp?: SessionBodyStamp): void {
 		this.#expectedDiskSize = bytes;
 		this.#lastSavedAt = Date.now();
+		if (sessionFile && stamp) {
+			this.#durablePrefix = {
+				sessionFile,
+				entries: stamp.entries,
+				entryCount: stamp.entryCount,
+				lastEntry: stamp.lastEntry,
+				revision: stamp.revision,
+				prefix: stamp.prefix,
+				diskSize: bytes,
+			};
+		} else {
+			this.#durablePrefix = undefined;
+		}
 	}
 
 	/**
@@ -2286,6 +2360,7 @@ export class SessionManager {
 			.catch(err => {
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
+				this.#durablePrefix = undefined;
 				try {
 					this.#expectedDiskSize = this.#storage.existsSync(sessionFile)
 						? this.#storage.statSync(sessionFile).size
@@ -2306,46 +2381,161 @@ export class SessionManager {
 	}
 
 	/**
-	 * Serialize the whole file — title slot, header, entries — as lines, stamped with the state they came from.
-	 * Runs as the `session.rewrite` loop phase: a long transcript takes hundreds of milliseconds to stringify.
+	 * Build a lazy streaming body — title slot, header, entries — stamped with
+	 * the state it was created from. Entries are serialized one at a time inside
+	 * `readColdTransiently` as the storage consumes the stream, so rewriting a
+	 * 500 MB+ transcript never holds every line in JS memory simultaneously.
 	 */
-	#serializeBody(): SessionFileBody {
+	#streamBody(): StreamedSessionBody {
 		const titleLine = this.#titleSlotLine();
 		const headerLine = this.#lineFor(this.#header);
 		const entries = this.#entries;
-		const lines: SessionLine[] = [titleLine, headerLine];
-		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
+		const snapshotEntries = entries.slice();
 		// A fork's history is its source's: copy those lines, serializing only entries recorded since.
 		const verbatim = this.#verbatimEntryLines;
+		let verbatimBytes: Uint8Array | undefined;
 		let first = 0;
 		if (
 			verbatim &&
 			verbatim.entries === entries &&
 			verbatim.revision === this.#bodyRevision &&
-			entries.length >= verbatim.entryCount &&
-			(verbatim.entryCount === 0 || entries[verbatim.entryCount - 1] === verbatim.lastEntry)
+			snapshotEntries.length >= verbatim.entryCount &&
+			(verbatim.entryCount === 0 || snapshotEntries[verbatim.entryCount - 1] === verbatim.lastEntry)
 		) {
-			if (verbatim.bytes > 0) lines.push(verbatim.data);
-			bytes += verbatim.bytes;
+			if (verbatim.bytes > 0) verbatimBytes = verbatim.data;
 			first = verbatim.entryCount;
 		}
-		withLoopPhase("session.rewrite", () =>
-			readColdTransiently(() => {
-				for (let index = first; index < entries.length; index++) {
-					const line = this.#lineFor(entries[index]);
-					bytes += Buffer.byteLength(line, "utf8");
-					lines.push(line);
-				}
-			}),
-		);
 		const stamp: SessionBodyStamp = {
 			entries,
-			entryCount: entries.length,
-			lastEntry: entries.at(-1),
+			entryCount: snapshotEntries.length,
+			lastEntry: snapshotEntries.at(-1),
 			revision: this.#bodyRevision,
 			prefix: titleLine + headerLine,
 		};
-		return { lines, bytes, stamp };
+		let totalBytes = 0;
+		let completed = false;
+		let hasher: Bun.CryptoHasher | undefined;
+		let cachedDigest: string | undefined;
+		const lineFor = (entry: SessionEntry): string => this.#lineFor(entry);
+		const emit = (chunk: SessionLine): SessionLine => {
+			const byteLen = typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
+			totalBytes += byteLen;
+			hasher!.update(chunk);
+			return chunk;
+		};
+		return {
+			stamp,
+			get bytes() {
+				return totalBytes;
+			},
+			get completed() {
+				return completed;
+			},
+			digest() {
+				if (cachedDigest === undefined) {
+					cachedDigest = hasher ? hasher.digest("hex") : "";
+				}
+				return cachedDigest;
+			},
+			*lines(): Generator<SessionLine, void, void> {
+				totalBytes = 0;
+				completed = false;
+				cachedDigest = undefined;
+				hasher = new Bun.CryptoHasher("sha256");
+				yield emit(titleLine);
+				yield emit(headerLine);
+				if (verbatimBytes) yield emit(verbatimBytes);
+				for (let index = first; index < snapshotEntries.length; index++) {
+					const line = readColdTransiently(() => lineFor(snapshotEntries[index]));
+					yield emit(line);
+				}
+				completed = true;
+			},
+		};
+	}
+
+	/**
+	 * When only trailing appends failed and the on-disk prefix still matches our
+	 * durable watermark byte-for-byte, flush just the unsaved trailing entries
+	 * instead of rewriting a huge session file from scratch.
+	 * Returns `true` when the file is now current on disk; `false` when a full
+	 * rewrite is needed (header/in-place mutation, torn partial write, conflict,
+	 * missing file, or deferring backend).
+	 */
+	#tryAppendUnsavedTailSync(targetPath: string): boolean {
+		if (
+			this.#storage.defersSyncPublish ||
+			this.#rewriteRequired ||
+			this.#sessionFileRelocating ||
+			targetPath !== this.#sessionFile
+		) {
+			return false;
+		}
+		const wm = this.#durablePrefix;
+		if (
+			!wm ||
+			wm.sessionFile !== targetPath ||
+			wm.entries !== this.#entries ||
+			wm.revision !== this.#bodyRevision ||
+			this.#expectedDiskSize !== wm.diskSize ||
+			this.#entries.length < wm.entryCount ||
+			(wm.entryCount > 0 && this.#entries[wm.entryCount - 1] !== wm.lastEntry) ||
+			wm.prefix !== this.#titleSlotLine() + this.#lineFor(this.#header)
+		) {
+			return false;
+		}
+		const runUnderLock = <T>(op: () => T): T =>
+			this.#storage.withSessionFileLockSync ? this.#storage.withSessionFileLockSync(targetPath, op) : op();
+
+		return runUnderLock(() => {
+			if (!this.#storage.existsSync(targetPath)) {
+				this.#durablePrefix = undefined;
+				this.#rewriteRequired = true;
+				return false;
+			}
+			const actualSize = this.#storage.statSync(targetPath).size;
+			if (actualSize !== wm.diskSize) {
+				// Partial/torn write or foreign edit: fall through to a streaming full rewrite.
+				this.#durablePrefix = undefined;
+				this.#rewriteRequired = true;
+				return false;
+			}
+			const startIndex = wm.entryCount;
+			const totalEntries = this.#entries.length;
+			if (startIndex >= totalEntries) {
+				this.#clearDiskError();
+				this.#fileIsCurrent = true;
+				this.#rewriteRequired = false;
+				this.#materializeBreadcrumb();
+				return true;
+			}
+			// Drop any errored writer handle before opening a fresh append writer.
+			if (this.#writer?.getError()) this.#closeWriterEventually();
+			const writer = this.#appendWriter();
+			if (!writer.appendSync) return false;
+			let chunk = "";
+			let chunkCount = 0;
+			for (let index = startIndex; index < totalEntries; index++) {
+				const line = readColdTransiently(() => this.#lineFor(this.#entries[index]));
+				if (chunk.length > 0 && chunk.length + line.length > TAIL_APPEND_CHUNK_CHARS) {
+					writer.appendSync(chunk);
+					this.#recordDurableAppend(chunk, chunkCount);
+					chunk = "";
+					chunkCount = 0;
+				}
+				chunk += line;
+				chunkCount++;
+			}
+			if (chunk.length > 0) {
+				writer.appendSync(chunk);
+				this.#recordDurableAppend(chunk, chunkCount);
+			}
+			this.#clearDiskError();
+			this.#fileIsCurrent = true;
+			this.#rewriteRequired = false;
+			this.#materializeBreadcrumb();
+			return true;
+		});
 	}
 
 	#historyContainsAssistantMessage(): boolean {
@@ -2389,26 +2579,28 @@ export class SessionManager {
 
 		try {
 			// Check for a refused profile lease before #sessionOwnedElsewhere() can move off the file
-			// and before #serializeBody() materializes a large transcript in memory.
+			// and before streaming a large transcript.
 			const blockError = this.#storage.getWriteBlockError?.(targetPath);
 			if (blockError) throw blockError;
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
 			this.#storage.assertWriteLeaseSync?.(targetPath);
-			let body = this.#serializeBody();
+			// Fast append-only recovery when only trailing appends failed and the on-disk prefix is intact.
+			if (this.#tryAppendUnsavedTailSync(targetPath)) return;
+			let body = this.#streamBody();
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
 			this.#closeWriterEventually();
 			for (let recoveries = 0; ; recoveries++) {
 				try {
 					const options = { expectedSize: this.#expectedDiskSize };
-					if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
-					else this.#storage.writeTextSync(targetPath, joinSessionLines(body.lines), options);
+					if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines(), options);
+					else this.#storage.writeTextSync(targetPath, joinSessionLines(body.lines()), options);
 					break;
 				} catch (err) {
 					const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
 					if (!retryPath) throw err;
 					targetPath = retryPath;
-					body = this.#serializeBody();
+					body = this.#streamBody();
 				}
 			}
 			this.#clearDiskError();
@@ -2430,7 +2622,7 @@ export class SessionManager {
 					// A newer deferred publish owns the durability record now;
 					// this body is no longer on the backend, so record nothing.
 					if (generation !== this.#deferredPublishGen) return;
-					this.#recordFullRewrite(bytes);
+					this.#recordFullRewrite(bytes, targetPath, stamp);
 					const bodyIsCurrent = this.#entriesRecordedSince(stamp)?.length === 0;
 					if (!bodyIsCurrent) {
 						// Entries raced the unconfirmed publish: the confirmed
@@ -2453,7 +2645,7 @@ export class SessionManager {
 				});
 				return;
 			}
-			this.#recordFullRewrite(body.bytes);
+			this.#recordFullRewrite(body.bytes, targetPath, body.stamp);
 			// Only mark the manager current when writing the active session path.
 			// Mid-move writes update the live relocation path; `#sessionFile` is
 			// still the pre-repoint source until moveTo repoints it.
@@ -2534,15 +2726,15 @@ export class SessionManager {
 				// An entry that waited until here is in this body; one that waits from
 				// here on is not, and replaces the one read here.
 				const waitingInBody: SessionEntry | undefined = this.#unsavedWaitingEntry;
-				const body = this.#serializeBody();
+				const body = this.#streamBody();
 				const options = {
 					expectedSize: this.#expectedDiskSize,
 					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
 				};
 				try {
 					await (this.#storage.writeLinesAtomic
-						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
-						: this.#storage.writeTextAtomic(sessionFile, joinSessionLines(body.lines), options));
+						? this.#storage.writeLinesAtomic(sessionFile, body.lines(), options)
+						: this.#storage.writeTextAtomic(sessionFile, joinSessionLines(body.lines()), options));
 				} catch (error) {
 					if (await this.#recoverFromWriteConflict(error, recoveries)) {
 						recoveries++;
@@ -2551,8 +2743,8 @@ export class SessionManager {
 						continue;
 					}
 					try {
-						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
-							this.#recordFullRewrite(body.bytes);
+						if (await this.#bodyMatchesStorage(sessionFile, body)) {
+							this.#recordFullRewrite(body.bytes, sessionFile, body.stamp);
 						}
 					} catch {
 						// Preserve the publish error when durable state cannot be read back.
@@ -2561,15 +2753,15 @@ export class SessionManager {
 				}
 				if (this.#diskEpoch !== epoch) {
 					try {
-						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
-							this.#recordFullRewrite(body.bytes);
+						if (await this.#bodyMatchesStorage(sessionFile, body)) {
+							this.#recordFullRewrite(body.bytes, sessionFile, body.stamp);
 						}
 					} catch {
 						// A superseding rewrite owns the durability record when its body cannot be read back.
 					}
 					return false;
 				}
-				this.#recordFullRewrite(body.bytes);
+				this.#recordFullRewrite(body.bytes, sessionFile, body.stamp);
 				this.#landedRewrite = { sessionFile, entryCount: body.stamp.entryCount, lastEntry: body.stamp.lastEntry };
 				if (this.#unsavedWaitingEntry === waitingInBody) this.#unsavedWaitingEntry = undefined;
 				if (this.#atomicRewriteDirty && this.#appendEntriesRecordedSince(sessionFile, body.stamp)) {
@@ -2651,9 +2843,9 @@ export class SessionManager {
 			// The failed entry and any later entries remain in memory. While a
 			// lease is refused or a rewrite has already failed, retry one attempt
 			// at a time with growing waits instead of rebuilding the whole body
-			// on every entry.
+			// on every entry. Keep `#rewriteRequired` as-is so append-only recovery
+			// can still flush only the unsaved tail once saving recovers.
 			this.#fileIsCurrent = false;
-			this.#rewriteRequired = true;
 			const leaseBlocked = this.#storage.getWriteBlockError?.(this.#sessionFile) !== undefined;
 			const immediateRetryCap = this.#storage.defersSyncPublish ? 2 : 0;
 			if (leaseBlocked || this.#failedRewriteAttempts > immediateRetryCap) {
@@ -2749,7 +2941,7 @@ export class SessionManager {
 			for (const entry of entries) text += this.#lineFor(entry);
 			if (writer.appendSync && !this.#storage.defersSyncPublish) {
 				writer.appendSync(text);
-				this.#recordDurableAppend(text);
+				this.#recordDurableAppend(text, entries.length);
 			} else {
 				// A backend that only queues the publish (indexed) has no synchronous
 				// durability, so the durable size may advance only once it confirms
@@ -2759,20 +2951,22 @@ export class SessionManager {
 				if (writer.appendSync) writer.appendSync(text);
 				const confirmed = writer.appendSync ? writer.flush() : writer.append(text);
 				void confirmed
-					.then(() => this.#recordDurableAppend(text))
+					.then(() => this.#recordDurableAppend(text, entries.length))
 					.catch(err => {
 						this.#fileIsCurrent = false;
 						this.#rewriteRequired = true;
+						this.#durablePrefix = undefined;
 						this.#noteDiskFailure(err);
 					});
 			}
 		} catch (err) {
 			this.#fileIsCurrent = false;
-			this.#rewriteRequired = true;
 			if (err instanceof SessionFileMissingError) {
 				// Deleted from outside while open. Republish every entry now: waiting
 				// for the next write would leave this one only in memory if the
 				// session ends first.
+				this.#rewriteRequired = true;
+				this.#durablePrefix = undefined;
 				logger.warn("Session file was deleted while open; rewriting it", { sessionFile: err.path });
 				this.#rewriteSynchronously();
 				return;
@@ -2845,9 +3039,12 @@ export class SessionManager {
 					// title changed while its body published.
 					if (!this.#landedRewriteHolds(sessionFile, entry)) {
 						await this.#appendWriter().append(line);
-						this.#recordDurableAppend(line);
+						this.#recordDurableAppend(line, 1);
 					}
 					await this.#storage.updateSessionTitle(sessionFile, update);
+					if (this.#durablePrefix && this.#durablePrefix.sessionFile === sessionFile) {
+						this.#durablePrefix.prefix = this.#titleSlotLine() + this.#lineFor(this.#header);
+					}
 					if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
 				} catch {
 					if (!(await this.#runFencedAtomicRewrite(epoch))) return;
@@ -2881,6 +3078,7 @@ export class SessionManager {
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
+		this.#durablePrefix = undefined;
 		this.#reconcileSessionDirForFallback();
 		if (options?.sessionDir && this.#persist) {
 			this.#sessionDir = path.resolve(options.sessionDir);
@@ -3180,6 +3378,7 @@ export class SessionManager {
 		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
+		this.#durablePrefix = undefined;
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
 		this.#forceFileCreation = snapshot.onDisk;
@@ -3476,6 +3675,19 @@ export class SessionManager {
 		this.#artifactManagerLocalRoot = null;
 
 		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
+		if (!this.#rewriteRequired && this.#hasTitleSlot && sourceSize !== null) {
+			this.#durablePrefix = {
+				sessionFile: resolvedSessionFile,
+				entries: this.#entries,
+				entryCount: this.#entries.length,
+				lastEntry: this.#entries.at(-1),
+				revision: this.#bodyRevision,
+				prefix: this.#titleSlotLine() + this.#lineFor(this.#header),
+				diskSize: sourceSize,
+			};
+		} else {
+			this.#durablePrefix = undefined;
+		}
 		this.#stowColdEntries();
 	}
 
@@ -4305,6 +4517,7 @@ export class SessionManager {
 		this.#cold = undefined;
 		this.#unsavedWaitingEntry = undefined;
 		this.#landedRewrite = undefined;
+		this.#durablePrefix = undefined;
 		this.#closeWriterEventually();
 		this.#entriesReleased = true;
 	}
@@ -4451,7 +4664,10 @@ export class SessionManager {
 	}
 
 	getUsageStatistics(): UsageStatistics {
-		return this.#index.usageSnapshot();
+		const active = this.#index.usageSnapshot();
+		const archived = sumArchivedUsage(this.getArchivedSegments());
+		addUsageStatistics(active, archived);
+		return active;
 	}
 
 	/** Prompt-cache counters for this session's own assistant turns since the latest compaction or reset. */
@@ -4482,7 +4698,7 @@ export class SessionManager {
 	beginTurnBudget(total: number | null, hard: boolean): void {
 		this.#turnBudgetTotal = total;
 		this.#turnBudgetHard = hard;
-		this.#turnOutputBaseline = this.#index.usageSnapshot().output;
+		this.#turnOutputBaseline = this.getUsageStatistics().output;
 		this.#turnEvalOutput = 0;
 	}
 
@@ -4491,7 +4707,7 @@ export class SessionManager {
 	}
 
 	getTurnBudget(): { total: number | null; spent: number; hard: boolean } {
-		const mainOutput = Math.max(0, this.#index.usageSnapshot().output - this.#turnOutputBaseline);
+		const mainOutput = Math.max(0, this.getUsageStatistics().output - this.#turnOutputBaseline);
 		return { total: this.#turnBudgetTotal, spent: mainOutput + this.#turnEvalOutput, hard: this.#turnBudgetHard };
 	}
 
@@ -5376,7 +5592,214 @@ export class SessionManager {
 
 	/** How many times the active branch's context was compacted (the status line's `1M ×2`). */
 	getCompactionCount(): number {
-		return this.#index.compactionCount();
+		return this.#index.compactionCount() + sumArchivedCompactions(this.getArchivedSegments());
+	}
+
+	/** Immutable pre-compaction archive segments recorded in this session. */
+	getArchivedSegments(): readonly ArchivedSessionSegment[] {
+		return extractArchivedSegments(this.#entries);
+	}
+
+	/** Resolved absolute paths of archived pre-compaction segments for this session. */
+	getArchivedSegmentPaths(): string[] {
+		const sessionFile = this.#sessionFile;
+		const segments = this.getArchivedSegments();
+		if (!sessionFile || !segments.length) return [];
+		const paths: string[] = [];
+		for (const segment of segments) {
+			const resolved = resolveArchivedSegmentPath(sessionFile, segment);
+			if (resolved) paths.push(resolved);
+		}
+		return paths;
+	}
+
+	/**
+	 * Whether this session's active JSONL file is large enough (and compacted)
+	 * to split its pre-compaction history into an immutable sibling archive file.
+	 */
+	shouldArchiveCompactedHistory(minBytes?: number): boolean {
+		const threshold = minBytes ?? resolveSessionArchiveThresholdBytes();
+		if (minBytes === undefined && threshold <= 0) return false;
+		if (
+			this.#released ||
+			!this.#persist ||
+			!this.#sessionFile ||
+			!(this.#storage instanceof FileSessionStorage) ||
+			this.#diskFailure ||
+			this.#sessionFileRelocating ||
+			this.#atomicEntryBatch
+		) {
+			return false;
+		}
+		const size = this.#expectedDiskSize;
+		if (size === null || size < threshold) return false;
+		return hasArchivablePreCompactionHistory(this.#entries, this.#index.branchView());
+	}
+
+	/**
+	 * Losslessly split pre-compaction entries into an immutable standalone JSONL
+	 * file under `<session-artifacts-dir>/archive/part-NNNN.jsonl`, then
+	 * atomically shrink the active `.jsonl` to carried-over metadata + the active
+	 * compaction context. Deletes nothing; rolls back in-memory state if the
+	 * active rewrite fails.
+	 */
+	async archiveCompactedHistory(options?: { minBytes?: number }): Promise<ArchivedSessionSegment | null> {
+		return this.#withAtomicPersistenceLock(async () => {
+			const threshold = options?.minBytes ?? resolveSessionArchiveThresholdBytes();
+			if (options?.minBytes === undefined && threshold <= 0) return null;
+			if (
+				this.#released ||
+				!this.#persist ||
+				!this.#sessionFile ||
+				!(this.#storage instanceof FileSessionStorage) ||
+				this.#diskFailure ||
+				this.#sessionFileRelocating ||
+				this.#atomicEntryBatch
+			) {
+				return null;
+			}
+
+			await this.flush();
+			if (this.#released || this.#diskFailure || !this.#sessionFile) return null;
+
+			const sessionFile = this.#sessionFile;
+			const previousBytes = this.#expectedDiskSize;
+			if (previousBytes === null || previousBytes < threshold) return null;
+
+			const blockError = this.#storage.getWriteBlockError?.(sessionFile);
+			if (blockError) return null;
+			if (this.#sessionOwnedElsewhere()) return null;
+			this.#storage.assertWriteLeaseSync?.(sessionFile);
+
+			const plan = planPreCompactionArchive(this.#entries, this.#index.branchView());
+			if (!plan) return null;
+
+			const archiveDir = sessionArchiveDir(sessionFile);
+			if (!archiveDir) return null;
+
+			const existingSegments = this.getArchivedSegments();
+			const part = await nextArchivePartNumber(archiveDir, existingSegments);
+			const relFile = archiveSegmentRelativeFile(part);
+			const archivePath = resolveArchivedSegmentPath(sessionFile, { file: relFile });
+			if (!archivePath) return null;
+
+			const archivedAt = nowIso();
+			const archiveHeader: SessionHeader = {
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: `${this.#sessionId}-part-${String(part).padStart(4, "0")}`,
+				title: this.#sessionName ? `${this.#sessionName} (archive part ${part})` : `Archive part ${part}`,
+				titleSource: this.#titleSource,
+				timestamp: this.#header.timestamp,
+				cwd: this.#header.cwd,
+				parentSession: this.#sessionId,
+				archivedFrom: {
+					sessionId: this.#sessionId,
+					part,
+					archivedAt,
+				},
+			};
+			const archiveTitleLine = serializeTitleSlot({
+				title: archiveHeader.title,
+				source: archiveHeader.titleSource,
+				updatedAt: archivedAt,
+			});
+			const archiveHeaderLine = this.#lineFor(archiveHeader);
+			const lineFor = (entry: SessionEntry): string => this.#lineFor(entry);
+			const archivedEntries = plan.archivedEntries;
+
+			await fs.promises.mkdir(archiveDir, { recursive: true });
+			const tempArchivePath = path.join(archiveDir, `.${path.basename(archivePath)}.${Bun.randomUUIDv7()}.tmp`);
+			try {
+				function* archiveLines(): Generator<SessionLine, void, void> {
+					yield archiveTitleLine;
+					yield archiveHeaderLine;
+					for (let index = 0; index < archivedEntries.length; index++) {
+						yield readColdTransiently(() => lineFor(archivedEntries[index]));
+					}
+				}
+				await writeLinesToFile(tempArchivePath, archiveLines());
+				await publishArchiveFileExclusively(tempArchivePath, archivePath);
+			} catch (err) {
+				await fs.promises.unlink(tempArchivePath).catch(() => {});
+				throw err;
+			}
+
+			const archiveBytes = (await fs.promises.stat(archivePath)).size;
+			if (archiveBytes <= 0) {
+				throw new Error(`Archived session segment was written empty: ${archivePath}`);
+			}
+
+			const segment: ArchivedSessionSegment = {
+				file: relFile,
+				part,
+				entryCount: archivedEntries.length,
+				compactionEntryId: plan.compactionEntryId,
+				archivedAt,
+				bytes: archiveBytes,
+				...(plan.archivedCompactionCount > 0 ? { compactionCount: plan.archivedCompactionCount } : {}),
+				usage: plan.archivedUsage,
+				...(plan.reparentedLinks.length > 0 ? { reparentedLinks: plan.reparentedLinks } : {}),
+			};
+
+			// Prepend the new archive-segment metadata entry at the root of activeEntries
+			// so SessionHeader stays compact (< 4 KB) even after hundreds of splits.
+			const segmentEntry = createArchiveSegmentEntry(segment, null);
+			const nextEntries: SessionEntry[] = [segmentEntry];
+			for (const entry of plan.activeEntries) {
+				if (entry.parentId === null) {
+					nextEntries.push({ ...entry, parentId: segmentEntry.id });
+				} else {
+					nextEntries.push(entry);
+				}
+			}
+
+			const prevEntries = this.#entries;
+			const prevLeafId = this.#index.leafId();
+			const prevBodyRevision = this.#bodyRevision;
+			const prevFileIsCurrent = this.#fileIsCurrent;
+			const prevRewriteRequired = this.#rewriteRequired;
+			const prevDurablePrefix = this.#durablePrefix;
+
+			this.#entries = nextEntries;
+			this.#index.rebuild(this.#entries);
+			if (prevLeafId && this.#index.has(prevLeafId)) this.#index.setLeaf(prevLeafId);
+			this.#bodyRevision++;
+			this.#rewriteRequired = true;
+			this.#durablePrefix = undefined;
+
+			try {
+				await this.#rewriteAtomically();
+			} catch (err) {
+				// Restore in-memory state and clear the failed-rewrite latch because the
+				// original active file on disk was not modified; the immutable archive
+				// segment remains safely on disk.
+				this.#entries = prevEntries;
+				this.#index.rebuild(this.#entries);
+				if (prevLeafId && this.#index.has(prevLeafId)) this.#index.setLeaf(prevLeafId);
+				this.#bodyRevision = prevBodyRevision + 1;
+				this.#fileIsCurrent = prevFileIsCurrent;
+				this.#rewriteRequired = prevRewriteRequired;
+				this.#durablePrefix = prevDurablePrefix;
+				this.#clearDiskError();
+				throw err;
+			}
+
+			// Drop the old ColdStore so its unlinked multi-hundred-MB spill file is freed.
+			this.#cold = undefined;
+			this.#stowColdEntries();
+			logger.info("Archived pre-compaction session history", {
+				sessionFile,
+				archivePath,
+				part,
+				archivedEntries: archivedEntries.length,
+				keptEntries: this.#entries.length,
+				previousBytes,
+				newBytes: this.#expectedDiskSize,
+				archiveBytes,
+			});
+			return segment;
+		});
 	}
 
 	/** The active branch's newest compaction entry (the live object, so in-place updates show), or null. */
