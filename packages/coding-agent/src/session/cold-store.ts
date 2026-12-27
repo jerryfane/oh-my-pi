@@ -12,8 +12,9 @@
  * Fields round-trip through JSON, as the session file stores them.
  *
  * The spill file is unlinked once open where the system allows it (POSIX), so a crash leaves nothing
- * behind; elsewhere it is removed when its store is collected. A store lives as long as any entry
- * still stows a field in it, including entries a manager snapshot or clone shares.
+ * behind; elsewhere it is removed when its store is closed or collected. {@link ColdStore.close}
+ * detaches any remaining live stowed holders and releases the spill file immediately so archive splits
+ * do not keep multi-hundred-MB unlinked spill files open until process exit.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -49,6 +50,15 @@ interface ColdHolder {
 	[kCold]?: ColdRecord;
 }
 
+/** Archive location for lazily rebinding fields whose persisted JSON matches the stowed value. */
+export interface ColdArchiveSource {
+	readonly resolvePath: () => string;
+	readonly offset: number;
+	readonly bytes: number;
+	/** Slot keys verified byte-identical to the persisted archive line; any other key is materialized. */
+	readonly losslessKeys: ReadonlySet<string>;
+}
+
 function recordOf(holder: object): ColdRecord {
 	const tagged = holder as ColdHolder;
 	let record = tagged[kCold];
@@ -62,15 +72,68 @@ function recordOf(holder: object): ColdRecord {
 /** Nesting depth of {@link readColdTransiently}: while positive, loads leave fields stowed. */
 let transientReads = 0;
 
-/** Closes (and, where it could not be unlinked while open, removes) the spill file of a collected store. */
-const spillFiles = new FinalizationRegistry<{ fd: number; file: string | undefined }>(({ fd, file }) => {
+function releaseSpillFile(fd: number, file: string | undefined): void {
 	try {
 		fs.closeSync(fd);
-		if (file) fs.unlinkSync(file);
 	} catch {
-		// Already gone; nothing else holds the descriptor.
+		// Already closed.
 	}
+	if (file) {
+		try {
+			fs.unlinkSync(file);
+		} catch {
+			// Already gone.
+		}
+	}
+}
+
+/** Closes (and, where it could not be unlinked while open, removes) the spill file of a collected store. */
+const spillFiles = new FinalizationRegistry<{ fd: number; file: string | undefined }>(({ fd, file }) => {
+	releaseSpillFile(fd, file);
 });
+
+/** Read exactly `bytes` at `offset` from `fd`, throwing on short read. */
+function readExactly(fd: number, offset: number, bytes: number, label: string): Buffer {
+	const data = Buffer.allocUnsafe(bytes);
+	let read = 0;
+	while (read < bytes) {
+		const count = fs.readSync(fd, data, read, bytes - read, offset + read);
+		if (count === 0) throw new Error(`${label} ended ${bytes - read} bytes short`);
+		read += count;
+	}
+	return data;
+}
+
+/** Install a lazy getter/setter pair that materializes via {@link keep} outside transient reads. */
+function installLazyAccessor(holder: object, key: string, enumerable: boolean | undefined, load: () => unknown): void {
+	Object.defineProperty(holder, key, {
+		get(this: object) {
+			const loaded = load();
+			if (transientReads === 0) keep(this, key, loaded);
+			return loaded;
+		},
+		set(this: object, next: unknown) {
+			keep(this, key, next);
+		},
+		enumerable,
+		configurable: true,
+	});
+}
+
+function readArchiveMessageField(resolvePath: () => string, offset: number, bytes: number, key: string): unknown {
+	const archivePath = resolvePath();
+	const fd = fs.openSync(archivePath, "r");
+	try {
+		const data = readExactly(fd, offset, bytes, `Archive segment "${archivePath}" field "${key}"`);
+		const parsed = JSON.parse(data.toString("utf8")) as { message?: Record<string, unknown> };
+		if (!parsed.message || typeof parsed.message !== "object" || !(key in parsed.message)) {
+			throw new Error(`Archive segment "${archivePath}" is missing message field "${key}"`);
+		}
+		return parsed.message[key];
+	} finally {
+		fs.closeSync(fd);
+	}
+}
 
 /**
  * Run `read` with stowed fields loaded for it alone: fields it reads stay stowed. For synchronous
@@ -89,11 +152,16 @@ export function readColdTransiently<T>(read: () => T): T {
 /** Append-only spill file of one session's stowed fields; see the module docs. */
 export class ColdStore {
 	readonly #fd: number;
+	readonly #file: string | undefined;
+	/** Weak refs to every holder with a slot in this store, so {@link close} never leaves dangling getters. */
+	readonly #holders = new Set<WeakRef<object>>();
 	#size = 0;
 	#failed = false;
+	#closed = false;
 
-	private constructor(fd: number) {
+	private constructor(fd: number, file: string | undefined) {
 		this.#fd = fd;
+		this.#file = file;
 	}
 
 	/**
@@ -116,12 +184,112 @@ export class ColdStore {
 				fs.unlinkSync(file);
 				unlinked = true;
 			} catch {
-				// Removed when the store is collected instead.
+				// Removed when the store is closed or collected instead.
 			}
 		}
-		const store = new ColdStore(fd);
-		spillFiles.register(store, { fd, file: unlinked ? undefined : file });
+		const retainedPath = unlinked ? undefined : file;
+		const store = new ColdStore(fd, retainedPath);
+		spillFiles.register(store, { fd, file: retainedPath }, store);
 		return store;
+	}
+
+	/** Whether `holder` currently tracks any slot belonging to this store. */
+	hasSlots(holder: object): boolean {
+		const record = (holder as ColdHolder)[kCold];
+		return record !== undefined && record.slots.some(slot => slot.store === this);
+	}
+
+	/**
+	 * Identify which fields of `holder` stowed in this store have identical serialized JSON in
+	 * the persisted JSONL `line` (safe to rebind lazily to the archive segment). Fields altered by
+	 * persistence (e.g. externalized image/Cursor blobs or truncated >500k strings) are omitted so
+	 * {@link releaseHolder} materializes their lossless original values instead.
+	 */
+	losslessPersistedKeys(holder: object, line: string | Uint8Array): Set<string> {
+		const lossless = new Set<string>();
+		const record = (holder as ColdHolder)[kCold];
+		if (!record) return lossless;
+		const relevant = record.slots.filter(slot => slot.store === this);
+		if (relevant.length === 0) return lossless;
+		let persistedMessage: Record<string, unknown> | undefined;
+		try {
+			const text = typeof line === "string" ? line : Buffer.from(line).toString("utf8");
+			const parsed = JSON.parse(text) as { message?: Record<string, unknown> };
+			if (parsed.message && typeof parsed.message === "object") persistedMessage = parsed.message;
+		} catch {
+			return lossless;
+		}
+		if (!persistedMessage) return lossless;
+		for (const slot of relevant) {
+			const desc = Object.getOwnPropertyDescriptor(holder, slot.key);
+			if (!desc?.get) continue;
+			if (!(slot.key in persistedMessage)) continue;
+			try {
+				const persistedJson = JSON.stringify(persistedMessage[slot.key]);
+				if (
+					persistedJson !== undefined &&
+					persistedJson.length === slot.chars &&
+					Bun.hash(persistedJson) === slot.hash
+				) {
+					lossless.add(slot.key);
+				}
+			} catch {
+				// Not identical — materialize original from spill file.
+			}
+		}
+		return lossless;
+	}
+
+	/**
+	 * Release `holder` from this store: every still-stowed field listed in
+	 * `archiveSource?.losslessKeys` is rebound to read lazily from `archiveSource`; any other
+	 * still-stowed field is materialized from this spill file so the original value is never lost.
+	 * Drops all slot references to this store.
+	 */
+	releaseHolder(holder: object, archiveSource?: ColdArchiveSource): void {
+		const record = (holder as ColdHolder)[kCold];
+		if (!record) return;
+		let remaining: Slot[] | undefined;
+		for (const slot of record.slots) {
+			if (slot.store !== this) {
+				remaining ??= [];
+				remaining.push(slot);
+				continue;
+			}
+			const desc = Object.getOwnPropertyDescriptor(holder, slot.key);
+			if (!desc?.get) continue;
+			if (archiveSource && archiveSource.losslessKeys.has(slot.key)) {
+				const { resolvePath, offset, bytes } = archiveSource;
+				const key = slot.key;
+				installLazyAccessor(holder, key, desc.enumerable, () =>
+					readArchiveMessageField(resolvePath, offset, bytes, key),
+				);
+			} else {
+				keep(holder, slot.key, this.#read(slot));
+			}
+		}
+		record.slots = remaining ?? [];
+		if (record.slots.length === 0 && record.settled.length === 0) {
+			delete (holder as ColdHolder)[kCold];
+		}
+	}
+
+	/**
+	 * Detach any remaining live stowed holders (e.g. kept tail entries, clones, or messages
+	 * dropped earlier by `createBranchedSession`), then immediately close (and unlink if not
+	 * unlinked on open) the spill file so the OS reclaims its disk blocks right away.
+	 */
+	close(): void {
+		if (this.#closed) return;
+		for (const ref of this.#holders) {
+			const holder = ref.deref();
+			if (holder) this.releaseHolder(holder);
+		}
+		this.#holders.clear();
+		this.#closed = true;
+		this.#failed = true;
+		spillFiles.unregister(this);
+		releaseSpillFile(this.#fd, this.#file);
 	}
 
 	/**
@@ -156,19 +324,10 @@ export class ColdStore {
 			if (prior) record.slots[record.slots.indexOf(prior)] = slot;
 			else record.slots.push(slot);
 		}
+		const hadHolder = record.slots.some(existing => existing !== slot && existing.store === this);
+		if (!hadHolder) this.#holders.add(new WeakRef(holder));
 		const kept = slot;
-		Object.defineProperty(holder, key, {
-			get(this: object) {
-				const loaded = kept.store.#read(kept);
-				if (transientReads === 0) keep(this, key, loaded);
-				return loaded;
-			},
-			set(this: object, next: unknown) {
-				keep(this, key, next);
-			},
-			enumerable: descriptor.enumerable,
-			configurable: true,
-		});
+		installLazyAccessor(holder, key, descriptor.enumerable, () => kept.store.#read(kept));
 		return true;
 	}
 
@@ -190,14 +349,10 @@ export class ColdStore {
 	}
 
 	#read(slot: Slot): unknown {
-		const data = Buffer.allocUnsafe(slot.bytes);
-		let read = 0;
-		while (read < slot.bytes) {
-			const count = fs.readSync(this.#fd, data, read, slot.bytes - read, slot.offset + read);
-			if (count === 0)
-				throw new Error(`Session cold store ended ${slot.bytes - read} bytes short of field "${slot.key}"`);
-			read += count;
+		if (this.#closed) {
+			throw new Error(`Session cold store was already closed before reading field "${slot.key}"`);
 		}
+		const data = readExactly(this.#fd, slot.offset, slot.bytes, `Session cold store field "${slot.key}"`);
 		return JSON.parse(data.toString("utf8"));
 	}
 }
