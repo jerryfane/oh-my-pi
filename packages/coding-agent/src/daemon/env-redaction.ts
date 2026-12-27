@@ -20,12 +20,14 @@ const ASKPASS_ENV_NAME_RE = /(?:^|_)ASKPASS(?:_|$)/i;
 /**
  * Secret env-name rule matching `omp`'s redaction categories (`KEY`, `SECRET`,
  * `TOKEN`, `PASSWORD`, `PASS`, `AUTH`, `CREDENTIAL`, `PRIVATE`, `OAUTH`) at a
- * name boundary (`^` or `_`), plus plural/shorthand forms (`*_KEYS`, `*_SECRETS`,
- * `*_TOKENS`, `*_PASSWORDS`, `*_CREDENTIALS`, `*_PAT`, `*_PWD`), `*_PASS*`,
- * `PASS{WORD,WD,PHRASE,FILE}`, and `DATABASE_URL` / `*_DATABASE_URL`.
+ * name boundary (`^` or `_`), plus compound suffixes (`*TOKEN`, `*SECRET`,
+ * `*PASSWORD`, `APIKEY`, `SSHPASS`, `DBPASS`, etc.), plural/shorthand forms
+ * (`*_KEYS`, `*_SECRETS`, `*_TOKENS`, `*_PASSWORDS`, `*_CREDENTIALS`, `*_PAT`,
+ * `*_PWD`), `*_PASS*`, `PASS{WORD,WD,PHRASE,FILE}`, and `DATABASE_URL` /
+ * `*_DATABASE_URL`.
  */
 const DAEMON_SECRET_ENV_NAME_RE =
-	/(?:^|_)(?:KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASS|AUTH|CREDENTIALS?|PRIVATE|OAUTH|PAT)(?:_|$)|(?:^|_)PASS|(?:^|_)DATABASE_URL$|PASS(?:WORD|WD|PHRASE|FILE)|_PWD(?:_|$)/i;
+	/(?:^|_)(?:KEYS?|AUTH|CREDENTIALS?|PRIVATE|OAUTH|PAT|PASS)(?:_|$)|(?:SECRETS?|TOKENS?|PASSWORDS?)(?:_|$)|(?:API|ACCESS|AUTH|SIGNING|MASTER|CLIENT|PRIVATE|ENCRYPTION|SSH|DB|PG|MYSQL|FTP|SMTP|PROXY|USER|ADMIN|ROOT|SUDO)(?:KEYS?|PASS)(?:_|$)|(?:^|_)PASS|(?:^|_)DATABASE_URL$|PASS(?:WORD|WD|PHRASE|FILE)|_PWD(?:_|$)/i;
 
 /** Linear-time bounded-scheme URL password detector (max 32-char scheme). */
 const BOUNDED_URL_PASSWORD_RE = /[a-z][a-z0-9+.-]{0,31}:\/\/[^/:@?#\s]*:([^/?#\s]+)@/i;
