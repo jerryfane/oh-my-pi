@@ -142,6 +142,8 @@ interface ModuleRuntime {
 interface UnitEntry {
 	snapshot: UnitSnapshot;
 	proc?: ProcSpec;
+	/** Env var names omitted from `daemon.db` when this unit was restored after a daemon restart. */
+	redactedEnvKeys?: readonly string[];
 	procRuntime?: ProcRuntime;
 	moduleRuntime?: ModuleRuntime;
 	/** Connection that registered an `external` unit. */
@@ -1816,9 +1818,64 @@ export class UnitTable {
 
 	// ── proc supervision ───────────────────────────────────────────────────
 
+	#formatMissingRedactedEnvReason(keys: readonly string[]): string {
+		return `Cannot restart service after daemon restart: redacted environment variable(s) not persisted on disk (${keys.join(", ")}). Re-open the service with its environment.`;
+	}
+
+	async #failMissingRedactedEnv(entry: UnitEntry, keys: readonly string[]): Promise<void> {
+		const runtime = entry.procRuntime!;
+		const snapshot = entry.snapshot;
+		const reason = this.#formatMissingRedactedEnvReason(keys);
+		runtime.launch++;
+		runtime.stopRequested = false;
+		runtime.stopReason = undefined;
+		if (runtime.restartTimer) {
+			clearTimeout(runtime.restartTimer);
+			runtime.restartTimer = undefined;
+		}
+		runtime.notify?.notifier.stop();
+		runtime.notify = undefined;
+		runtime.child = undefined;
+		runtime.pty = undefined;
+		runtime.detached = undefined;
+		const line = `\n[${reason}]\n`;
+		if (runtime.log) {
+			runtime.log.append(line);
+		} else {
+			try {
+				const dir = unitLogDir(snapshot.id);
+				await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+				await fsp.appendFile(path.join(dir, LOG_FILE), line, { mode: 0o600 });
+			} catch (error) {
+				logger.warn("Failed to append redacted-env failure to unit log", {
+					id: snapshot.id,
+					error: errorMessage(error),
+				});
+			}
+		}
+		snapshot.state = "failed";
+		snapshot.pids = [];
+		snapshot.exitedAt = Date.now();
+		snapshot.exitCode = undefined;
+		snapshot.exitReason = reason;
+		snapshot.readyPending = undefined;
+		snapshot.idleAt = undefined;
+		entry.pidStartedAt = undefined;
+		entry.childFds = undefined;
+		clearTimeout(entry.idleTimer);
+		entry.idleTimer = undefined;
+		for (const tunnel of entry.tunnels) tunnel.close();
+		runtime.terminalSettled = this.#publishTerminal(entry);
+		await runtime.terminalSettled;
+	}
+
 	async #launch(entry: UnitEntry): Promise<void> {
 		const runtime = entry.procRuntime!;
 		const proc = entry.proc!;
+		if (entry.redactedEnvKeys && entry.redactedEnvKeys.length > 0) {
+			await this.#failMissingRedactedEnv(entry, entry.redactedEnvKeys);
+			return;
+		}
 		runtime.launch++;
 		const launch = runtime.launch;
 		runtime.stopRequested = false;
@@ -2244,6 +2301,10 @@ export class UnitTable {
 		const failed = error !== undefined || (exitCode !== undefined && exitCode !== 0);
 		const restart = snapshot.policy.restart;
 		const shouldRestart = !runtime.stopRequested && (restart === "always" || (restart === "on-failure" && failed));
+		if (shouldRestart && !this.#shuttingDown && entry.redactedEnvKeys && entry.redactedEnvKeys.length > 0) {
+			await this.#failMissingRedactedEnv(entry, entry.redactedEnvKeys);
+			return;
+		}
 		if (shouldRestart && !this.#shuttingDown) {
 			const uptime = Date.now() - snapshot.startedAt;
 			runtime.consecutiveFailures = uptime >= RESTART_STABLE_MS ? 0 : runtime.consecutiveFailures + 1;
@@ -2432,6 +2493,7 @@ export class UnitTable {
 			proc: stored.proc,
 		});
 		entry.snapshot = { ...stored.snapshot, leases: 0, idleAt: undefined };
+		entry.redactedEnvKeys = stored.redactedEnvKeys;
 		entry.pidStartedAt = stored.pidStartedAt;
 		entry.outputOffset = stored.outputOffset;
 		entry.completion = stored.completion;
@@ -2755,6 +2817,7 @@ export class UnitTable {
 				label: snapshot.label,
 				policy: snapshot.policy,
 				proc: entry.proc,
+				redactedEnvKeys: entry.redactedEnvKeys,
 				snapshot: { ...snapshot, leases: 0, idleAt: undefined },
 				pid: snapshot.pids[0],
 				pidStartedAt: entry.pidStartedAt,

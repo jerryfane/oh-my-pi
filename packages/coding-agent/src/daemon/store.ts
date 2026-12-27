@@ -1,13 +1,15 @@
 /**
  * Persistent state of the daemon: one sqlite database (WAL) under the daemon
  * dir. Rows are written on unit state transitions only, never per output
- * chunk. Launch environments (often the whole client env) are stored once per
- * distinct content in `envs` and referenced by hash.
+ * chunk. Launch environments are stored once per distinct non-secret content in
+ * `envs` and referenced by hash; secret-named or password-bearing values stay
+ * in daemon memory only and only their variable names are recorded on the unit.
  */
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
+import { CONNECTION_URL_PASSWORD_RE, SECRET_ENV_PATTERNS } from "../secrets/patterns";
 import {
 	type DaemonCompletionEvent,
 	type ProcSpec,
@@ -18,6 +20,30 @@ import {
 } from "./protocol";
 
 const SCHEMA_VERSION = 1;
+
+/**
+ * Additional env-name patterns beyond {@link SECRET_ENV_PATTERNS} whose values
+ * must never be written to `daemon.db`:
+ * - `*_PASS*` (e.g. `SMTP_PASS`, `MY_PASSWD`, `MY_PASSPHRASE`, `PGPASSFILE`)
+ * - `DATABASE_URL` and `*_DATABASE_URL`
+ * (`*_TOKEN`, `*_KEY`, `*_SECRET` are already matched by `SECRET_ENV_PATTERNS`.)
+ */
+const EXTRA_DAEMON_SECRET_ENV_NAME_RE = /(?:^|_)PASS|(?:^|_)DATABASE_URL$|PASS(?:WORD|WD|PHRASE|FILE)/i;
+
+/** Matches a `scheme://user:password@host` credential anywhere in an env value. */
+const EMBEDDED_URL_PASSWORD_RE = new RegExp(CONNECTION_URL_PASSWORD_RE.source.slice(1), "i");
+
+/**
+ * Whether `name=value` is a secret whose value must remain in daemon RAM only
+ * and never be written to `daemon.db` (or its `-wal`/`-shm` side files).
+ */
+export function isPersistedSecretEnv(name: string, value: string): boolean {
+	return (
+		SECRET_ENV_PATTERNS.test(name) ||
+		EXTRA_DAEMON_SECRET_ENV_NAME_RE.test(name) ||
+		EMBEDDED_URL_PASSWORD_RE.test(value)
+	);
+}
 
 /** Daemon-owned fds a `survive: "exec"` unit needs after an in-place re-exec. */
 export type StoredChildFds =
@@ -39,6 +65,8 @@ export interface StoredUnit {
 	label: string;
 	policy: UnitPolicy;
 	proc?: ProcSpec;
+	/** Sorted env variable names whose secret values were omitted when persisting to `daemon.db`. */
+	redactedEnvKeys?: readonly string[];
 	snapshot: UnitSnapshot;
 	pid?: number;
 	/** `Process.startTime()` of `pid`; guards re-adoption against pid reuse. */
@@ -118,8 +146,38 @@ function serializeEnv(env: Record<string, string>): string {
 	return JSON.stringify(sorted);
 }
 
+function partitionPersistedEnv(
+	env: Record<string, string>,
+	existingRedacted?: readonly string[],
+): { persistedEnv: Record<string, string>; redactedEnvKeys: string[] } {
+	const persistedEnv: Record<string, string> = {};
+	const redacted = new Set<string>(existingRedacted);
+	for (const name of Object.keys(env).sort()) {
+		const value = env[name];
+		if (isPersistedSecretEnv(name, value)) {
+			redacted.add(name);
+		} else {
+			persistedEnv[name] = value;
+		}
+	}
+	return { persistedEnv, redactedEnvKeys: [...redacted].sort() };
+}
+
+type StoredProcRow = Omit<ProcSpec, "env"> & { redactedEnvKeys?: unknown };
+
 function decodeRow(row: UnitRow, env: Record<string, string> | undefined): StoredUnit {
-	const procBase = row.proc === null ? undefined : (JSON.parse(row.proc) as Omit<ProcSpec, "env">);
+	let proc: ProcSpec | undefined;
+	let redactedEnvKeys: string[] | undefined;
+	if (row.proc !== null) {
+		const { redactedEnvKeys: rawRedacted, ...procBase } = JSON.parse(row.proc) as StoredProcRow;
+		proc = { ...procBase, env: env ?? {} };
+		if (Array.isArray(rawRedacted)) {
+			const valid = [
+				...new Set(rawRedacted.filter((key): key is string => typeof key === "string" && key.length > 0)),
+			].sort();
+			if (valid.length > 0) redactedEnvKeys = valid;
+		}
+	}
 	return {
 		id: row.id,
 		kind: row.kind,
@@ -127,7 +185,8 @@ function decodeRow(row: UnitRow, env: Record<string, string> | undefined): Store
 		key: row.key,
 		label: row.label,
 		policy: JSON.parse(row.policy) as UnitPolicy,
-		proc: procBase ? { ...procBase, env: env ?? {} } : undefined,
+		proc,
+		redactedEnvKeys,
 		snapshot: JSON.parse(row.snapshot) as UnitSnapshot,
 		pid: row.pid ?? undefined,
 		pidStartedAt: row.pid_started_at ?? undefined,
@@ -208,9 +267,10 @@ export class DaemonStore {
 		let envText: string | undefined;
 		if (unit.proc) {
 			const { env, ...rest } = unit.proc;
-			envText = serializeEnv(env);
+			const { persistedEnv, redactedEnvKeys } = partitionPersistedEnv(env, unit.redactedEnvKeys);
+			envText = serializeEnv(persistedEnv);
 			hash = new Bun.CryptoHasher("sha256").update(envText).digest("hex");
-			proc = JSON.stringify(rest);
+			proc = JSON.stringify(redactedEnvKeys.length > 0 ? { ...rest, redactedEnvKeys } : rest);
 		}
 		const values = {
 			$id: unit.id,
