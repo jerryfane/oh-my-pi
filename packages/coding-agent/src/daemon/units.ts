@@ -733,6 +733,8 @@ export class UnitTable {
 				this.#evaluateIdle(entry);
 			} else if (!proc) {
 				throw new Error(`Unit ${entry.snapshot.key} has no launch command to relaunch detached`);
+			} else if (entry.redactedEnvKeys && entry.redactedEnvKeys.length > 0) {
+				throw new Error(this.#formatMissingRedactedEnvReason(entry.redactedEnvKeys));
 			} else {
 				entry.proc = { ...proc, pty: false };
 				entry.snapshot.policy = { ...policy, hold: "detached", survive: "detached" };
@@ -1822,65 +1824,38 @@ export class UnitTable {
 		return `Cannot restart service after daemon restart: redacted environment variable(s) not persisted on disk (${keys.join(", ")}). Re-open the service with its environment.`;
 	}
 
-	async #failMissingRedactedEnv(entry: UnitEntry, keys: readonly string[]): Promise<void> {
+	async #appendUnitLogLine(entry: UnitEntry, line: string): Promise<void> {
 		const runtime = entry.procRuntime!;
-		const snapshot = entry.snapshot;
-		const reason = this.#formatMissingRedactedEnvReason(keys);
-		runtime.launch++;
-		runtime.stopRequested = false;
-		runtime.stopReason = undefined;
-		if (runtime.restartTimer) {
-			clearTimeout(runtime.restartTimer);
-			runtime.restartTimer = undefined;
-		}
-		runtime.notify?.notifier.stop();
-		runtime.notify = undefined;
-		runtime.child = undefined;
-		runtime.pty = undefined;
-		runtime.detached = undefined;
-		const line = `\n[${reason}]\n`;
 		if (runtime.log) {
 			runtime.log.append(line);
-		} else {
-			try {
-				const dir = unitLogDir(snapshot.id);
-				await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
-				await fsp.appendFile(path.join(dir, LOG_FILE), line, { mode: 0o600 });
-			} catch (error) {
-				logger.warn("Failed to append redacted-env failure to unit log", {
-					id: snapshot.id,
-					error: errorMessage(error),
-				});
-			}
+			return;
 		}
-		snapshot.state = "failed";
-		snapshot.pids = [];
-		snapshot.exitedAt = Date.now();
-		snapshot.exitCode = undefined;
-		snapshot.exitReason = reason;
-		snapshot.readyPending = undefined;
-		snapshot.idleAt = undefined;
-		entry.pidStartedAt = undefined;
-		entry.childFds = undefined;
-		clearTimeout(entry.idleTimer);
-		entry.idleTimer = undefined;
-		for (const tunnel of entry.tunnels) tunnel.close();
-		runtime.terminalSettled = this.#publishTerminal(entry);
-		await runtime.terminalSettled;
+		try {
+			const dir = unitLogDir(entry.snapshot.id);
+			await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+			await fsp.appendFile(path.join(dir, LOG_FILE), line, { mode: 0o600 });
+		} catch (error) {
+			logger.warn("Failed to append notice to unit log", {
+				id: entry.snapshot.id,
+				error: errorMessage(error),
+			});
+		}
 	}
 
 	async #launch(entry: UnitEntry): Promise<void> {
 		const runtime = entry.procRuntime!;
 		const proc = entry.proc!;
-		if (entry.redactedEnvKeys && entry.redactedEnvKeys.length > 0) {
-			await this.#failMissingRedactedEnv(entry, entry.redactedEnvKeys);
-			return;
-		}
 		runtime.launch++;
 		const launch = runtime.launch;
 		runtime.stopRequested = false;
 		runtime.stopReason = undefined;
 		runtime.terminalSettled = undefined;
+		if (entry.redactedEnvKeys && entry.redactedEnvKeys.length > 0) {
+			const reason = this.#formatMissingRedactedEnvReason(entry.redactedEnvKeys);
+			await this.#appendUnitLogLine(entry, `\n[${reason}]\n`);
+			await this.#settleProc(entry, launch, undefined, reason);
+			return;
+		}
 		const snapshot = entry.snapshot;
 		snapshot.generation = crypto.randomUUID();
 		snapshot.state = proc.ready ? "starting" : "running";
@@ -2301,11 +2276,11 @@ export class UnitTable {
 		const failed = error !== undefined || (exitCode !== undefined && exitCode !== 0);
 		const restart = snapshot.policy.restart;
 		const shouldRestart = !runtime.stopRequested && (restart === "always" || (restart === "on-failure" && failed));
-		if (shouldRestart && !this.#shuttingDown && entry.redactedEnvKeys && entry.redactedEnvKeys.length > 0) {
-			await this.#failMissingRedactedEnv(entry, entry.redactedEnvKeys);
-			return;
-		}
-		if (shouldRestart && !this.#shuttingDown) {
+		const restartBlocked =
+			shouldRestart && !this.#shuttingDown && entry.redactedEnvKeys && entry.redactedEnvKeys.length > 0
+				? this.#formatMissingRedactedEnvReason(entry.redactedEnvKeys)
+				: undefined;
+		if (shouldRestart && !this.#shuttingDown && !restartBlocked) {
 			const uptime = Date.now() - snapshot.startedAt;
 			runtime.consecutiveFailures = uptime >= RESTART_STABLE_MS ? 0 : runtime.consecutiveFailures + 1;
 			snapshot.restartCount++;
@@ -2328,7 +2303,16 @@ export class UnitTable {
 			}, delay);
 			return;
 		}
-		snapshot.state = failed && !runtime.stopRequested ? "failed" : "exited";
+		if (restartBlocked) {
+			const exitDetail =
+				snapshot.exitReason ?? (exitCode !== undefined ? `exited with code ${exitCode}` : undefined);
+			snapshot.exitReason = exitDetail ? `${exitDetail}; ${restartBlocked}` : restartBlocked;
+			await this.#appendUnitLogLine(
+				entry,
+				`\n[service exited${exitCode === undefined ? "" : ` with code ${exitCode}`}; ${restartBlocked}]\n`,
+			);
+		}
+		snapshot.state = (failed || restartBlocked !== undefined) && !runtime.stopRequested ? "failed" : "exited";
 		for (const tunnel of entry.tunnels) tunnel.close();
 		runtime.terminalSettled = this.#publishTerminal(entry);
 		await runtime.terminalSettled;
@@ -2444,6 +2428,9 @@ export class UnitTable {
 		const runtime = entry.procRuntime;
 		if (!runtime) throw new Error(`Unit ${entry.snapshot.key} cannot be restarted`);
 		if (!entry.proc) throw new Error(`Service ${entry.snapshot.key} was adopted and has no command to restart`);
+		if (entry.redactedEnvKeys && entry.redactedEnvKeys.length > 0) {
+			throw new Error(this.#formatMissingRedactedEnvReason(entry.redactedEnvKeys));
+		}
 		await this.#stopEntry(entry, 2_000, "restarting");
 		await runtime.log?.close();
 		runtime.log =

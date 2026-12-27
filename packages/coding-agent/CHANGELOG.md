@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Supervised daemon services and MCP endpoints no longer write secret environment variable values or password-bearing URLs into `daemon.db`; full values stay in daemon RAM for normal restarts, while post-crash restarts with omitted secrets refuse cleanly and name the missing variables instead of starting half-configured.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

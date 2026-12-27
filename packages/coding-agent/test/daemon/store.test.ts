@@ -11,7 +11,8 @@ import * as path from "node:path";
 import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
 import * as daemonStore from "../../src/daemon/store";
 import { readStoredUnits } from "../../src/daemon/store";
-import { type DaemonConn, pidAlive, shProc, TestDaemon, until } from "../fixtures/daemon-proc-harness";
+import { MCP_MODULE_KIND } from "../../src/mcp/host/contract";
+import { type DaemonConn, pidAlive, rejection, shProc, TestDaemon, until } from "../fixtures/daemon-proc-harness";
 
 let daemon: TestDaemon | undefined;
 
@@ -130,6 +131,12 @@ describe.skipIf(process.platform === "win32")("daemon store", () => {
 			["REDIS_URL", "redis://:supersecret@127.0.0.1:6379/0"],
 			["CUSTOM_DSN", "https://user:embeddedpw@example.test/api"],
 			["EXTRA_FLAGS", "--endpoint postgres://u:inlinepw@db.internal:5432/prod"],
+			["MYSQL_PWD", "dbpass-1"],
+			["API_KEYS", "k1,k2"],
+			["AWS_CREDENTIALS", "blob"],
+			["GH_PAT", "pat-123"],
+			["NEUTRAL_VAR", "sk-ant-api03-1234567890abcdef1234567890"],
+			["REPO_URL", "https://ghp_1234567890abcdef1234567890abcdef1234@github.com/org/repo"],
 		];
 		for (const [name, value] of secretCases) {
 			expect(daemonStore.isPersistedSecretEnv(name, value)).toBe(true);
@@ -143,10 +150,22 @@ describe.skipIf(process.platform === "win32")("daemon store", () => {
 			["REDIS_URL", "redis://127.0.0.1:6379/0"],
 			["CUSTOM_URL", "https://example.test/path"],
 			["WORK_DIR", "/tmp/work"],
+			["SSH_AUTH_SOCK", "/run/user/1000/ssh-agent.sock"],
+			["SSH_ASKPASS", "/usr/bin/ssh-askpass"],
+			["GIT_ASKPASS", "/usr/bin/git-askpass"],
+			["GPG_KEY", "ABCDEF0123456789"],
+			["PASSENGER_ROOT", "/opt/passenger"],
+			["PWD", "/workspace"],
+			["OLDPWD", "/tmp"],
 		];
 		for (const [name, value] of nonSecretCases) {
 			expect(daemonStore.isPersistedSecretEnv(name, value)).toBe(false);
 		}
+
+		// Linear-time guard: long unbroken string must not suffer quadratic regex backtracking.
+		const t0 = performance.now();
+		expect(daemonStore.isPersistedSecretEnv("LONG_PLAIN_VAR", "a".repeat(120_000))).toBe(false);
+		expect(performance.now() - t0).toBeLessThan(200);
 
 		// Seeded property check across 256 boundary env names and values.
 		let seed = 0x5eed1234;
@@ -271,7 +290,12 @@ describe.skipIf(process.platform === "win32")("daemon store", () => {
 		const plain = await conn.openProc(
 			"plain-detached",
 			shProc(`echo "start:$PUBLIC_TAG" >> "${plainLog}"; exec sleep 60`, root, {
-				env: { PATH, PUBLIC_TAG: "survives-crash" },
+				env: {
+					PATH,
+					PUBLIC_TAG: "survives-crash",
+					SSH_AUTH_SOCK: "/tmp/ssh-agent.sock",
+					SSH_ASKPASS: "/usr/bin/ssh-askpass",
+				},
 			}),
 			{ policy: { hold: "detached", restart: "always" } },
 		);
@@ -296,11 +320,17 @@ describe.skipIf(process.platform === "win32")("daemon store", () => {
 		expect((await next.describe("plain-detached")).state).toBe("running");
 		expect((await next.describe("secret-detached")).state).toBe("running");
 
+		// Explicit restart of a LIVE healthy unit with redacted secret env rejects WITHOUT killing it!
+		const liveRestartErr = await rejection(next.request({ op: "restart", unit: "secret-detached" }));
+		expect(liveRestartErr).toContain("INVENTED_CRASH_TOKEN");
+		expect((await next.describe("secret-detached")).state).toBe("running");
+		expect(pidAlive(secret.unit.pids[0])).toBe(true);
+
 		// Kill both detached children with SIGKILL (non-zero failure) to trigger crash-restart.
 		process.kill(plain.unit.pids[0], "SIGKILL");
 		process.kill(secret.unit.pids[0], "SIGKILL");
 
-		// Service WITHOUT secret env restarts cleanly with its persisted non-secret env.
+		// Service WITHOUT secret env (even with SSH_AUTH_SOCK/SSH_ASKPASS) restarts cleanly.
 		await until(
 			() => (fs.readFileSync(plainLog, "utf8").trim().split("\n").length >= 2 ? true : undefined),
 			"plain-detached to auto-restart after daemon crash",
@@ -321,10 +351,58 @@ describe.skipIf(process.platform === "win32")("daemon store", () => {
 		expect(fs.readFileSync(secretLog, "utf8").trim().split("\n")).toEqual(["start"]);
 		expect(await logText(next, "secret-detached", 20)).toContain("INVENTED_CRASH_TOKEN");
 
-		// Explicit manual restart after daemon crash also fails clearly instead of starting half-configured.
-		const manual = await next.request({ op: "restart", unit: "secret-detached" });
-		expect(manual.unit.state).toBe("failed");
-		expect(manual.unit.exitReason).toContain("INVENTED_CRASH_TOKEN");
+		// Explicit manual restart on the failed unit also rejects naming the missing variable.
+		const manualErr = await rejection(next.request({ op: "restart", unit: "secret-detached" }));
+		expect(manualErr).toContain("INVENTED_CRASH_TOKEN");
 		expect(fs.readFileSync(secretLog, "utf8").trim().split("\n")).toEqual(["start"]);
+	}, 30_000);
+
+	it("keeps stdio MCP module_state secret env and spawnEnv values out of daemon.db and its side files", async () => {
+		const { daemon: d, conn, root } = await startDaemon();
+		const PATH = process.env.PATH ?? "/usr/bin:/bin";
+		const mcpToken = "mcp_declared_tok_11223344";
+		const inheritedKey = "mcp_inherited_key_55667788";
+		await conn.request({
+			op: "open",
+			kind: MCP_MODULE_KIND,
+			scope: GLOBAL_SCOPE,
+			key: "test-stdio-mcp-redaction",
+			params: {
+				name: "test-mcp",
+				era: "modern",
+				idleMs: 60_000,
+				spec: {
+					transport: "stdio",
+					command: "/bin/sh",
+					args: ["-c", "exec sleep 60"],
+					cwd: root,
+					env: { MCP_API_TOKEN: mcpToken, MCP_PUBLIC: "ok" },
+					spawnEnv: { PATH, ANTHROPIC_API_KEY: inheritedKey, SAFE_VAR: "keep" },
+					timeoutMs: 5_000,
+				},
+			},
+		});
+
+		const allFiles: string[] = [];
+		const walk = (dir: string) => {
+			for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+				const full = path.join(dir, entry.name);
+				if (entry.isDirectory()) walk(full);
+				else if (entry.isFile()) allFiles.push(full);
+			}
+		};
+		walk(d.root);
+		for (const file of allFiles) {
+			const bytes = fs.readFileSync(file);
+			expect(bytes.includes(Buffer.from(mcpToken))).toBe(false);
+			expect(bytes.includes(Buffer.from(inheritedKey))).toBe(false);
+		}
+		const stored = readStoredUnits(d.dbPath).find(unit => unit.key === "test-stdio-mcp-redaction");
+		const state = stored?.moduleState as
+			| { spec?: { env?: Record<string, string>; spawnEnv?: Record<string, string> }; redactedEnvKeys?: string[] }
+			| undefined;
+		expect(state?.spec?.env).toEqual({ MCP_PUBLIC: "ok" });
+		expect(state?.spec?.spawnEnv).toEqual({ PATH, SAFE_VAR: "keep" });
+		expect(state?.redactedEnvKeys).toEqual(["ANTHROPIC_API_KEY", "MCP_API_TOKEN"]);
 	}, 30_000);
 });

@@ -1,5 +1,5 @@
 import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
-import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS } from "./patterns";
+import { CONNECTION_URL_PASSWORD_SOURCE, CREDENTIAL_PATTERNS } from "./patterns";
 
 export interface DetectedSecretSpan {
 	readonly start: number;
@@ -25,7 +25,7 @@ const PATTERNS = CREDENTIAL_PATTERNS.map(pattern => ({
 	name: pattern.name,
 	regex: new RegExp(pattern.source, `${pattern.flags ?? ""}g`),
 }));
-const URL_PASSWORD_RE = new RegExp(CONNECTION_URL_PASSWORD_RE.source.slice(1), "dgi");
+const URL_PASSWORD_RE = new RegExp(CONNECTION_URL_PASSWORD_SOURCE, "dgi");
 const PLACEHOLDER_RE = /^\$\$[\s\S]*\$\$$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;

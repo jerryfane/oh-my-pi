@@ -126,6 +126,11 @@ export const mcpModule: DaemonModule = {
 			if (parsed instanceof type.errors) return undefined;
 			peer = parsed;
 		}
+		const identity = typeof state.identity === "string" ? state.identity : undefined;
+		const publicIdentity = typeof state.publicIdentity === "string" ? state.publicIdentity : undefined;
+		const redactedEnvKeys = Array.isArray(state.redactedEnvKeys)
+			? state.redactedEnvKeys.filter((k): k is string => typeof k === "string" && k.length > 0)
+			: undefined;
 		return new McpEndpoint({
 			unitId: request.unitId,
 			spec: parseSpec(state.spec),
@@ -136,6 +141,9 @@ export const mcpModule: DaemonModule = {
 			deps: { spawn: spec => context.spawn(spec) },
 			idleMs: state.idleMs,
 			changed: unitId => context.changed(unitId),
+			identity,
+			publicIdentity,
+			redactedEnvKeys,
 			restore: peer && { peer, adopt: child => context.adoptChild(child) },
 		});
 	},

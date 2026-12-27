@@ -9,7 +9,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { CONNECTION_URL_PASSWORD_RE, SECRET_ENV_PATTERNS } from "../secrets/patterns";
+import { isPersistedSecretEnv, partitionPersistedEnv } from "./env-redaction";
 import {
 	type DaemonCompletionEvent,
 	type ProcSpec,
@@ -19,31 +19,9 @@ import {
 	type UnitSnapshot,
 } from "./protocol";
 
+export { isPersistedSecretEnv, partitionPersistedEnv };
+
 const SCHEMA_VERSION = 1;
-
-/**
- * Additional env-name patterns beyond {@link SECRET_ENV_PATTERNS} whose values
- * must never be written to `daemon.db`:
- * - `*_PASS*` (e.g. `SMTP_PASS`, `MY_PASSWD`, `MY_PASSPHRASE`, `PGPASSFILE`)
- * - `DATABASE_URL` and `*_DATABASE_URL`
- * (`*_TOKEN`, `*_KEY`, `*_SECRET` are already matched by `SECRET_ENV_PATTERNS`.)
- */
-const EXTRA_DAEMON_SECRET_ENV_NAME_RE = /(?:^|_)PASS|(?:^|_)DATABASE_URL$|PASS(?:WORD|WD|PHRASE|FILE)/i;
-
-/** Matches a `scheme://user:password@host` credential anywhere in an env value. */
-const EMBEDDED_URL_PASSWORD_RE = new RegExp(CONNECTION_URL_PASSWORD_RE.source.slice(1), "i");
-
-/**
- * Whether `name=value` is a secret whose value must remain in daemon RAM only
- * and never be written to `daemon.db` (or its `-wal`/`-shm` side files).
- */
-export function isPersistedSecretEnv(name: string, value: string): boolean {
-	return (
-		SECRET_ENV_PATTERNS.test(name) ||
-		EXTRA_DAEMON_SECRET_ENV_NAME_RE.test(name) ||
-		EMBEDDED_URL_PASSWORD_RE.test(value)
-	);
-}
 
 /** Daemon-owned fds a `survive: "exec"` unit needs after an in-place re-exec. */
 export type StoredChildFds =
@@ -146,23 +124,6 @@ function serializeEnv(env: Record<string, string>): string {
 	return JSON.stringify(sorted);
 }
 
-function partitionPersistedEnv(
-	env: Record<string, string>,
-	existingRedacted?: readonly string[],
-): { persistedEnv: Record<string, string>; redactedEnvKeys: string[] } {
-	const persistedEnv: Record<string, string> = {};
-	const redacted = new Set<string>(existingRedacted);
-	for (const name of Object.keys(env).sort()) {
-		const value = env[name];
-		if (isPersistedSecretEnv(name, value)) {
-			redacted.add(name);
-		} else {
-			persistedEnv[name] = value;
-		}
-	}
-	return { persistedEnv, redactedEnvKeys: [...redacted].sort() };
-}
-
 type StoredProcRow = Omit<ProcSpec, "env"> & { redactedEnvKeys?: unknown };
 
 function decodeRow(row: UnitRow, env: Record<string, string> | undefined): StoredUnit {
@@ -224,6 +185,11 @@ export class DaemonStore {
 	#db: Database;
 	/** Last serialized row per unit; an unchanged row is not rewritten. */
 	readonly #written = new Map<string, string>();
+	/** Memoized env redaction/hash per immutable `proc.env` object reference. */
+	readonly #partitionedEnvs = new WeakMap<
+		Record<string, string>,
+		{ existingKey: string; envText: string; hash: string; redactedEnvKeys: string[] }
+	>();
 
 	private constructor(dbPath: string, db: Database) {
 		this.#path = dbPath;
@@ -241,6 +207,7 @@ export class DaemonStore {
 		db.run("PRAGMA synchronous = NORMAL");
 		db.run("PRAGMA busy_timeout = 2000");
 		db.run("PRAGMA foreign_keys = ON");
+		db.run("PRAGMA secure_delete = ON");
 		migrate(db);
 		try {
 			fs.chmodSync(dbPath, 0o600);
@@ -267,10 +234,24 @@ export class DaemonStore {
 		let envText: string | undefined;
 		if (unit.proc) {
 			const { env, ...rest } = unit.proc;
-			const { persistedEnv, redactedEnvKeys } = partitionPersistedEnv(env, unit.redactedEnvKeys);
-			envText = serializeEnv(persistedEnv);
-			hash = new Bun.CryptoHasher("sha256").update(envText).digest("hex");
-			proc = JSON.stringify(redactedEnvKeys.length > 0 ? { ...rest, redactedEnvKeys } : rest);
+			const existingKey = unit.redactedEnvKeys?.join("\0") ?? "";
+			let cached = this.#partitionedEnvs.get(env);
+			if (!cached || cached.existingKey !== existingKey) {
+				const { persistedEnv, redactedEnvKeys } = partitionPersistedEnv(env, unit.redactedEnvKeys);
+				const serializedEnv = serializeEnv(persistedEnv);
+				cached = {
+					existingKey,
+					envText: serializedEnv,
+					hash: new Bun.CryptoHasher("sha256").update(serializedEnv).digest("hex"),
+					redactedEnvKeys,
+				};
+				this.#partitionedEnvs.set(env, cached);
+			}
+			envText = cached.envText;
+			hash = cached.hash;
+			proc = JSON.stringify(
+				cached.redactedEnvKeys.length > 0 ? { ...rest, redactedEnvKeys: cached.redactedEnvKeys } : rest,
+			);
 		}
 		const values = {
 			$id: unit.id,
