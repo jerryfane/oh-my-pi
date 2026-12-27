@@ -141,10 +141,14 @@ function promptSourceContainsRule(source: string | null | undefined, ruleContent
 	return promptBlocksContain(splitComparablePromptBlocks(source), splitComparablePromptBlocks(ruleContent));
 }
 
-function dedupeAlwaysApplyRules(
-	alwaysApplyRules: AlwaysApplyRule[] | undefined,
+/**
+ * Remove always-apply rules whose content is already contiguously present in
+ * another prompt source (custom/append prompt, context files, etc.).
+ */
+export function dedupeAlwaysApplyRules<T extends { content: string }>(
+	alwaysApplyRules: readonly T[] | undefined,
 	promptSources: Array<string | null | undefined>,
-): AlwaysApplyRule[] {
+): T[] {
 	if (!alwaysApplyRules || alwaysApplyRules.length === 0) return [];
 
 	return alwaysApplyRules.filter(

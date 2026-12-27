@@ -3,6 +3,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Rule } from "../../src/capability/rule";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
 import { handleRpcCancelSubagent, handleRpcSteerSubagent } from "../../src/modes/rpc/rpc-mode";
@@ -11,7 +12,7 @@ import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import { isLocalAgentSession } from "../../src/session/agent-session-handle";
 import { CostGate } from "../../src/session/cost-gate";
-import { isAgyUsageLimitFailure, resolveAgySubagentConfig } from "../../src/task/agy-cli-runner";
+import { buildAgyPrompt, isAgyUsageLimitFailure, resolveAgySubagentConfig } from "../../src/task/agy-cli-runner";
 import {
 	type ExecutorOptions,
 	runSubagentFollowUpTurn,
@@ -3441,4 +3442,206 @@ exit 0
 			),
 		).toBe(false);
 	});
+
+	it("includes project contextFiles and always-on/conditional rules in buildAgyPrompt in native order while excluding AGENTS.md and agy-native .agents/rules", async () => {
+		const root = await makeTempDir("agy-prompt-ctx-");
+		const repoDir = path.join(root, "repo");
+		const subDir = path.join(repoDir, "pkg");
+		await fs.mkdir(path.join(repoDir, ".git"), { recursive: true });
+		await fs.mkdir(path.join(repoDir, ".agents", "rules"), { recursive: true });
+		await fs.mkdir(path.join(repoDir, ".omp", "rules"), { recursive: true });
+		await fs.mkdir(path.join(root, ".agents", "rules"), { recursive: true });
+		await fs.mkdir(subDir, { recursive: true });
+
+		const makeRule = (overrides: Partial<Rule> & Pick<Rule, "name" | "path" | "content">): Rule => ({
+			_source: { provider: "omp", providerName: "OMP", path: overrides.path, level: "project" },
+			...overrides,
+		});
+
+		const options: ExecutorOptions = {
+			cwd: subDir,
+			agent: makeAgent({ name: "task", systemPrompt: "You are a worker." }),
+			task: "Quote the version line.",
+			index: 0,
+			id: "Ctx-1",
+			settings: Settings.isolated({ "ttsr.disabledRules": ["disabled-rule"] }),
+			contextFiles: [
+				{ path: path.join(repoDir, "AGENTS.md"), content: "REPO_AGENTS_SHOULD_BE_DROPPED", depth: 1 },
+				{
+					path: path.join(root, ".omp", "agent", "AGENTS.md"),
+					content: "GLOBAL_AGENTS_SHOULD_BE_DROPPED",
+					depth: 3,
+				},
+				{ path: path.join(repoDir, "GEMINI.md"), content: "REPO_GEMINI_SHOULD_BE_DROPPED", depth: 1 },
+				{
+					path: path.join(subDir, "LOCAL_TEAM.md"),
+					content: "LOCAL_TEAM_RULE_DEPTH_0\n```ts\nconst unclosed = 1;",
+					depth: 0,
+				},
+				{
+					path: path.join(repoDir, "GITMOOT.md"),
+					content: "# Gitmoot team rules\n\n**Version 1.0 · 2026-12-26**",
+					depth: 1,
+				},
+			],
+			rules: [
+				makeRule({
+					name: "omp-always",
+					path: path.join(repoDir, ".omp", "rules", "omp-always.md"),
+					content: "OMP_ALWAYS_ON_RULE_TEXT",
+					alwaysApply: true,
+				}),
+				makeRule({
+					name: "stopword-rule",
+					path: path.join(repoDir, ".omp", "rules", "stopword.md"),
+					content: "STOPWORD_CONDITIONAL_RULE_TEXT",
+					condition: ["FORBIDDEN_API"],
+				}),
+				makeRule({
+					name: "agy-native-rule",
+					path: path.join(repoDir, ".agents", "rules", "agy-native.md"),
+					content: "AGY_NATIVE_RULE_SHOULD_NOT_DUPLICATE",
+					alwaysApply: true,
+				}),
+				makeRule({
+					name: "above-git-root-rule",
+					path: path.join(root, ".agents", "rules", "above-root.md"),
+					content: "ABOVE_GIT_ROOT_RULE_SHOULD_INCLUDE",
+					alwaysApply: true,
+				}),
+				makeRule({
+					name: "other-agent-rule",
+					path: path.join(repoDir, ".omp", "rules", "other-agent.md"),
+					content: "OTHER_AGENT_RULE_SHOULD_SKIP",
+					alwaysApply: true,
+					agents: ["reviewer"],
+				}),
+				makeRule({
+					name: "disabled-rule",
+					path: path.join(repoDir, ".omp", "rules", "disabled.md"),
+					content: "DISABLED_RULE_SHOULD_SKIP",
+					alwaysApply: true,
+				}),
+				makeRule({
+					name: "domain-only",
+					path: path.join(repoDir, ".omp", "rules", "domain.md"),
+					content: "DOMAIN_ONLY_RULE_SHOULD_SKIP",
+					description: "Only on demand",
+				}),
+			],
+		};
+
+		const promptText = buildAgyPrompt(options, "Quote the version line.", true);
+
+		// Included: always-on rule, conditional stop-word rule, above-git-root rule, and non-AGENTS context files.
+		expect(promptText).toContain("<generic-rules>");
+		expect(promptText).toContain("OMP_ALWAYS_ON_RULE_TEXT");
+		expect(promptText).toContain("STOPWORD_CONDITIONAL_RULE_TEXT");
+		expect(promptText).toContain("ABOVE_GIT_ROOT_RULE_SHOULD_INCLUDE");
+		expect(promptText).toContain("<repo-rules>");
+		expect(promptText).toContain("MUST follow these context files for all tasks:");
+		expect(promptText).toContain("**Version 1.0 · 2026-12-26**");
+		expect(promptText).toContain("LOCAL_TEAM_RULE_DEPTH_0");
+		// Unclosed code fence in LOCAL_TEAM.md must be closed before </file>.
+		expect(promptText).toContain("const unclosed = 1;\n```\n</file>");
+
+		// Native helper order: <generic-rules> before <repo-rules>, and farther context file (depth 1) before closer (depth 0).
+		expect(promptText.indexOf("<generic-rules>")).toBeLessThan(promptText.indexOf("<repo-rules>"));
+		expect(promptText.indexOf("GITMOOT.md")).toBeLessThan(promptText.indexOf("LOCAL_TEAM.md"));
+
+		// Excluded: AGENTS.md, repo GEMINI.md, agy-native .agents/rules inside git root, other-agent, disabled, domain-only.
+		expect(promptText).not.toContain("REPO_AGENTS_SHOULD_BE_DROPPED");
+		expect(promptText).not.toContain("GLOBAL_AGENTS_SHOULD_BE_DROPPED");
+		expect(promptText).not.toContain("REPO_GEMINI_SHOULD_BE_DROPPED");
+		expect(promptText).not.toContain("AGY_NATIVE_RULE_SHOULD_NOT_DUPLICATE");
+		expect(promptText).not.toContain("OTHER_AGENT_RULE_SHOULD_SKIP");
+		expect(promptText).not.toContain("DISABLED_RULE_SHOULD_SKIP");
+		expect(promptText).not.toContain("DOMAIN_ONLY_RULE_SHOULD_SKIP");
+
+		// Multi-step follow-up steps (includeHeader=false) do not repeat context/rules.
+		const step2 = buildAgyPrompt(options, "Second step.", false);
+		expect(step2).toBe("Second step.");
+	});
+
+	it("delivers contextFiles and rules to agy over stdin and spills oversized context to a file without silent truncation", async () => {
+		const root = await makeTempDir("agy-prompt-overflow-");
+		const repoDir = path.join(root, "repo");
+		const artifactsDir = path.join(root, "artifacts");
+		await fs.mkdir(path.join(repoDir, ".git"), { recursive: true });
+		await fs.mkdir(artifactsDir, { recursive: true });
+
+		const capturedPromptPath = path.join(root, "captured-prompt.txt");
+		const fakeAgy = await createFakeAgyBinary(
+			root,
+			`${READ_FIRST_STDIN_PROMPT_SNIPPET}
+const received = await readFirstPrompt();
+await Bun.write(${JSON.stringify(capturedPromptPath)}, received);
+console.log(JSON.stringify({ event: "init", conversation_id: "conv-ctx", init: { model: "gemini-4-neon-medium" } }));
+console.log(JSON.stringify({ event: "result", result: { conversation_id: "conv-ctx", status: "SUCCESS", response: "OK" } }));
+`,
+		);
+
+		const settings = makeSettings(fakeAgy, { task: "gemini-4-neon-medium" });
+		const bigBody = `START_MARKER\n${"x".repeat(40 * 1024)}\nEND_MARKER_UNTRUNCATED`;
+
+		// 1) Normal-sized context file is delivered inline over stdin.
+		const inlineRes = await runSubprocess({
+			cwd: repoDir,
+			agent: makeAgent({ name: "task" }),
+			task: "Return OK",
+			index: 0,
+			id: "Inline-1",
+			settings,
+			artifactsDir,
+			contextFiles: [
+				{ path: path.join(repoDir, "GITMOOT.md"), content: "**Version 1.0 · 2026-12-26**", depth: 0 },
+				{ path: path.join(repoDir, "AGENTS.md"), content: "NEVER_SEND_AGENTS_MD", depth: 0 },
+			],
+			rules: [
+				{
+					name: "cond-rule",
+					path: path.join(repoDir, ".omp", "rules", "cond.md"),
+					content: "ALWAYS_ENFORCE_STOPWORD_TEXT",
+					condition: ["BAD_CALL"],
+					_source: {
+						provider: "omp",
+						providerName: "OMP",
+						path: path.join(repoDir, ".omp", "rules", "cond.md"),
+						level: "project",
+					},
+				},
+			],
+		});
+		expect(inlineRes.exitCode).toBe(0);
+		const inlineCaptured = await fs.readFile(capturedPromptPath, "utf8");
+		expect(inlineCaptured).toContain("**Version 1.0 · 2026-12-26**");
+		expect(inlineCaptured).toContain("ALWAYS_ENFORCE_STOPWORD_TEXT");
+		expect(inlineCaptured).not.toContain("NEVER_SEND_AGENTS_MD");
+
+		// 2) Oversized context (>32 KiB) spills in full to a file and tells agy to read it first (never silently truncated).
+		const spillRes = await runSubprocess({
+			cwd: repoDir,
+			agent: makeAgent({ name: "task" }),
+			task: "Return OK",
+			index: 1,
+			id: "Spill-1",
+			settings,
+			artifactsDir,
+			contextFiles: [{ path: path.join(repoDir, "LENSCALE.md"), content: bigBody, depth: 0 }],
+			rules: [],
+		});
+		expect(spillRes.exitCode).toBe(0);
+		const spillCaptured = await fs.readFile(capturedPromptPath, "utf8");
+		expect(spillCaptured).toContain("<project_context_file path=");
+		expect(spillCaptured).toContain("MUST read");
+		expect(spillCaptured).not.toContain("END_MARKER_UNTRUNCATED");
+
+		const match = /<project_context_file path="([^"]+)">/.exec(spillCaptured);
+		expect(match).not.toBeNull();
+		const spilledContent = await fs.readFile(match![1]!, "utf8");
+		expect(spilledContent).toContain("START_MARKER");
+		expect(spilledContent).toContain("END_MARKER_UNTRUNCATED");
+		expect(spilledContent).toContain("<repo-rules>");
+		expect(spilledContent).toContain(path.join(repoDir, "LENSCALE.md"));
+	}, 30_000);
 });

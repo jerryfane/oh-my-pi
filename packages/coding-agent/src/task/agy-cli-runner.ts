@@ -11,6 +11,7 @@
 import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import {
@@ -20,10 +21,14 @@ import {
 	type Model,
 	matchesUsageLimitText,
 } from "@oh-my-pi/pi-ai";
-import { $env, $which, isRecord, logger, ptree } from "@oh-my-pi/pi-utils";
+import { $env, $which, isRecord, logger, prompt, ptree } from "@oh-my-pi/pi-utils";
+import { loadCapability } from "../capability";
+import { BUILTIN_DEFAULTS_PROVIDER_ID, type Rule, ruleAppliesToAgent, ruleCapability } from "../capability/rule";
+import { disabledRuleNames } from "../capability/rule-buckets";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { Settings } from "../config/settings";
+import { cfgTtsr } from "../export/ttsr-settings";
 import { IrcBus } from "../irc/bus";
 import type { IrcMessage } from "../irc/irc-types";
 import {
@@ -53,6 +58,12 @@ import type { ServingModel } from "../session/retry-fallback-chains";
 import { CURRENT_SESSION_VERSION, type UsageStatistics } from "../session/session-entries";
 import { cfgSessionMaxCost } from "../session/settings";
 import { renderTranscriptMessages, type TranscriptViewOptions } from "../session/transcript-view";
+import {
+	dedupeAlwaysApplyRules,
+	dedupeContainedContextFiles,
+	loadProjectContextFiles,
+	withoutAgentsMd,
+} from "../system-prompt";
 import { isMainThread } from "../thread/identity";
 import { registerLocalBridgedHandle } from "../thread/session-directory";
 import { buildOutputValidator, summarizeValidationFailure } from "../tools/output-schema-validator";
@@ -479,7 +490,270 @@ export function resolveAgySubagentConfig(options: ExecutorOptions): AgySubagentC
 	return { binary, model };
 }
 
-export function buildAgyPrompt(options: ExecutorOptions, stepPrompt: string, includeHeader: boolean): string {
+/**
+ * Maximum UTF-8 byte size for inline `<generic-rules>` + `<repo-rules>` inside
+ * an `agy` subagent prompt before spilling the full untruncated content to a
+ * file the helper is instructed to read first.
+ */
+export const AGY_PROMPT_CONTEXT_INLINE_LIMIT_BYTES = 32 * 1024;
+
+type AgyContextFileEntry = NonNullable<ExecutorOptions["contextFiles"]>[number];
+
+export interface BuildAgyPromptOptions {
+	/** Resolved working directory for the helper (`worktree ?? cwd`). */
+	cwd?: string;
+	/** Pre-discovered/merged context files overriding `options.contextFiles`. */
+	contextFiles?: readonly AgyContextFileEntry[];
+	/** Pre-discovered rules overriding `options.rules`. */
+	rules?: readonly Rule[];
+	/** Override the inline context+rules byte limit (primarily for testing). */
+	inlineLimitBytes?: number;
+	/** Home directory override (primarily for testing). */
+	homeDir?: string;
+	/** Collects any temporary overflow file created outside `artifactsDir` so callers can clean it up. */
+	onOverflowTempFile?: (filePath: string) => void;
+}
+
+const AGY_NATIVE_RULE_SUBDIRS = [
+	path.join(".agents", "rules"),
+	path.join(".agent", "rules"),
+	path.join("_agents", "rules"),
+	path.join("_agent", "rules"),
+] as const;
+
+function canonicalPath(filePath: string): string {
+	const resolved = path.resolve(filePath);
+	try {
+		return fsSync.realpathSync(resolved);
+	} catch {
+		return resolved;
+	}
+}
+
+function isPathWithinDir(filePath: string, dirPath: string): boolean {
+	const rel = path.relative(dirPath, filePath);
+	return rel === "" || (!rel.startsWith(`..${path.sep}`) && rel !== ".." && !path.isAbsolute(rel));
+}
+
+/**
+ * Walk from `runCwd` up to the enclosing git repository root (inclusive) —
+ * matching `agy`'s own hierarchical rule discovery scope — and return the
+ * directories whose files `agy` already loads automatically.
+ */
+function resolveAgyNativeDiscoveryScope(
+	runCwd: string,
+	homeDir: string,
+): {
+	walkDirs: string[];
+	nativeRuleRoots: string[];
+	globalAgentsMdCanonical: string;
+	geminiDirCanonical: string;
+} {
+	const start = canonicalPath(runCwd);
+	const walkDirs: string[] = [];
+	let cursor = start;
+	while (true) {
+		walkDirs.push(cursor);
+		if (fsSync.existsSync(path.join(cursor, ".git"))) break;
+		const parent = path.dirname(cursor);
+		if (parent === cursor) break;
+		cursor = parent;
+	}
+	// If no `.git` ancestor was found, `agy` only scopes to `runCwd` itself.
+	const scopedDirs =
+		walkDirs.length > 0 && fsSync.existsSync(path.join(walkDirs[walkDirs.length - 1]!, ".git")) ? walkDirs : [start];
+
+	const geminiDirCanonical = canonicalPath(path.join(homeDir, ".gemini"));
+	const nativeRuleRoots = [
+		...scopedDirs.flatMap(dir => AGY_NATIVE_RULE_SUBDIRS.map(sub => canonicalPath(path.join(dir, sub)))),
+		canonicalPath(path.join(geminiDirCanonical, "config")),
+	];
+	const globalAgentsMdCanonical = canonicalPath(path.join(geminiDirCanonical, "AGENTS.md"));
+	return { walkDirs: scopedDirs, nativeRuleRoots, globalAgentsMdCanonical, geminiDirCanonical };
+}
+
+function isRuleTtsrConditional(rule: Rule): boolean {
+	return Boolean(
+		(rule.condition && rule.condition.length > 0) ||
+		(rule.astCondition && rule.astCondition.length > 0) ||
+		rule.question !== undefined,
+	);
+}
+
+function selectAgyContextFiles(
+	rawFiles: readonly AgyContextFileEntry[],
+	scope: ReturnType<typeof resolveAgyNativeDiscoveryScope>,
+): Array<{ path: string; content: string; depth?: number }> {
+	// Native subagents set `excludeAgentsMd: true`, dropping every `AGENTS.md` (including machine-wide).
+	const withoutAgents = withoutAgentsMd([...rawFiles]);
+	const filtered = withoutAgents.filter(file => {
+		const canon = canonicalPath(file.path);
+		if (canon === scope.globalAgentsMdCanonical) return false;
+		if (scope.nativeRuleRoots.some(root => isPathWithinDir(canon, root))) return false;
+		// `agy` natively loads GEMINI.md along the cwd..gitRoot walk and under ~/.gemini/.
+		if (path.basename(file.path).toLowerCase() === "gemini.md") {
+			const dir = path.dirname(canon);
+			if (scope.walkDirs.includes(dir) || isPathWithinDir(canon, scope.geminiDirCanonical)) return false;
+		}
+		return true;
+	});
+	// Exact same depth-descending sort & paragraph-containment dedupe as native `system-prompt.ts`.
+	return dedupeContainedContextFiles(filtered).map(file => ({
+		...file,
+		content: prompt.format(prompt.closeCodeFence(file.content)),
+	}));
+}
+
+function selectAgyRules(
+	rawRules: readonly Rule[],
+	params: {
+		agentName: string;
+		settings?: Settings;
+		scope: ReturnType<typeof resolveAgyNativeDiscoveryScope>;
+		promptSources: Array<string | null | undefined>;
+	},
+): Rule[] {
+	const ttsrSettings = params.settings ? cfgTtsr.get(params.settings) : undefined;
+	const includeBuiltin = ttsrSettings?.builtinRules !== false;
+	const disabled = disabledRuleNames(ttsrSettings?.disabledRules);
+	const seenPaths = new Set<string>();
+	const candidates: Rule[] = [];
+
+	for (const rule of rawRules) {
+		if (disabled.has(rule.name)) continue;
+		if (!includeBuiltin && rule._source?.provider === BUILTIN_DEFAULTS_PROVIDER_ID) continue;
+		if (!ruleAppliesToAgent(rule, params.agentName)) continue;
+
+		const hasTtsrCondition = isRuleTtsrConditional(rule);
+		// Always-on rules plus TTSR/conditional stop-word rules (which cannot interrupt `agy` mid-stream,
+		// so their text is passed as a normal rule).
+		if (rule.alwaysApply !== true && !hasTtsrCondition) continue;
+
+		const content = rule.content?.trim();
+		if (!content) continue;
+
+		const canon = rule.path ? canonicalPath(rule.path) : undefined;
+		if (canon) {
+			if (canon === params.scope.globalAgentsMdCanonical) continue;
+			// Skip non-TTSR rules `agy` already discovers from `.agents/rules` in this folder's scope or `~/.gemini/config`.
+			if (!hasTtsrCondition && params.scope.nativeRuleRoots.some(root => isPathWithinDir(canon, root))) continue;
+			if (seenPaths.has(canon)) continue;
+			seenPaths.add(canon);
+		}
+		candidates.push(rule);
+	}
+
+	return dedupeAlwaysApplyRules(candidates, params.promptSources);
+}
+
+function renderAgyRulesAndContextBlock(
+	rules: readonly Rule[],
+	contextFiles: readonly { path: string; content: string }[],
+): string {
+	const blocks: string[] = [];
+	// Exact same order and XML form as native helpers (`system-prompt.md` -> `project-prompt.md`).
+	if (rules.length > 0) {
+		const renderedRules = rules.map(rule => prompt.format(prompt.closeCodeFence(rule.content.trim()))).join("\n\n");
+		blocks.push(`<generic-rules>\n${renderedRules}\n</generic-rules>`);
+	}
+	if (contextFiles.length > 0) {
+		const renderedFiles = contextFiles.map(file => `<file path="${file.path}">\n${file.content}\n</file>`).join("\n");
+		blocks.push(`<repo-rules>\nMUST follow these context files for all tasks:\n${renderedFiles}\n</repo-rules>`);
+	}
+	return blocks.join("\n\n");
+}
+
+function writeAgyContextOverflowFile(
+	options: ExecutorOptions,
+	content: string,
+	onOverflowTempFile?: (filePath: string) => void,
+): string {
+	const safeId = options.id.replace(/[^A-Za-z0-9_.-]/g, "_") || "subagent";
+	if (options.artifactsDir) {
+		fsSync.mkdirSync(options.artifactsDir, { recursive: true });
+		const filePath = path.join(options.artifactsDir, `${safeId}-context.md`);
+		fsSync.writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
+		return filePath;
+	}
+	const filePath = path.join(os.tmpdir(), `omp-agy-context-${safeId}-${crypto.randomBytes(6).toString("hex")}.md`);
+	fsSync.writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
+	onOverflowTempFile?.(filePath);
+	return filePath;
+}
+
+async function resolveAgyContextAndRulesForRun(
+	options: ExecutorOptions,
+	runCwd: string,
+): Promise<{ contextFiles: AgyContextFileEntry[]; rules: Rule[] }> {
+	const isWorktree = options.worktree !== undefined;
+	const runCwdResolved = path.resolve(runCwd);
+	const parentCwdResolved = path.resolve(options.cwd);
+	const cwdChanged = runCwdResolved !== parentCwdResolved;
+
+	let contextFiles: AgyContextFileEntry[];
+	if (options.contextFiles !== undefined) {
+		contextFiles = [...options.contextFiles];
+		if (!options.noContextFiles && cwdChanged) {
+			const ownFiles = await loadProjectContextFiles({ cwd: runCwd }).catch(() => []);
+			// Drop context files belonging to the parent cwd so the helper sees its own folder's files
+			// (while retaining any user-level / external entries not under parentCwd).
+			const retainedParent = contextFiles.filter(f => !isPathWithinDir(path.resolve(f.path), parentCwdResolved));
+			contextFiles = [...retainedParent, ...ownFiles];
+		} else if (!options.noContextFiles && !isWorktree && options.additionalDirectories?.length) {
+			const extraRoots = options.additionalDirectories.filter(d => path.resolve(d) !== runCwdResolved);
+			if (extraRoots.length > 0) {
+				const extra = await Promise.all(
+					extraRoots.map(root => loadProjectContextFiles({ cwd: root }).catch(() => [])),
+				);
+				contextFiles = [...contextFiles, ...extra.flat()];
+			}
+		}
+	} else if (options.noContextFiles) {
+		contextFiles = [];
+	} else {
+		const primary = await loadProjectContextFiles({ cwd: runCwd }).catch(() => []);
+		if (!isWorktree && options.additionalDirectories?.length) {
+			const extraRoots = options.additionalDirectories.filter(d => path.resolve(d) !== runCwdResolved);
+			const extra = await Promise.all(
+				extraRoots.map(root => loadProjectContextFiles({ cwd: root }).catch(() => [])),
+			);
+			contextFiles = [...primary, ...extra.flat()];
+		} else {
+			contextFiles = primary;
+		}
+	}
+
+	let rules: Rule[];
+	if (options.rules !== undefined && !cwdChanged) {
+		rules = [...options.rules];
+	} else {
+		const discovered = await loadCapability<Rule>(ruleCapability.id, { cwd: runCwd })
+			.then(res => res.items)
+			.catch(() => []);
+		if (options.rules !== undefined && cwdChanged) {
+			const discoveredNames = new Set(discovered.map(r => r.name));
+			const discoveredPaths = new Set(discovered.map(r => (r.path ? canonicalPath(r.path) : r.name)));
+			const retained = options.rules.filter(r => {
+				if (r.path && isPathWithinDir(path.resolve(r.path), parentCwdResolved)) return false;
+				if (discoveredNames.has(r.name)) return false;
+				if (r.path && discoveredPaths.has(canonicalPath(r.path))) return false;
+				return true;
+			});
+			rules = [...retained, ...discovered];
+		} else {
+			rules = discovered;
+		}
+	}
+
+	return { contextFiles, rules };
+}
+
+export function buildAgyPrompt(
+	options: ExecutorOptions,
+	stepPrompt: string,
+	includeHeader: boolean,
+	promptOptions?: BuildAgyPromptOptions,
+): string {
 	const sections: string[] = [];
 	if (includeHeader) {
 		sections.push(
@@ -493,6 +767,44 @@ export function buildAgyPrompt(options: ExecutorOptions, stepPrompt: string, inc
 		if (agentSystemPrompt) {
 			sections.push(`<agent_role>\n${agentSystemPrompt}\n</agent_role>`);
 		}
+
+		const runCwd = promptOptions?.cwd ?? options.worktree ?? options.cwd;
+		const homeDir = promptOptions?.homeDir ?? os.homedir();
+		const scope = resolveAgyNativeDiscoveryScope(runCwd, homeDir);
+		const rawContextFiles = promptOptions?.contextFiles ?? options.contextFiles ?? [];
+		const rawRules = promptOptions?.rules ?? options.rules ?? [];
+
+		const selectedContextFiles = selectAgyContextFiles(rawContextFiles, scope);
+		const selectedRules = selectAgyRules(rawRules, {
+			agentName: options.agent.name,
+			settings: options.settings,
+			scope,
+			promptSources: [agentSystemPrompt, options.context, ...selectedContextFiles.map(f => f.content)],
+		});
+
+		const rulesAndContext = renderAgyRulesAndContextBlock(selectedRules, selectedContextFiles);
+		if (rulesAndContext) {
+			const limitBytes = promptOptions?.inlineLimitBytes ?? AGY_PROMPT_CONTEXT_INLINE_LIMIT_BYTES;
+			const byteLength = Buffer.byteLength(rulesAndContext, "utf8");
+			if (byteLength > limitBytes) {
+				const overflowPath = writeAgyContextOverflowFile(
+					options,
+					rulesAndContext,
+					promptOptions?.onOverflowTempFile,
+				);
+				sections.push(
+					[
+						`<project_context_file path="${overflowPath}">`,
+						`Project rules and context files (${byteLength} bytes) exceeded the inline prompt limit and were written in full without truncation to: ${overflowPath}`,
+						`You MUST read ${overflowPath} in full BEFORE starting the task and follow every rule and context file in it.`,
+						"</project_context_file>",
+					].join("\n"),
+				);
+			} else {
+				sections.push(rulesAndContext);
+			}
+		}
+
 		if (options.context?.trim()) {
 			sections.push(`<shared_context>\n${options.context.trim()}\n</shared_context>`);
 		}
@@ -4208,12 +4520,19 @@ export async function runAgySubagent(
 			);
 			progressReporter.schedule(true);
 
+			const overflowTempFiles: string[] = [];
 			try {
 				const { jsonSchemaStr, jsonPromptInstruction } = prepareOutputSchema(outputSchema);
+				const resolvedPromptContext = await resolveAgyContextAndRulesForRun(options, runCwd);
 				const stepPrompts = options.steps && options.steps.length > 0 ? options.steps : [task];
 				const preparedSteps = stepPrompts.map((stepPrompt, i) => {
 					const isFinalStep = i === stepPrompts.length - 1;
-					const basePrompt = buildAgyPrompt(options, stepPrompt, i === 0);
+					const basePrompt = buildAgyPrompt(options, stepPrompt, i === 0, {
+						cwd: runCwd,
+						contextFiles: resolvedPromptContext.contextFiles,
+						rules: resolvedPromptContext.rules,
+						onOverflowTempFile: filePath => overflowTempFiles.push(filePath),
+					});
 					return {
 						transcriptPrompt: stepPrompt,
 						promptText:
@@ -4251,6 +4570,9 @@ export async function runAgySubagent(
 			} finally {
 				progressReporter.clearTimer();
 				combinedAbort.dispose();
+				for (const tempFile of overflowTempFiles) {
+					await fs.unlink(tempFile).catch(() => {});
+				}
 			}
 
 			const { lastOutcome, runtimeExceeded, finalStepUnrecordedText, finalStepResidualUsage, finalStepDurationMs } =

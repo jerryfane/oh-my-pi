@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Delegated `agy` CLI subagents now receive project context files (such as `GITMOOT.md` / `LENSCALE.md`) and always-on/conditional rules in the same order and XML form as native subagents, excluding `AGENTS.md` and rules `agy` already loads from `.agents/rules`, and spilling oversized context/rules to a file without silent truncation.
 - Supervised daemon services and MCP endpoints no longer write secret environment variable values or password-bearing URLs into `daemon.db`; full values stay in daemon RAM for normal restarts, while post-crash restarts with omitted secrets refuse cleanly and name the missing variables instead of starting half-configured.
 - Pre-compaction archive splits now immediately close the previous session `ColdStore` spill file instead of keeping deleted `.omp-cold-*` files open until process exit, while preserving lossless read-back for externally retained messages across moves and branch forks.
 
