@@ -2232,7 +2232,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// A secret can straddle two chunks, so a redacted run shows only its sanitized result.
 		const liveOutput = sanitizeOutput ? undefined : this.session.getClientBridge?.()?.openToolOutput?.(toolCallId);
 
-		if (!pty && !bridgeTerminalAvailable && virtualCwd === undefined && invokedCommand === undefined) {
+		if (!pty && virtualCwd === undefined && invokedCommand === undefined) {
 			const offload = resolveBashOffload({
 				command,
 				cwd: commandCwd,

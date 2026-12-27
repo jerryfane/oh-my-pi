@@ -52,6 +52,7 @@ import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import { CURRENT_SESSION_VERSION, type UsageStatistics } from "../session/session-entries";
 import { cfgSessionMaxCost } from "../session/settings";
+import { renderTranscriptMessages, type TranscriptViewOptions } from "../session/transcript-view";
 import { isMainThread } from "../thread/identity";
 import { registerLocalBridgedHandle } from "../thread/session-directory";
 import { buildOutputValidator, summarizeValidationFailure } from "../tools/output-schema-validator";
@@ -3755,6 +3756,11 @@ class AgySessionHandle implements AgentSessionHandle {
 
 	getSessionStats(): SessionStats {
 		return this.#controller.getSessionStats();
+	}
+
+	async renderTranscript(options: TranscriptViewOptions): Promise<string | null> {
+		const transcript = this.messages;
+		return transcript.length > 0 ? renderTranscriptMessages(transcript, options).text : null;
 	}
 
 	getAdvisorStatusOverview(): AgentSessionAdvisorOverview {
