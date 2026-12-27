@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { classifyAgentType } from "@oh-my-pi/omp-stats/parser";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { MEMORY_RECALL_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
@@ -1101,5 +1101,89 @@ describe("SessionManager lossless pre-compaction archive split", () => {
 			}
 		}
 		expect(plannedCount).toBeGreaterThan(150);
+	});
+
+	it("immediately closes old ColdStore spill fds on archive split even when external holders retain archived messages, and reads archived fields back losslessly", async () => {
+		const openColdFdsFor = (dir: string): string[] => {
+			if (process.platform !== "linux") return [];
+			const found: string[] = [];
+			for (const fd of fs.readdirSync("/proc/self/fd")) {
+				try {
+					const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+					if (target.includes(dir) && target.includes(".omp-cold-")) {
+						found.push(`${fd}:${target}`);
+					}
+				} catch {
+					// fd closed concurrently
+				}
+			}
+			return found;
+		};
+
+		using dir = TempDir.createSync("omp-cold-release-");
+		const sessionDir = path.join(dir.path(), "sessions");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const mgr = SessionManager.create(dir.path(), sessionDir);
+		const retainedMessages: { message: ToolResultMessage; expectedText: string; expectedDetails: unknown }[] = [];
+
+		// Run two consecutive archive splits while retaining strong JS references to every
+		// archived ToolResultMessage (simulating TUI scrollback blocks).
+		for (let round = 1; round <= 2; round++) {
+			for (let i = 0; i < 6; i++) {
+				mgr.appendMessage({ role: "user", content: `round-${round}-q-${i}`, timestamp: Date.now() });
+				mgr.appendMessage(createAssistant(`round-${round}-a-${i}`, 0.01, 10, 10));
+				const expectedText = `round-${round}-payload-${i}-` + "Z".repeat(8_192);
+				const expectedDetails = { round, i, blob: "D".repeat(4_096) };
+				const toolMsg: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: `call-${round}-${i}`,
+					toolName: "bash",
+					content: [{ type: "text", text: expectedText }],
+					details: expectedDetails,
+					isError: false,
+					timestamp: Date.now(),
+				};
+				mgr.appendMessage(toolMsg);
+				retainedMessages.push({ message: toolMsg, expectedText, expectedDetails });
+			}
+			const keptId = mgr.appendMessage({
+				role: "user",
+				content: `round-${round}-kept`,
+				timestamp: Date.now(),
+			});
+			mgr.appendMessage(createAssistant(`round-${round}-kept-a`, 0.01, 10, 10));
+			// Compaction triggers #stowColdEntries(), spilling pre-compaction messages into ColdStore.
+			mgr.appendCompaction(`summary-${round}`, undefined, keptId, 50_000);
+			await mgr.flush();
+
+			const fdsBeforeSplit = openColdFdsFor(sessionDir);
+			if (process.platform === "linux") {
+				expect(fdsBeforeSplit.length).toBe(1);
+			}
+
+			const seg = await mgr.archiveCompactedHistory({ minBytes: 1 });
+			expect(seg).not.toBeNull();
+
+			if (process.platform === "linux") {
+				const fdsAfterSplit = openColdFdsFor(sessionDir);
+				// The old pre-split ColdStore fd must be closed immediately (never pinned by retainedMessages).
+				for (const oldFd of fdsBeforeSplit) {
+					expect(fdsAfterSplit).not.toContain(oldFd);
+				}
+				expect(fdsAfterSplit.length).toBeLessThanOrEqual(1);
+			}
+		}
+
+		// Every externally-retained archived message must still read back byte-identical
+		// via lazy archive-backed loading even after its old ColdStore was closed.
+		for (const item of retainedMessages) {
+			expect(item.message.content).toEqual([{ type: "text", text: item.expectedText }]);
+			expect(item.message.details).toEqual(item.expectedDetails);
+		}
+
+		// Kept entries on the active session remain intact and readable.
+		const activeMessages = buildSessionContext(mgr.getEntries()).messages;
+		expect(activeMessages.length).toBeGreaterThan(0);
+		await mgr.close();
 	});
 });

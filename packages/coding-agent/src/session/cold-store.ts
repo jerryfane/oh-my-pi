@@ -91,6 +91,7 @@ export class ColdStore {
 	readonly #fd: number;
 	#size = 0;
 	#failed = false;
+	#closed = false;
 
 	private constructor(fd: number) {
 		this.#fd = fd;
@@ -120,8 +121,25 @@ export class ColdStore {
 			}
 		}
 		const store = new ColdStore(fd);
-		spillFiles.register(store, { fd, file: unlinked ? undefined : file });
+		spillFiles.register(store, { fd, file: unlinked ? undefined : file }, store);
 		return store;
+	}
+
+	/**
+	 * Close the underlying spill file descriptor immediately so the OS reclaims the
+	 * unlinked file's disk blocks without waiting for garbage collection. Callers
+	 * must detach or rebind every holder stowed in this store first.
+	 */
+	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#failed = true;
+		spillFiles.unregister(this);
+		try {
+			fs.closeSync(this.#fd);
+		} catch {
+			// Already closed.
+		}
 	}
 
 	/**
@@ -190,6 +208,9 @@ export class ColdStore {
 	}
 
 	#read(slot: Slot): unknown {
+		if (this.#closed) {
+			throw new Error(`Session cold store was already closed before reading field "${slot.key}"`);
+		}
 		const data = Buffer.allocUnsafe(slot.bytes);
 		let read = 0;
 		while (read < slot.bytes) {
@@ -199,6 +220,111 @@ export class ColdStore {
 			read += count;
 		}
 		return JSON.parse(data.toString("utf8"));
+	}
+
+	/** Internal read helper used by {@link detachColdStore} before closing this store. */
+	readSlot(slot: Slot): unknown {
+		return this.#read(slot);
+	}
+}
+
+/** Whether `holder` currently tracks any slot belonging to `store`. */
+export function hasColdSlots(holder: object, store: ColdStore): boolean {
+	const record = (holder as ColdHolder)[kCold];
+	return record !== undefined && record.slots.some(slot => slot.store === store);
+}
+
+/**
+ * Materialize any field on `holder` still stowed in `store` and remove all slot
+ * references to `store`, so `holder` no longer pins `store` or depends on its fd.
+ */
+export function detachColdStore(holder: object, store: ColdStore): void {
+	const record = (holder as ColdHolder)[kCold];
+	if (!record) return;
+	let remaining: Slot[] | undefined;
+	for (const slot of record.slots) {
+		if (slot.store !== store) {
+			remaining ??= [];
+			remaining.push(slot);
+			continue;
+		}
+		const desc = Object.getOwnPropertyDescriptor(holder, slot.key);
+		if (desc?.get) {
+			keep(holder, slot.key, store.readSlot(slot));
+		}
+	}
+	record.slots = remaining ?? [];
+	if (record.slots.length === 0 && record.settled.length === 0) {
+		delete (holder as ColdHolder)[kCold];
+	}
+}
+
+function readArchiveEntryField(archivePath: string, offset: number, bytes: number, key: string): unknown {
+	const fd = fs.openSync(archivePath, "r");
+	try {
+		const data = Buffer.allocUnsafe(bytes);
+		let read = 0;
+		while (read < bytes) {
+			const count = fs.readSync(fd, data, read, bytes - read, offset + read);
+			if (count === 0) {
+				throw new Error(`Archive segment ended ${bytes - read} bytes short while reading "${key}"`);
+			}
+			read += count;
+		}
+		const parsed = JSON.parse(data.toString("utf8")) as { message?: Record<string, unknown> } & Record<
+			string,
+			unknown
+		>;
+		if (parsed.message && typeof parsed.message === "object" && key in parsed.message) {
+			return parsed.message[key];
+		}
+		return parsed[key];
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/**
+ * Rebind any field on `holder` still stowed in `store` to read lazily on demand
+ * from the durable JSONL archive segment at `(offset, bytes)` (opening no persistent
+ * fd), and drop all slot references to `store` so `store` can be closed immediately.
+ */
+export function rebindColdStoreToArchive(
+	holder: object,
+	store: ColdStore,
+	archivePath: string,
+	offset: number,
+	bytes: number,
+): void {
+	const record = (holder as ColdHolder)[kCold];
+	if (!record) return;
+	let remaining: Slot[] | undefined;
+	for (const slot of record.slots) {
+		if (slot.store !== store) {
+			remaining ??= [];
+			remaining.push(slot);
+			continue;
+		}
+		const desc = Object.getOwnPropertyDescriptor(holder, slot.key);
+		if (desc?.get) {
+			const key = slot.key;
+			Object.defineProperty(holder, key, {
+				get(this: object) {
+					const loaded = readArchiveEntryField(archivePath, offset, bytes, key);
+					if (transientReads === 0) keep(this, key, loaded);
+					return loaded;
+				},
+				set(this: object, next: unknown) {
+					keep(this, key, next);
+				},
+				enumerable: desc.enumerable,
+				configurable: true,
+			});
+		}
+	}
+	record.slots = remaining ?? [];
+	if (record.slots.length === 0 && record.settled.length === 0) {
+		delete (holder as ColdHolder)[kCold];
 	}
 }
 

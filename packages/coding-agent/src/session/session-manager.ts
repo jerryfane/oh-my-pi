@@ -45,7 +45,7 @@ import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
-import { ColdStore, readColdTransiently } from "./cold-store";
+import { ColdStore, detachColdStore, hasColdSlots, readColdTransiently, rebindColdStoreToArchive } from "./cold-store";
 import type { CompactionMethod } from "./compaction";
 import {
 	type BashExecutionMessage,
@@ -5741,15 +5741,29 @@ export class SessionManager {
 			const archiveHeaderLine = this.#lineFor(archiveHeader);
 			const lineFor = (entry: SessionEntry): string => this.#lineFor(entry);
 			const archivedEntries = plan.archivedEntries;
+			const coldBeforeArchive = this.#cold ?? undefined;
+			const archivedColdRefs: { message: object; offset: number; bytes: number }[] = [];
+			const lineByteLength = (line: SessionLine): number =>
+				typeof line === "string" ? Buffer.byteLength(line, "utf8") : line.byteLength;
 
 			await fs.promises.mkdir(archiveDir, { recursive: true });
 			const tempArchivePath = path.join(archiveDir, `.${path.basename(archivePath)}.${Bun.randomUUIDv7()}.tmp`);
 			try {
 				function* archiveLines(): Generator<SessionLine, void, void> {
+					let byteOffset = 0;
+					byteOffset += lineByteLength(archiveTitleLine);
 					yield archiveTitleLine;
+					byteOffset += lineByteLength(archiveHeaderLine);
 					yield archiveHeaderLine;
 					for (let index = 0; index < archivedEntries.length; index++) {
-						yield readColdTransiently(() => lineFor(archivedEntries[index]));
+						const entry = archivedEntries[index];
+						const line = readColdTransiently(() => lineFor(entry));
+						const bytes = lineByteLength(line);
+						if (coldBeforeArchive && entry.type === "message" && hasColdSlots(entry.message, coldBeforeArchive)) {
+							archivedColdRefs.push({ message: entry.message, offset: byteOffset, bytes });
+						}
+						byteOffset += bytes;
+						yield line;
 					}
 				}
 				await writeLinesToFile(tempArchivePath, archiveLines());
@@ -5891,8 +5905,27 @@ export class SessionManager {
 
 			this.#archiveRetryDelayMs = 0;
 			this.#archiveRetryAfter = 0;
-			// Drop the old ColdStore so its unlinked multi-hundred-MB spill file is freed.
+			// Rebind archived entries to the durable archive segment, detach any remaining
+			// entries (kept tail or pre-clone originals) from the old ColdStore, and close
+			// its fd immediately so the OS reclaims the unlinked spill file without waiting for GC.
+			const oldCold = this.#cold;
 			this.#cold = undefined;
+			if (oldCold && oldCold === coldBeforeArchive) {
+				for (const ref of archivedColdRefs) {
+					rebindColdStoreToArchive(ref.message, oldCold, archivePath, ref.offset, ref.bytes);
+				}
+				for (const entry of snapshotEntriesRef) {
+					if (entry.type === "message" && hasColdSlots(entry.message, oldCold)) {
+						detachColdStore(entry.message, oldCold);
+					}
+				}
+				for (const entry of this.#entries) {
+					if (entry.type === "message" && hasColdSlots(entry.message, oldCold)) {
+						detachColdStore(entry.message, oldCold);
+					}
+				}
+				oldCold.close();
+			}
 			this.#stowColdEntries();
 			logger.info("Archived pre-compaction session history", {
 				sessionFile,
