@@ -9,7 +9,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { isPersistedSecretEnv, partitionPersistedEnv } from "./env-redaction";
+import { partitionPersistedEnv } from "./env-redaction";
 import {
 	type DaemonCompletionEvent,
 	type ProcSpec,
@@ -18,8 +18,6 @@ import {
 	type UnitScope,
 	type UnitSnapshot,
 } from "./protocol";
-
-export { isPersistedSecretEnv, partitionPersistedEnv };
 
 const SCHEMA_VERSION = 1;
 

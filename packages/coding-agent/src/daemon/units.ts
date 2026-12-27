@@ -645,7 +645,10 @@ export class UnitTable {
 			throw new Error(`Service ${request.key} already exists`);
 		}
 		if (entry && !isTerminal(entry.snapshot.state) && entry.snapshot.state !== "stopping" && !request.replace) {
-			// Adopt the live unit.
+			// Adopt the live unit; hand fresh params to module units (e.g. MCP after a redacted re-exec).
+			if (entry.moduleRuntime?.unit?.refresh && request.params !== undefined) {
+				entry.moduleRuntime.unit.refresh(request.params);
+			}
 		} else {
 			const creation = this.#create(connection, request, entry);
 			this.#starting.set(id, creation);
@@ -1850,12 +1853,6 @@ export class UnitTable {
 		runtime.stopRequested = false;
 		runtime.stopReason = undefined;
 		runtime.terminalSettled = undefined;
-		if (entry.redactedEnvKeys && entry.redactedEnvKeys.length > 0) {
-			const reason = this.#formatMissingRedactedEnvReason(entry.redactedEnvKeys);
-			await this.#appendUnitLogLine(entry, `\n[${reason}]\n`);
-			await this.#settleProc(entry, launch, undefined, reason);
-			return;
-		}
 		const snapshot = entry.snapshot;
 		snapshot.generation = crypto.randomUUID();
 		snapshot.state = proc.ready ? "starting" : "running";
@@ -2570,6 +2567,38 @@ export class UnitTable {
 			if (await this.#adoptExec(entry, stored.childFds, pid)) return;
 		}
 		if (survive === "exec" && this.#resumed && stored.snapshot.state === "restarting") {
+			if (entry.redactedEnvKeys && entry.redactedEnvKeys.length > 0) {
+				const reason = this.#formatMissingRedactedEnvReason(entry.redactedEnvKeys);
+				const exitDetail = entry.snapshot.exitReason
+					? entry.snapshot.exitReason
+					: entry.snapshot.exitCode !== undefined
+						? `exited with code ${entry.snapshot.exitCode}`
+						: undefined;
+				entry.snapshot.state = "failed";
+				entry.snapshot.pids = [];
+				entry.snapshot.exitedAt = Date.now();
+				entry.snapshot.exitReason = exitDetail ? `${exitDetail}; ${reason}` : reason;
+				entry.snapshot.readyPending = undefined;
+				entry.snapshot.idleAt = undefined;
+				entry.pidStartedAt = undefined;
+				entry.childFds = undefined;
+				runtime.stopRequested = true;
+				await this.#appendUnitLogLine(
+					entry,
+					`\n[service exited${entry.snapshot.exitCode === undefined ? "" : ` with code ${entry.snapshot.exitCode}`}; ${reason}]\n`,
+				);
+				const owner = stored.owner;
+				if (owner && entry.completion.capable && entry.pendingCompletions.length === 0) {
+					entry.pendingCompletions.push({
+						ev: "completed",
+						completionId: crypto.randomUUID(),
+						owner,
+						unit: copySnapshot(entry.snapshot),
+					});
+				}
+				this.#persist(entry);
+				return;
+			}
 			// prepareReexec held this pending restart across the exec.
 			this.#persist(entry);
 			void this.#relaunch(entry).catch(error =>

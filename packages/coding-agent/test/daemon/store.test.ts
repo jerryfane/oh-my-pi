@@ -8,8 +8,8 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isPersistedSecretEnv } from "../../src/daemon/env-redaction";
 import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
-import * as daemonStore from "../../src/daemon/store";
 import { readStoredUnits } from "../../src/daemon/store";
 import { MCP_MODULE_KIND } from "../../src/mcp/host/contract";
 import { type DaemonConn, pidAlive, rejection, shProc, TestDaemon, until } from "../fixtures/daemon-proc-harness";
@@ -135,36 +135,43 @@ describe.skipIf(process.platform === "win32")("daemon store", () => {
 			["API_KEYS", "k1,k2"],
 			["AWS_CREDENTIALS", "blob"],
 			["GH_PAT", "pat-123"],
-			["NEUTRAL_VAR", "sk-ant-api03-1234567890abcdef1234567890"],
+			["NEUTRAL_VAR", "sk-ant-api03-1234567890abcdef1234567890abcdef1234"],
 			["REPO_URL", "https://ghp_1234567890abcdef1234567890abcdef1234@github.com/org/repo"],
+			["CURL_OPTS", "-xhttp://user:hunter2@proxy:8080"],
+			["NUMBERED_URL", "1https://user:hunter2@h"],
 		];
 		for (const [name, value] of secretCases) {
-			expect(daemonStore.isPersistedSecretEnv(name, value)).toBe(true);
+			expect(isPersistedSecretEnv(name, value)).toBe(true);
 		}
 		const nonSecretCases: [string, string][] = [
-			["PATH", "/usr/bin:/bin"],
+			["PATH", "/usr/bin:/bin:/home/u/task-runner/bin:/home/u/.npm_global/bin"],
 			["HOME", "/root"],
 			["PORT", "8080"],
 			["NODE_ENV", "production"],
 			["ALPHA", "1"],
+			["TZ", "Asia/Tokyo"],
 			["REDIS_URL", "redis://127.0.0.1:6379/0"],
 			["CUSTOM_URL", "https://example.test/path"],
-			["WORK_DIR", "/tmp/work"],
+			["COMPASS_DIR", "/tmp/compass"],
 			["SSH_AUTH_SOCK", "/run/user/1000/ssh-agent.sock"],
 			["SSH_ASKPASS", "/usr/bin/ssh-askpass"],
+			["SSH_ASKPASS_REQUIRE", "never"],
 			["GIT_ASKPASS", "/usr/bin/git-askpass"],
+			["VSCODE_GIT_ASKPASS_NODE", "/usr/share/code/code"],
+			["VSCODE_GIT_ASKPASS_MAIN", "/usr/share/code/askpass.js"],
 			["GPG_KEY", "ABCDEF0123456789"],
 			["PASSENGER_ROOT", "/opt/passenger"],
-			["PWD", "/workspace"],
+			["PWD", "/home/u/desk-app"],
 			["OLDPWD", "/tmp"],
 		];
 		for (const [name, value] of nonSecretCases) {
-			expect(daemonStore.isPersistedSecretEnv(name, value)).toBe(false);
+			expect(isPersistedSecretEnv(name, value)).toBe(false);
 		}
 
-		// Linear-time guard: long unbroken string must not suffer quadratic regex backtracking.
+		// Linear-time guard: long unbroken strings and repeated "a://" must stay fast.
 		const t0 = performance.now();
-		expect(daemonStore.isPersistedSecretEnv("LONG_PLAIN_VAR", "a".repeat(120_000))).toBe(false);
+		expect(isPersistedSecretEnv("LONG_PLAIN_VAR", "a".repeat(120_000))).toBe(false);
+		expect(isPersistedSecretEnv("MANY_SCHEMES", "a://".repeat(4_000))).toBe(false);
 		expect(performance.now() - t0).toBeLessThan(200);
 
 		// Seeded property check across 256 boundary env names and values.
@@ -194,17 +201,13 @@ describe.skipIf(process.platform === "win32")("daemon store", () => {
 			const idx = nextRand() % 1000;
 			if (i % 3 === 0) {
 				const suf = secretSuffixes[nextRand() % secretSuffixes.length]!;
-				expect(daemonStore.isPersistedSecretEnv(`${prefix}_${idx}${suf}`, `plain_${i}`)).toBe(true);
+				expect(isPersistedSecretEnv(`${prefix}_${idx}${suf}`, `plain_${i}`)).toBe(true);
 			} else if (i % 3 === 1) {
 				const suf = safeSuffixes[nextRand() % safeSuffixes.length]!;
-				expect(
-					daemonStore.isPersistedSecretEnv(`${prefix}_${idx}${suf}`, `https://user:pw_${idx}@host.test/db`),
-				).toBe(true);
+				expect(isPersistedSecretEnv(`${prefix}_${idx}${suf}`, `https://user:pw_${idx}@host.test/db`)).toBe(true);
 			} else {
 				const suf = safeSuffixes[nextRand() % safeSuffixes.length]!;
-				expect(daemonStore.isPersistedSecretEnv(`${prefix}_${idx}${suf}`, `https://host.test/path/${idx}`)).toBe(
-					false,
-				);
+				expect(isPersistedSecretEnv(`${prefix}_${idx}${suf}`, `https://host.test/path/${idx}`)).toBe(false);
 			}
 		}
 	});

@@ -18,7 +18,7 @@
  * state and stays up until the unit stops. A restarted upstream starts clean.
  */
 import { isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
-import { partitionPersistedEnv, redactUrlPassword } from "../../daemon/env-redaction";
+import { partitionPersistedEnv } from "../../daemon/env-redaction";
 import type { ChildSpawn, ManagedChild, ManagedChildState, ModuleTunnel, ModuleUnit } from "../../daemon/module";
 import { type MCPTransportKind, MCPTransportError, normalizeMCPTransportError } from "../errors";
 import {
@@ -475,7 +475,7 @@ export class McpEndpoint implements ModuleUnit {
 	readonly exited: Promise<{ exitCode?: number; reason?: string }>;
 
 	readonly #unitId: string;
-	readonly #spec: McpServerSpec;
+	#spec: McpServerSpec;
 	readonly #name: string;
 	readonly #store: McpStore;
 	readonly #upstreams: McpUpstreams;
@@ -484,7 +484,7 @@ export class McpEndpoint implements ModuleUnit {
 	readonly #changed: (unitId: string) => void;
 	readonly #identity: string;
 	readonly #publicIdentity: string;
-	readonly #redactedEnvKeys: readonly string[] | undefined;
+	#redactedEnvKeys: readonly string[] | undefined;
 	readonly #transport: MCPTransportKind;
 	readonly #exit = Promise.withResolvers<{ exitCode?: number; reason?: string }>();
 
@@ -606,21 +606,55 @@ export class McpEndpoint implements ModuleUnit {
 		this.#exit.resolve({ reason });
 	}
 
+	/** Restore the full spec in daemon RAM when a client re-opens a unit restored from a redacted snapshot. */
+	refresh(params: unknown): void {
+		if (!this.#redactedEnvKeys?.length) return;
+		if (!isRecord(params) || !isRecord(params.spec)) return;
+		const spec = params.spec;
+		if (spec.transport !== "stdio" || this.#spec.transport !== "stdio") return;
+		if (
+			typeof spec.command !== "string" ||
+			!Array.isArray(spec.args) ||
+			typeof spec.cwd !== "string" ||
+			!isRecord(spec.env) ||
+			!isRecord(spec.spawnEnv) ||
+			typeof spec.timeoutMs !== "number"
+		) {
+			return;
+		}
+		const env: Record<string, string> = {};
+		for (const [k, v] of Object.entries(spec.env)) {
+			if (typeof v !== "string") return;
+			env[k] = v;
+		}
+		const spawnEnv: Record<string, string> = {};
+		for (const [k, v] of Object.entries(spec.spawnEnv)) {
+			if (typeof v !== "string") return;
+			spawnEnv[k] = v;
+		}
+		this.#spec = {
+			...this.#spec,
+			command: spec.command,
+			args: spec.args.map(String),
+			cwd: spec.cwd,
+			env,
+			spawnEnv,
+			timeoutMs: spec.timeoutMs,
+		};
+		this.#redactedEnvKeys = undefined;
+	}
+
 	snapshot(): McpEndpointSnapshot {
-		let persistedSpec: McpServerSpec;
+		let persistedSpec: McpServerSpec = this.#spec;
 		const redacted = new Set<string>(this.#redactedEnvKeys);
 		if (this.#spec.transport === "stdio") {
 			const envPart = partitionPersistedEnv(this.#spec.env);
 			const spawnPart = partitionPersistedEnv(this.#spec.spawnEnv);
 			for (const k of envPart.redactedEnvKeys) redacted.add(k);
 			for (const k of spawnPart.redactedEnvKeys) redacted.add(k);
-			persistedSpec = { ...this.#spec, env: envPart.persistedEnv, spawnEnv: spawnPart.persistedEnv };
-		} else {
-			const headerPart = partitionPersistedEnv(this.#spec.headers);
-			for (const k of headerPart.redactedEnvKeys) redacted.add(k);
-			const urlPart = redactUrlPassword(this.#spec.url);
-			if (urlPart.redacted) redacted.add("url");
-			persistedSpec = { ...this.#spec, url: urlPart.url, headers: headerPart.persistedEnv };
+			if (envPart.redactedEnvKeys.length > 0 || spawnPart.redactedEnvKeys.length > 0) {
+				persistedSpec = { ...this.#spec, env: envPart.persistedEnv, spawnEnv: spawnPart.persistedEnv };
+			}
 		}
 		const redactedEnvKeys = [...redacted].sort();
 		const snapshot: McpEndpointSnapshot = {
@@ -628,9 +662,13 @@ export class McpEndpoint implements ModuleUnit {
 			era: this.era,
 			name: this.#name,
 			idleMs: this.#idleMs,
-			identity: this.#identity,
-			publicIdentity: this.#publicIdentity,
-			...(redactedEnvKeys.length > 0 ? { redactedEnvKeys } : {}),
+			...(redactedEnvKeys.length > 0
+				? {
+						identity: this.#identity,
+						publicIdentity: this.#publicIdentity,
+						redactedEnvKeys,
+					}
+				: {}),
 		};
 		const peer = this.#spec.transport === "stdio" ? this.#current?.peer.snapshot() : undefined;
 		if (peer) snapshot.peer = peer;
@@ -1332,6 +1370,14 @@ export class McpEndpoint implements ModuleUnit {
 	}
 
 	async #restart(): Promise<void> {
+		if (this.#redactedEnvKeys && this.#redactedEnvKeys.length > 0) {
+			// Do not kill a running upstream when restarting it would be refused for missing secrets.
+			logger.warn("Refusing MCP restart after daemon restart: redacted secret env unavailable", {
+				server: this.#name,
+				redactedEnvKeys: this.#redactedEnvKeys,
+			});
+			return;
+		}
 		this.#crashes = [];
 		this.#refuseUntil = 0;
 		this.#invalidate([DISCOVER_METHOD, ...LIST_METHODS]);
