@@ -46,16 +46,23 @@ export function disabledRuleNames(disabledRules: readonly string[] | undefined):
 	return disabled;
 }
 
+/** Whether a rule carries any TTSR trigger condition (`condition`, `astCondition`, or `question`). */
+export function isConditionalTtsrRule(rule: Pick<Rule, "condition" | "astCondition" | "question">): boolean {
+	return Boolean(
+		(rule.condition && rule.condition.length > 0) ||
+		(rule.astCondition && rule.astCondition.length > 0) ||
+		rule.question !== undefined,
+	);
+}
+
 /**
- * Filter and bucket rules, registering TTSR rules on `ttsrManager` as a side
- * effect. Disabled rules are dropped before any bucket assignment, so a
- * disabled rule is neither matched as TTSR nor surfaced via `rule://`.
+ * Apply the shared rule inclusion filters (disabled names, `builtinRules`, and
+ * `agents` scoping) in the canonical precedence order.
  */
-export function bucketRules(
+export function filterIncludedRules(
 	rules: readonly Rule[],
-	ttsrManager: TtsrManager,
-	options: BucketRulesOptions = {},
-): RuleBuckets {
+	options: Pick<BucketRulesOptions, "disabledRules" | "builtinRules" | "agentName"> = {},
+): Rule[] {
 	const includeBuiltin = options.builtinRules !== false;
 	const disabled = disabledRuleNames(options.disabledRules);
 
@@ -66,16 +73,27 @@ export function bucketRules(
 		if (!ruleAppliesToAgent(rule, options.agentName)) continue;
 		includedRules.push(rule);
 	}
+	return includedRules;
+}
+
+/**
+ * Filter and bucket rules, registering TTSR rules on `ttsrManager` as a side
+ * effect. Disabled rules are dropped before any bucket assignment, so a
+ * disabled rule is neither matched as TTSR nor surfaced via `rule://`.
+ */
+export function bucketRules(
+	rules: readonly Rule[],
+	ttsrManager: TtsrManager,
+	options: BucketRulesOptions = {},
+): RuleBuckets {
+	const includedRules = filterIncludedRules(rules, options);
 
 	const replacedTtsrNames = options.replaceTtsrRules ? ttsrManager.replaceRules(includedRules) : undefined;
 	const rulebookRules: Rule[] = [];
 	const alwaysApplyRules: Rule[] = [];
 
 	for (const rule of includedRules) {
-		const hasTtsrCondition =
-			(rule.condition && rule.condition.length > 0) ||
-			(rule.astCondition && rule.astCondition.length > 0) ||
-			rule.question !== undefined;
+		const hasTtsrCondition = isConditionalTtsrRule(rule);
 		const isTtsrRule = hasTtsrCondition ? (replacedTtsrNames?.has(rule.name) ?? ttsrManager.addRule(rule)) : false;
 		if (isTtsrRule) continue;
 		if (rule.alwaysApply === true) {
