@@ -6,6 +6,7 @@ import { classifyAgentType } from "@oh-my-pi/omp-stats/parser";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { MEMORY_RECALL_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { ARCHIVE_DIR, RESERVED_AGENT_IDS } from "@oh-my-pi/pi-coding-agent/session/artifacts-dir-entries";
+import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import { CONTEXT_NOTES_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/context-notes";
 import {
 	SESSION_EXIT_CUSTOM_TYPE,
@@ -1184,6 +1185,112 @@ describe("SessionManager lossless pre-compaction archive split", () => {
 		// Kept entries on the active session remain intact and readable.
 		const activeMessages = buildSessionContext(mgr.getEntries()).messages;
 		expect(activeMessages.length).toBeGreaterThan(0);
+		await mgr.close();
+	});
+
+	it("preserves lossless image and >500k text content, survives moveTo, detaches branched/cloned holders, and unlinks non-unlinked spill files on close()", async () => {
+		using dir = TempDir.createSync("omp-cold-edge-cases-");
+		const sessionDir = path.join(dir.path(), "sessions");
+		const movedDir = path.join(dir.path(), "moved-sessions");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		fs.mkdirSync(movedDir, { recursive: true });
+		const mgr = SessionManager.create(dir.path(), sessionDir);
+
+		const imageData = Buffer.alloc(6_000, 0x42).toString("base64");
+		const imageMsg: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "img-call",
+			toolName: "read",
+			content: [
+				{ type: "text", text: "image-result-" + "I".repeat(4_096) },
+				{ type: "image", data: imageData, mimeType: "image/png" },
+			],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		const hugeText = "H".repeat(520_000);
+		const hugeMsg: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "huge-call",
+			toolName: "bash",
+			content: [{ type: "text", text: hugeText }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		const plainText = "plain-survives-move-" + "M".repeat(8_192);
+		const plainMsg: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "plain-call",
+			toolName: "bash",
+			content: [{ type: "text", text: plainText }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+
+		const rootId = mgr.appendMessage({ role: "user", content: "start", timestamp: Date.now() });
+		mgr.appendMessage(createAssistant("a0", 0.01, 10, 10));
+		mgr.appendMessage(imageMsg);
+		mgr.appendMessage(hugeMsg);
+		mgr.appendMessage(plainMsg);
+
+		// Create a stowed side branch, clone the session, then drop the side branch via createBranchedSession.
+		mgr.branch(rootId);
+		const sideText = "side-branch-payload-" + "S".repeat(9_000);
+		const sideMsg: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "side-call",
+			toolName: "bash",
+			content: [{ type: "text", text: sideText }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		mgr.appendMessage(sideMsg);
+
+		// Return to main leaf, compact to stow all pre-compaction messages + side branch.
+		const mainLeaf = mgr.getEntries().find(e => e.type === "message" && e.message === plainMsg)!.id;
+		mgr.branch(mainLeaf);
+		const keptId = mgr.appendMessage({ role: "user", content: "kept", timestamp: Date.now() });
+		mgr.appendMessage(createAssistant("kept-a", 0.01, 10, 10));
+		mgr.appendCompaction("summary", undefined, keptId, 50_000);
+		await mgr.flush();
+
+		const cloned = mgr.cloneCurrentSession();
+		const branched = mgr.createBranchedSession(mgr.getLeafId()!);
+		expect(branched).toBeDefined();
+
+		// Now archive on the original manager: closes oldCold, rebinding lossless archived fields
+		// and materializing image/huge/side-branch holders automatically.
+		const seg = await mgr.archiveCompactedHistory({ minBytes: 1 });
+		expect(seg).not.toBeNull();
+
+		// Move session before reading plainMsg so dynamic archive path resolution is exercised.
+		await mgr.moveTo(dir.path(), movedDir);
+
+		// Image content must NOT have become a blob:sha256:... ref.
+		expect(imageMsg.content).toEqual([
+			{ type: "text", text: "image-result-" + "I".repeat(4_096) },
+			{ type: "image", data: imageData, mimeType: "image/png" },
+		]);
+		// Oversize >500k text must NOT have been truncated by persistence.
+		expect(hugeMsg.content).toEqual([{ type: "text", text: hugeText }]);
+		// Plain archived message must read cleanly after moveTo() without ENOENT.
+		expect(plainMsg.content).toEqual([{ type: "text", text: plainText }]);
+		// Side-branch message and cloned session entries must still read cleanly after oldCold.close().
+		expect(sideMsg.content).toEqual([{ type: "text", text: sideText }]);
+		expect(JSON.stringify(cloned.getEntries())).toContain(sideText);
+
+		// Non-unlinked spill file (simulated unlink failure, as on Windows) must be removed by close().
+		const winDir = path.join(dir.path(), "win-sim");
+		fs.mkdirSync(winDir, { recursive: true });
+		const unlinkSpy = spyOn(fs, "unlinkSync").mockImplementationOnce(() => {
+			throw new Error("EPERM simulated unlink-open failure");
+		});
+		const store = ColdStore.open(winDir)!;
+		unlinkSpy.mockRestore();
+		expect(fs.readdirSync(winDir).filter(name => name.startsWith(".omp-cold-")).length).toBe(1);
+		store.close();
+		expect(fs.readdirSync(winDir).filter(name => name.startsWith(".omp-cold-")).length).toBe(0);
+
 		await mgr.close();
 	});
 });

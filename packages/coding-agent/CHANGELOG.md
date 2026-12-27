@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Pre-compaction archive splits now immediately close the previous session `ColdStore` spill file instead of keeping deleted `.omp-cold-*` files open until process exit, while preserving lossless read-back for externally retained messages across moves and branch forks.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

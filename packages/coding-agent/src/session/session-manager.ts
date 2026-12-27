@@ -45,7 +45,7 @@ import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
-import { ColdStore, detachColdStore, hasColdSlots, readColdTransiently, rebindColdStoreToArchive } from "./cold-store";
+import { ColdStore, readColdTransiently } from "./cold-store";
 import type { CompactionMethod } from "./compaction";
 import {
 	type BashExecutionMessage,
@@ -5742,7 +5742,7 @@ export class SessionManager {
 			const lineFor = (entry: SessionEntry): string => this.#lineFor(entry);
 			const archivedEntries = plan.archivedEntries;
 			const coldBeforeArchive = this.#cold ?? undefined;
-			const archivedColdRefs: { message: object; offset: number; bytes: number }[] = [];
+			const archivedColdRefs: { message: object; offset: number; bytes: number; losslessKeys: Set<string> }[] = [];
 			const lineByteLength = (line: SessionLine): number =>
 				typeof line === "string" ? Buffer.byteLength(line, "utf8") : line.byteLength;
 
@@ -5759,8 +5759,9 @@ export class SessionManager {
 						const entry = archivedEntries[index];
 						const line = readColdTransiently(() => lineFor(entry));
 						const bytes = lineByteLength(line);
-						if (coldBeforeArchive && entry.type === "message" && hasColdSlots(entry.message, coldBeforeArchive)) {
-							archivedColdRefs.push({ message: entry.message, offset: byteOffset, bytes });
+						if (coldBeforeArchive && entry.type === "message" && coldBeforeArchive.hasSlots(entry.message)) {
+							const losslessKeys = coldBeforeArchive.losslessPersistedKeys(entry.message, line);
+							archivedColdRefs.push({ message: entry.message, offset: byteOffset, bytes, losslessKeys });
 						}
 						byteOffset += bytes;
 						yield line;
@@ -5905,24 +5906,30 @@ export class SessionManager {
 
 			this.#archiveRetryDelayMs = 0;
 			this.#archiveRetryAfter = 0;
-			// Rebind archived entries to the durable archive segment, detach any remaining
-			// entries (kept tail or pre-clone originals) from the old ColdStore, and close
-			// its fd immediately so the OS reclaims the unlinked spill file without waiting for GC.
+			// Rebind lossless archived fields to the durable archive segment (resolved dynamically
+			// across session moves), materialize any altered fields and remaining live holders inside
+			// oldCold.close(), and close the old spill file immediately without waiting for GC.
 			const oldCold = this.#cold;
 			this.#cold = undefined;
 			if (oldCold && oldCold === coldBeforeArchive) {
+				const resolveArchivePath = (): string => {
+					const currentFile = this.#sessionFile;
+					if (currentFile) {
+						const currentSeg = extractArchivedSegments(this.#entries).find(
+							s => s.part === part && s.archivedAt === archivedAt,
+						);
+						const resolved = resolveArchivedSegmentPath(currentFile, currentSeg ?? segment);
+						if (resolved) return resolved;
+					}
+					return archivePath;
+				};
 				for (const ref of archivedColdRefs) {
-					rebindColdStoreToArchive(ref.message, oldCold, archivePath, ref.offset, ref.bytes);
-				}
-				for (const entry of snapshotEntriesRef) {
-					if (entry.type === "message" && hasColdSlots(entry.message, oldCold)) {
-						detachColdStore(entry.message, oldCold);
-					}
-				}
-				for (const entry of this.#entries) {
-					if (entry.type === "message" && hasColdSlots(entry.message, oldCold)) {
-						detachColdStore(entry.message, oldCold);
-					}
+					oldCold.releaseHolder(ref.message, {
+						resolvePath: resolveArchivePath,
+						offset: ref.offset,
+						bytes: ref.bytes,
+						losslessKeys: ref.losslessKeys,
+					});
 				}
 				oldCold.close();
 			}
