@@ -47,6 +47,7 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 } from "../types";
+import { parseServiceTier } from "../types";
 import {
 	normalizeSystemPrompts,
 	normalizeToolCallId,
@@ -153,6 +154,7 @@ import {
 	resolveOpenAICompletionsOutputClamp,
 	resolveOpenAIOutputTokenParam,
 	resolveOpenAIRequestSetup,
+	scaleUsageCost,
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
 	withOpenAIPromptCacheBreakpoint,
@@ -1417,6 +1419,7 @@ const streamOpenAICompletionsOnce = (
 							toolCallPattern: callGrammar?.pattern ?? streamMarkupHealingPattern,
 							reasoning: streamMarkupHealingPattern !== undefined,
 							callsRun: callGrammar?.runs,
+							textCallLacksIntent: options?.textCallLacksIntent,
 							context,
 						})
 					: undefined;
@@ -1487,6 +1490,7 @@ const streamOpenAICompletionsOnce = (
 				!copilotAiu &&
 				output.stopReason !== "error" &&
 				output.stopReason !== "aborted";
+			let servedServiceTier: string | undefined;
 			const applyUsagePayload = (rawUsage: object): void => {
 				output.usage = parseChunkUsage(
 					rawUsage,
@@ -1590,6 +1594,12 @@ const streamOpenAICompletionsOnce = (
 					const upstreamProvider = (chunk as ProviderAttributedChatCompletionChunk).provider;
 					output.upstreamProvider =
 						typeof upstreamProvider === "string" && upstreamProvider.length > 0 ? upstreamProvider : undefined;
+				}
+
+				servedServiceTier = chunk.service_tier ?? servedServiceTier;
+				// A router answers with the id of the model it picked.
+				if (model.compat.modelRouter && chunk.model && chunk.model !== activeRequestParams?.model) {
+					output.upstreamModel ??= chunk.model;
 				}
 
 				if (chunk.usage) {
@@ -1947,6 +1957,14 @@ const streamOpenAICompletionsOnce = (
 					!awaitingCopilotUsage()
 				)
 					break;
+			}
+
+			// Usage and the tier echo can arrive in either order, so the label and the price settle together here.
+			if (model.provider === "fireworks-nexus" && activeRequestParams?.service_tier === "priority") {
+				output.serviceTier = servedServiceTier ? parseServiceTier(servedServiceTier) : "priority";
+				if (output.serviceTier === "priority") {
+					scaleUsageCost(output.usage, model.serviceTierCost?.priority ?? 1);
+				}
 			}
 
 			if (streamMarkupHealing) {
@@ -2349,6 +2367,8 @@ function buildParams(
 	if (initialCompat.supportsStore) {
 		params.store = false;
 	}
+
+	if (model.supportsDoses && options?.doses?.length) params.steering = options.doses;
 
 	// OpenAI proprietary reasoning models (o-series, gpt-5+) reject explicit
 	// sampling params with a 400 on every serving host (#5606).
