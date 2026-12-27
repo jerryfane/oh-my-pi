@@ -3,7 +3,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Rule } from "../../src/capability/rule";
+import { BUILTIN_DEFAULTS_PROVIDER_ID, type Rule } from "../../src/capability/rule";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
 import { handleRpcCancelSubagent, handleRpcSteerSubagent } from "../../src/modes/rpc/rpc-mode";
@@ -3498,6 +3498,18 @@ exit 0
 					condition: ["FORBIDDEN_API"],
 				}),
 				makeRule({
+					name: "builtin-cond-rule",
+					path: "builtin://go-rule.md",
+					content: "BUILTIN_CONDITIONAL_RULE_SHOULD_SKIP",
+					condition: ["go_pattern"],
+					_source: {
+						provider: BUILTIN_DEFAULTS_PROVIDER_ID,
+						providerName: "Builtin",
+						path: "builtin://go-rule.md",
+						level: "user",
+					},
+				}),
+				makeRule({
 					name: "agy-native-rule",
 					path: path.join(repoDir, ".agents", "rules", "agy-native.md"),
 					content: "AGY_NATIVE_RULE_SHOULD_NOT_DUPLICATE",
@@ -3557,6 +3569,19 @@ exit 0
 		expect(promptText).not.toContain("OTHER_AGENT_RULE_SHOULD_SKIP");
 		expect(promptText).not.toContain("DISABLED_RULE_SHOULD_SKIP");
 		expect(promptText).not.toContain("DOMAIN_ONLY_RULE_SHOULD_SKIP");
+		expect(promptText).not.toContain("BUILTIN_CONDITIONAL_RULE_SHOULD_SKIP");
+
+		// When ttsr.enabled=false, conditional stop-word rules are omitted while always-on rules remain.
+		const ttsrOffPrompt = buildAgyPrompt(
+			{
+				...options,
+				settings: Settings.isolated({ "ttsr.enabled": false, "ttsr.disabledRules": ["disabled-rule"] }),
+			},
+			"Quote the version line.",
+			true,
+		);
+		expect(ttsrOffPrompt).toContain("OMP_ALWAYS_ON_RULE_TEXT");
+		expect(ttsrOffPrompt).not.toContain("STOPWORD_CONDITIONAL_RULE_TEXT");
 
 		// Multi-step follow-up steps (includeHeader=false) do not repeat context/rules.
 		const step2 = buildAgyPrompt(options, "Second step.", false);
@@ -3618,7 +3643,9 @@ console.log(JSON.stringify({ event: "result", result: { conversation_id: "conv-c
 		expect(inlineCaptured).toContain("ALWAYS_ENFORCE_STOPWORD_TEXT");
 		expect(inlineCaptured).not.toContain("NEVER_SEND_AGENTS_MD");
 
-		// 2) Oversized context (>32 KiB) spills in full to a file and tells agy to read it first (never silently truncated).
+		// 2) Oversized context (>32 KiB) spills in full to artifactsDir/agy-context/<id>.md (never clobbering flat <id>-context.md agent outputs).
+		const siblingOutputPath = path.join(artifactsDir, "Spill-1-context.md");
+		await fs.writeFile(siblingOutputPath, "SIBLING_AGENT_OUTPUT_INTACT", "utf8");
 		const spillRes = await runSubprocess({
 			cwd: repoDir,
 			agent: makeAgent({ name: "task" }),
@@ -3631,6 +3658,7 @@ console.log(JSON.stringify({ event: "result", result: { conversation_id: "conv-c
 			rules: [],
 		});
 		expect(spillRes.exitCode).toBe(0);
+		expect(await fs.readFile(siblingOutputPath, "utf8")).toBe("SIBLING_AGENT_OUTPUT_INTACT");
 		const spillCaptured = await fs.readFile(capturedPromptPath, "utf8");
 		expect(spillCaptured).toContain("<project_context_file path=");
 		expect(spillCaptured).toContain("MUST read");
@@ -3638,10 +3666,46 @@ console.log(JSON.stringify({ event: "result", result: { conversation_id: "conv-c
 
 		const match = /<project_context_file path="([^"]+)">/.exec(spillCaptured);
 		expect(match).not.toBeNull();
+		expect(match![1]).toBe(path.join(artifactsDir, "agy-context", "Spill-1.md"));
 		const spilledContent = await fs.readFile(match![1]!, "utf8");
 		expect(spilledContent).toContain("START_MARKER");
 		expect(spilledContent).toContain("END_MARKER_UNTRUNCATED");
 		expect(spilledContent).toContain("<repo-rules>");
 		expect(spilledContent).toContain(path.join(repoDir, "LENSCALE.md"));
+
+		// 3) Isolated worktree run launched from a repo subdirectory preserves subdirectory context files and rules.
+		const subPkgDir = path.join(repoDir, "pkg");
+		const worktreeDir = path.join(root, "worktree");
+		await fs.mkdir(subPkgDir, { recursive: true });
+		await fs.mkdir(path.join(worktreeDir, ".git"), { recursive: true });
+		const wtRes = await runSubprocess({
+			cwd: subPkgDir,
+			worktree: worktreeDir,
+			agent: makeAgent({ name: "task" }),
+			task: "Return OK",
+			index: 2,
+			id: "Worktree-1",
+			settings,
+			artifactsDir,
+			contextFiles: [{ path: path.join(subPkgDir, "SUBPKG_TEAM.md"), content: "SUBPKG_CONTEXT_KEPT", depth: 0 }],
+			rules: [
+				{
+					name: "subpkg-always",
+					path: path.join(subPkgDir, ".omp", "rules", "subpkg.md"),
+					content: "SUBPKG_RULE_KEPT",
+					alwaysApply: true,
+					_source: {
+						provider: "omp",
+						providerName: "OMP",
+						path: path.join(subPkgDir, ".omp", "rules", "subpkg.md"),
+						level: "project",
+					},
+				},
+			],
+		});
+		expect(wtRes.exitCode).toBe(0);
+		const wtCaptured = await fs.readFile(capturedPromptPath, "utf8");
+		expect(wtCaptured).toContain("SUBPKG_CONTEXT_KEPT");
+		expect(wtCaptured).toContain("SUBPKG_RULE_KEPT");
 	}, 30_000);
 });
