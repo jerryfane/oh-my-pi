@@ -498,6 +498,7 @@ it.each([
 							assistantEntry: first,
 							assistantEntryIndex: 1,
 							callTokens: 20,
+							callStubTokens: 2,
 							resultTokens: 100,
 						},
 						"trimmed",
