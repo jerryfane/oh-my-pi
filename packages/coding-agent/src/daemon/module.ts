@@ -116,6 +116,8 @@ export interface ModuleUnit {
 	busy(): boolean;
 	/** A client attached. `channel` selects a sub-stream when the unit has several. */
 	attach(tunnel: ModuleTunnel, channel: string | undefined): void | Promise<void>;
+	/** A client re-opened this live unit with fresh params (e.g. restoring redacted env after re-exec). */
+	refresh?(params: unknown): void;
 	/** A lease was released or its connection closed. */
 	released?(client: ModuleClient): void;
 	/** Save state before an `onIdle: "flush-stop"` stop or a daemon replacement. */

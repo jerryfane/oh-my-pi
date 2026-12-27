@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Supervised daemon services and MCP endpoints no longer write secret environment variable values or password-bearing URLs into `daemon.db`; full values stay in daemon RAM for normal restarts, while post-crash restarts with omitted secrets refuse cleanly and name the missing variables instead of starting half-configured.
 - Pre-compaction archive splits now immediately close the previous session `ColdStore` spill file instead of keeping deleted `.omp-cold-*` files open until process exit, while preserving lossless read-back for externally retained messages across moves and branch forks.
 
 ## [19.8.14] - 2026-12-24

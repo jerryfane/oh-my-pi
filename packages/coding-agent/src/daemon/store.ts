@@ -1,13 +1,15 @@
 /**
  * Persistent state of the daemon: one sqlite database (WAL) under the daemon
  * dir. Rows are written on unit state transitions only, never per output
- * chunk. Launch environments (often the whole client env) are stored once per
- * distinct content in `envs` and referenced by hash.
+ * chunk. Launch environments are stored once per distinct non-secret content in
+ * `envs` and referenced by hash; secret-named or password-bearing values stay
+ * in daemon memory only and only their variable names are recorded on the unit.
  */
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
+import { partitionPersistedEnv } from "./env-redaction";
 import {
 	type DaemonCompletionEvent,
 	type ProcSpec,
@@ -39,6 +41,8 @@ export interface StoredUnit {
 	label: string;
 	policy: UnitPolicy;
 	proc?: ProcSpec;
+	/** Sorted env variable names whose secret values were omitted when persisting to `daemon.db`. */
+	redactedEnvKeys?: readonly string[];
 	snapshot: UnitSnapshot;
 	pid?: number;
 	/** `Process.startTime()` of `pid`; guards re-adoption against pid reuse. */
@@ -118,8 +122,21 @@ function serializeEnv(env: Record<string, string>): string {
 	return JSON.stringify(sorted);
 }
 
+type StoredProcRow = Omit<ProcSpec, "env"> & { redactedEnvKeys?: unknown };
+
 function decodeRow(row: UnitRow, env: Record<string, string> | undefined): StoredUnit {
-	const procBase = row.proc === null ? undefined : (JSON.parse(row.proc) as Omit<ProcSpec, "env">);
+	let proc: ProcSpec | undefined;
+	let redactedEnvKeys: string[] | undefined;
+	if (row.proc !== null) {
+		const { redactedEnvKeys: rawRedacted, ...procBase } = JSON.parse(row.proc) as StoredProcRow;
+		proc = { ...procBase, env: env ?? {} };
+		if (Array.isArray(rawRedacted)) {
+			const valid = [
+				...new Set(rawRedacted.filter((key): key is string => typeof key === "string" && key.length > 0)),
+			].sort();
+			if (valid.length > 0) redactedEnvKeys = valid;
+		}
+	}
 	return {
 		id: row.id,
 		kind: row.kind,
@@ -127,7 +144,8 @@ function decodeRow(row: UnitRow, env: Record<string, string> | undefined): Store
 		key: row.key,
 		label: row.label,
 		policy: JSON.parse(row.policy) as UnitPolicy,
-		proc: procBase ? { ...procBase, env: env ?? {} } : undefined,
+		proc,
+		redactedEnvKeys,
 		snapshot: JSON.parse(row.snapshot) as UnitSnapshot,
 		pid: row.pid ?? undefined,
 		pidStartedAt: row.pid_started_at ?? undefined,
@@ -165,6 +183,11 @@ export class DaemonStore {
 	#db: Database;
 	/** Last serialized row per unit; an unchanged row is not rewritten. */
 	readonly #written = new Map<string, string>();
+	/** Memoized env redaction/hash per immutable `proc.env` object reference. */
+	readonly #partitionedEnvs = new WeakMap<
+		Record<string, string>,
+		{ existingKey: string; envText: string; hash: string; redactedEnvKeys: string[] }
+	>();
 
 	private constructor(dbPath: string, db: Database) {
 		this.#path = dbPath;
@@ -182,6 +205,7 @@ export class DaemonStore {
 		db.run("PRAGMA synchronous = NORMAL");
 		db.run("PRAGMA busy_timeout = 2000");
 		db.run("PRAGMA foreign_keys = ON");
+		db.run("PRAGMA secure_delete = ON");
 		migrate(db);
 		try {
 			fs.chmodSync(dbPath, 0o600);
@@ -208,9 +232,24 @@ export class DaemonStore {
 		let envText: string | undefined;
 		if (unit.proc) {
 			const { env, ...rest } = unit.proc;
-			envText = serializeEnv(env);
-			hash = new Bun.CryptoHasher("sha256").update(envText).digest("hex");
-			proc = JSON.stringify(rest);
+			const existingKey = unit.redactedEnvKeys?.join("\0") ?? "";
+			let cached = this.#partitionedEnvs.get(env);
+			if (!cached || cached.existingKey !== existingKey) {
+				const { persistedEnv, redactedEnvKeys } = partitionPersistedEnv(env, unit.redactedEnvKeys);
+				const serializedEnv = serializeEnv(persistedEnv);
+				cached = {
+					existingKey,
+					envText: serializedEnv,
+					hash: new Bun.CryptoHasher("sha256").update(serializedEnv).digest("hex"),
+					redactedEnvKeys,
+				};
+				this.#partitionedEnvs.set(env, cached);
+			}
+			envText = cached.envText;
+			hash = cached.hash;
+			proc = JSON.stringify(
+				cached.redactedEnvKeys.length > 0 ? { ...rest, redactedEnvKeys: cached.redactedEnvKeys } : rest,
+			);
 		}
 		const values = {
 			$id: unit.id,
