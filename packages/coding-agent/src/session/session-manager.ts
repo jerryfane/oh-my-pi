@@ -5741,15 +5741,30 @@ export class SessionManager {
 			const archiveHeaderLine = this.#lineFor(archiveHeader);
 			const lineFor = (entry: SessionEntry): string => this.#lineFor(entry);
 			const archivedEntries = plan.archivedEntries;
+			const coldBeforeArchive = this.#cold ?? undefined;
+			const archivedColdRefs: { message: object; offset: number; bytes: number; losslessKeys: Set<string> }[] = [];
+			const lineByteLength = (line: SessionLine): number =>
+				typeof line === "string" ? Buffer.byteLength(line, "utf8") : line.byteLength;
 
 			await fs.promises.mkdir(archiveDir, { recursive: true });
 			const tempArchivePath = path.join(archiveDir, `.${path.basename(archivePath)}.${Bun.randomUUIDv7()}.tmp`);
 			try {
 				function* archiveLines(): Generator<SessionLine, void, void> {
+					let byteOffset = 0;
+					byteOffset += lineByteLength(archiveTitleLine);
 					yield archiveTitleLine;
+					byteOffset += lineByteLength(archiveHeaderLine);
 					yield archiveHeaderLine;
 					for (let index = 0; index < archivedEntries.length; index++) {
-						yield readColdTransiently(() => lineFor(archivedEntries[index]));
+						const entry = archivedEntries[index];
+						const line = readColdTransiently(() => lineFor(entry));
+						const bytes = lineByteLength(line);
+						if (coldBeforeArchive && entry.type === "message" && coldBeforeArchive.hasSlots(entry.message)) {
+							const losslessKeys = coldBeforeArchive.losslessPersistedKeys(entry.message, line);
+							archivedColdRefs.push({ message: entry.message, offset: byteOffset, bytes, losslessKeys });
+						}
+						byteOffset += bytes;
+						yield line;
 					}
 				}
 				await writeLinesToFile(tempArchivePath, archiveLines());
@@ -5891,8 +5906,33 @@ export class SessionManager {
 
 			this.#archiveRetryDelayMs = 0;
 			this.#archiveRetryAfter = 0;
-			// Drop the old ColdStore so its unlinked multi-hundred-MB spill file is freed.
+			// Rebind lossless archived fields to the durable archive segment (resolved dynamically
+			// across session moves), materialize any altered fields and remaining live holders inside
+			// oldCold.close(), and close the old spill file immediately without waiting for GC.
+			const oldCold = this.#cold;
 			this.#cold = undefined;
+			if (oldCold && oldCold === coldBeforeArchive) {
+				const resolveArchivePath = (): string => {
+					const currentFile = this.#sessionFile;
+					if (currentFile) {
+						const currentSeg = extractArchivedSegments(this.#entries).find(
+							s => s.part === part && s.archivedAt === archivedAt,
+						);
+						const resolved = resolveArchivedSegmentPath(currentFile, currentSeg ?? segment);
+						if (resolved) return resolved;
+					}
+					return archivePath;
+				};
+				for (const ref of archivedColdRefs) {
+					oldCold.releaseHolder(ref.message, {
+						resolvePath: resolveArchivePath,
+						offset: ref.offset,
+						bytes: ref.bytes,
+						losslessKeys: ref.losslessKeys,
+					});
+				}
+				oldCold.close();
+			}
 			this.#stowColdEntries();
 			logger.info("Archived pre-compaction session history", {
 				sessionFile,
