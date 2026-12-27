@@ -38,6 +38,7 @@ import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { getBundledAgent } from "../task/agents";
+import { isCompletionProbeEnabled } from "../task/completion-probe";
 import { type ExecutorOptions, normalizeModelPatterns, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
 import { AgentOutputManager } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
@@ -179,6 +180,10 @@ interface VibeTurn extends WorkerTurnOrigin {
 	toolCount: number;
 	/** The run returned but the worker still streams a continuation; `vibe_send` queues instead of steering. */
 	settling?: boolean;
+	/** Latest completion self-estimate (0–100) of this turn; see `AgentProgress.completionPercent`. */
+	completionPercent?: number;
+	/** Stage line from the same probe reply as {@link completionPercent}. */
+	stage?: string;
 }
 
 interface VibeRecord {
@@ -774,6 +779,8 @@ export class VibeSessionRegistry {
 			queued: record.queue.length,
 			turnStartedAt: record.turn?.startedAt,
 			turnMessage: record.turn ? firstLine(record.turn.message, 80) : undefined,
+			completionPercent: record.turn?.completionPercent,
+			stage: record.turn?.stage ? firstLine(record.turn.stage, 80) : undefined,
 			currentTool: record.live?.currentTool,
 			currentToolArgs: record.live?.currentToolArgs ? firstLine(record.live.currentToolArgs, 60) : undefined,
 			lastIntent: record.live?.lastIntent ? firstLine(record.live.lastIntent, 80) : undefined,
@@ -1919,22 +1926,6 @@ export class VibeSessionRegistry {
 			startedBy: [...new Set(starters.map(entry => entry.from!))],
 			askers: [...askers].map(([from, asker]) => ({ from, ...asker })),
 		};
-		const onProgress = (progress: AgentProgress): void => {
-			mergeTrace(turn, progress);
-			record.resolvedModel = progress.resolvedModel ?? record.resolvedModel;
-			// recentOutput is newest-first; keep the latest lines oldest-first for display.
-			record.live = {
-				currentTool: progress.currentTool,
-				currentToolArgs: progress.currentToolArgs,
-				lastIntent: progress.lastIntent,
-				outputTail: progress.recentOutput.slice(0, 3).reverse(),
-			};
-			const gist =
-				progress.lastIntent ??
-				(progress.currentTool ? `${progress.currentTool} ${progress.currentToolArgs ?? ""}` : undefined);
-			if (gist) record.lastActivity = firstLine(gist);
-			record.lastActivityAt = Date.now();
-		};
 
 		let firstTurnReported = !options.seed;
 		const reportFirstTurn = (outcome: FirstTurnOutcome) => {
@@ -1957,7 +1948,27 @@ export class VibeSessionRegistry {
 		const jobId = manager.register(
 			"task",
 			`vibe ${record.cli} ${record.id}: ${firstLine(message, 60)}`,
-			async ({ jobId: ownJobId, signal }) => {
+			async ({ jobId: ownJobId, signal, reportProgress }) => {
+				const onProgress = (progress: AgentProgress): void => {
+					mergeTrace(turn, progress);
+					turn.completionPercent = progress.completionPercent;
+					turn.stage = progress.stage;
+					record.resolvedModel = progress.resolvedModel ?? record.resolvedModel;
+					// recentOutput is newest-first; keep the latest lines oldest-first for display.
+					record.live = {
+						currentTool: progress.currentTool,
+						currentToolArgs: progress.currentToolArgs,
+						lastIntent: progress.lastIntent,
+						outputTail: progress.recentOutput.slice(0, 3).reverse(),
+					};
+					const gist =
+						progress.lastIntent ??
+						(progress.currentTool ? `${progress.currentTool} ${progress.currentToolArgs ?? ""}` : undefined);
+					if (gist) record.lastActivity = firstLine(gist);
+					record.lastActivityAt = Date.now();
+					// Job snapshots (`wait`, the jobs dock, extensions) read the estimate from the job's progress record.
+					void reportProgress(gist ? firstLine(gist) : firstLine(message), { progress: [progress] });
+				};
 				try {
 					// Started here, inside the failure boundary: a seed that fails settles the worker like a failed turn.
 					const seed = await options.seed?.build();
@@ -2002,6 +2013,7 @@ export class VibeSessionRegistry {
 								subagentEventBus: session.subagentEventBus,
 								artifactsDir: session.getSessionFile()?.slice(0, -6),
 								topicBoard,
+								completionProbe: isCompletionProbeEnabled(session.settings, session.taskDepth ?? 0),
 							});
 					firstTurnError = result.error;
 					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result, signal);
