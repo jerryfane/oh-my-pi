@@ -83,6 +83,14 @@ function createRuntime() {
 		async moveSession(newCwd: string) {
 			await fakeSessionManager.moveTo(newCwd);
 		},
+		async relocateSession(
+			newCwd: string,
+			rescope: (previousState: ReturnType<typeof fakeSessionManager.captureState>) => Promise<boolean>,
+		) {
+			const previousState = fakeSessionManager.captureState();
+			await session.moveSession(newCwd);
+			return rescope(previousState);
+		},
 		// Custom messages recorded by the session, e.g. a `/move` notice.
 		_sentMessages: [] as Array<{ customType?: string; content?: string; display?: boolean; details?: unknown }>,
 		async abort() {},
@@ -892,7 +900,7 @@ describe("/move", () => {
 			// The turn stops inside the paused drain, before the relocation, so nothing
 			// restarts in the directory being left.
 			expect(order).toEqual(["pause", "abort", "resume"]);
-			expect(abort).toHaveBeenCalledTimes(1);
+			expect(abort).toHaveBeenCalledWith({ goalReason: "internal" });
 			expect(fakeSessionManager.getCwd()).toBe(targetDir);
 			expect(session._sentMessages).toEqual([
 				expect.objectContaining({
@@ -1082,7 +1090,7 @@ describe("/wt", () => {
 				await teardown();
 				order.push("resume");
 			});
-			spyOn(session, "abort").mockImplementation(async () => {
+			const abort = spyOn(session, "abort").mockImplementation(async () => {
 				order.push("abort");
 			});
 			session.isStreaming = true;
@@ -1090,6 +1098,7 @@ describe("/wt", () => {
 			expect(await run("/wt feature/streaming", runtime)).toEqual(CONSUMED);
 
 			expect(order).toEqual(["pause", "abort", "resume"]);
+			expect(abort).toHaveBeenCalledWith({ goalReason: "internal" });
 			const movedTo = fakeSessionManager._movedTo!;
 			expect(session._sentMessages).toEqual([
 				expect.objectContaining({

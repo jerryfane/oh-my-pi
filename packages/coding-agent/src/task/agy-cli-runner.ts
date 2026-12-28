@@ -108,10 +108,8 @@ const AGY_CHILD_STRIPPED_ENV_KEYS = [
 ] as const;
 
 /** Build the child `agy` process environment without parent Herdr pane hooks. */
-export function buildAgyChildEnv(
-	baseEnv: Record<string, string | undefined> = Bun.env,
-): Record<string, string | undefined> {
-	const env: Record<string, string | undefined> = { ...baseEnv, AGY_CLI_DISABLE_AUTO_UPDATE: "1" };
+function buildAgyChildEnv(): Record<string, string | undefined> {
+	const env: Record<string, string | undefined> = { ...Bun.env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" };
 	for (const key of AGY_CHILD_STRIPPED_ENV_KEYS) {
 		delete env[key];
 	}
@@ -1265,7 +1263,7 @@ async function runSingleAgyStep(params: {
 			descendantDrainMs: POST_EXIT_DRAIN_MS,
 			...(params.abortSignal ? { signal: params.abortSignal } : {}),
 			...(remainingMs !== undefined ? { timeout: remainingMs } : {}),
-			env: buildAgyChildEnv(Bun.env),
+			env: buildAgyChildEnv(),
 		});
 
 		params.onProcessAttached?.({

@@ -2,7 +2,7 @@ Persistent bash 5.3.
 Each call starts in the session cwd with `set -e` off{% if hasPty %}; `pty` = interactive{% endif %}.
 Internal URIs work as paths for builtins/coreutils, redirects, globs.
 In-process builtins, ahead of PATH: {{ builtins | join(", ") }}.
-External commands run as direct children of omp (their `$PPID` is omp itself); never signal `$PPID`/`getppid()` from a script or test—run such tests inside a subshell or child process.
+External commands run as direct children of omp (their `$PPID` is omp itself, even inside Bash subshells `( ... )`); never signal `$PPID` or kill ancestor shells—target an explicitly test-owned child process instead.
 Run finite commands directly (default deadline {{defaultTimeoutSec}}s). Need the foreground back immediately? Use `cmd &`. Each surviving shell job gets a `proc://` ID; `nohup`/`disown` do not hide it.
 {% if strictJobScope %}Unnamed work needs a finite deadline here, including `&`; set `timeout` for long jobs.{% else %}An omitted `timeout` limits the foreground command, not the children it leaves. Supply a positive `timeout` for a finite background job; `0` removes the deadline unless `tools.maxTimeout` caps it.{% endif %}
 `notify` reports matching output lines once backgrounded; it does not background a call. Match only lines you'd act on: too many matches switch it off.

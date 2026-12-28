@@ -3465,6 +3465,7 @@ export class TurnRecovery {
 		// Set when a usage-limit error pinned the wait to credential
 		// availability — suppresses the generic retry-after bump below.
 		let usageLimitWaitMs: number | undefined;
+		let providerUsageResetAtMs: number | undefined;
 		let siblingAvailabilityWaitMs =
 			recordedUsageLimitOutcome?.retryAtMs === undefined
 				? undefined
@@ -3571,6 +3572,16 @@ export class TurnRecovery {
 						if (blockedRemainingMs > usageLimitWaitMs) usageLimitWaitMs = blockedRemainingMs;
 					}
 				}
+				if (parsedRetryAfterMs !== undefined || recordedUsageLimitOutcome.reportResetAtMs !== undefined) {
+					// Capture the authoritative provider reset before sibling-credential availability
+					// clamps `usageLimitWaitMs`: `delayMs` schedules the next attempt, while
+					// `resetAtMs` reports when the exhausted provider window resets.
+					const providerWaitResetAtMs = Date.now() + usageLimitWaitMs;
+					providerUsageResetAtMs =
+						parsedRetryAfterMs === undefined && recordedUsageLimitOutcome.reportResetAtMs !== undefined
+							? Math.max(recordedUsageLimitOutcome.reportResetAtMs, providerWaitResetAtMs)
+							: providerWaitResetAtMs;
+				}
 				if (siblingAvailabilityWaitMs !== undefined && siblingAvailabilityWaitMs < usageLimitWaitMs) {
 					usageLimitWaitMs = siblingAvailabilityWaitMs;
 				}
@@ -3587,6 +3598,7 @@ export class TurnRecovery {
 			recordedUsageLimitOutcome = undefined;
 			parsedRetryAfterMs = undefined;
 			usageLimitWaitMs = undefined;
+			providerUsageResetAtMs = undefined;
 			siblingAvailabilityWaitMs = undefined;
 			switchedCredential = false;
 			delayMs = calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
@@ -3988,12 +4000,11 @@ export class TurnRecovery {
 		const isUsageLimit = AIError.is(id, AIError.Flag.UsageLimit);
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
 		const usageResetDeadline = isUsageLimit ? Date.now() + delayMs : undefined;
-		const waitingForUsageLimit = isUsageLimit && !switchedCredential && !switchedModel && delayMs > 0;
-		const resetAtMs =
-			waitingForUsageLimit &&
-			(parsedRetryAfterMs !== undefined || recordedUsageLimitOutcome?.reportResetAtMs !== undefined)
-				? usageResetDeadline
-				: undefined;
+		const waitingForUsageLimit =
+			!staleUsageLimit && isUsageLimit && !switchedCredential && !switchedModel && delayMs > 0;
+		const resetAtMs = waitingForUsageLimit
+			? (providerUsageResetAtMs ?? (parsedRetryAfterMs !== undefined ? Date.now() + parsedRetryAfterMs : undefined))
+			: undefined;
 
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_start",

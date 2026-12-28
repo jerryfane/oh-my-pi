@@ -26,7 +26,7 @@ describe("session_move and auto_retry_start metadata", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("emits session_move to extensions after moveSession + notifySessionMove and does not latch auto-resume on internal abort", async () => {
+	it("emits session_move via relocateSession only on real committed moves (never on rollback or no-op) and does not latch auto-resume on internal abort", async () => {
 		const sourceDir = harness.dir.join("src-workspace");
 		const targetDir = harness.dir.join("dst-workspace");
 		await fs.mkdir(sourceDir, { recursive: true });
@@ -79,10 +79,17 @@ describe("session_move and auto_retry_start metadata", () => {
 		const previousCwd = sessionManager.getCwd();
 		expect(previousSessionFile).toBeDefined();
 
-		// Move and commit notification.
-		const targetSessions = harness.dir.join("target-sessions");
-		await created.session.moveSession(targetDir, targetSessions);
-		await created.session.notifySessionMove({ previousSessionFile, previousCwd });
+		// Failed rescope (rollback) must not emit session_move.
+		expect(
+			await created.session.relocateSession(targetDir, async previousState => {
+				await sessionManager.rollbackMove(previousState);
+				return false;
+			}),
+		).toBe(false);
+		expect(moveEvents).toHaveLength(0);
+
+		// Committed relocation emits session_move once with old and new paths.
+		expect(await created.session.relocateSession(targetDir, async () => true)).toBe(true);
 
 		expect(moveEvents).toHaveLength(1);
 		expect(moveEvents[0]).toEqual({
@@ -93,6 +100,41 @@ describe("session_move and auto_retry_start metadata", () => {
 			cwd: targetDir,
 		});
 		expect(moveEvents[0]!.sessionFile).not.toBe(previousSessionFile);
+
+		// No-op relocation to the current cwd (already in its session dir) must not emit another session_move.
+		expect(await created.session.relocateSession(targetDir, async () => true)).toBe(true);
+		expect(moveEvents).toHaveLength(1);
+
+		// In-memory session no-op (/move .) must also not emit session_move.
+		const inMemoryEvents: SessionMoveEvent[] = [];
+		const inMemoryRuntime = new ExtensionRuntime();
+		const inMemoryExt = await loadExtensionFromFactory(
+			pi => {
+				pi.on("session_move", event => {
+					inMemoryEvents.push(event);
+				});
+			},
+			sourceDir,
+			new EventBus(),
+			inMemoryRuntime,
+			"session-move-in-memory-noop",
+		);
+		const inMemoryManager = SessionManager.inMemory(sourceDir);
+		const inMemoryRunner = new ExtensionRunner(
+			[inMemoryExt],
+			inMemoryRuntime,
+			sourceDir,
+			inMemoryManager,
+			harness.registry,
+		);
+		const inMemorySession = harness.create({
+			sessionManager: inMemoryManager,
+			extensionRunner: inMemoryRunner,
+			defaultRole: true,
+			settings: { "compaction.enabled": false },
+		});
+		expect(await inMemorySession.session.relocateSession(sourceDir, async () => true)).toBe(true);
+		expect(inMemoryEvents).toHaveLength(0);
 
 		// Internal abort (as used by /move and /wt) must NOT suppress subsequent aside/inbox auto-resume turns.
 		await created.session.abort({ goalReason: "internal" });

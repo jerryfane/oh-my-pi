@@ -17,6 +17,7 @@ Top-level `await` works; so does `asyncio.run(…)`, but its coroutine runs on a
 On error, retry only the failed step; earlier steps may have taken effect.
 Printing an image{% if py %} or figure{% endif %} attaches it.
 `tool.<name>()` images attach on return, unprinted; the result's `images` is a placeholder.
+External commands run via `sh` are direct children of omp; never signal the parent PID from a script or test—target an explicitly test-owned child process instead.
 
 <prelude>
 {% if py and js %}
@@ -29,7 +30,7 @@ wait(handles, timeout?=None, raise_errors?=True); JS: await wait(…) — agent/
 await tool.<name>(args) — session tool; `args` is its parameter object
 sh(command, timeout?); JS: await sh(…) or await sh`cmd ${arg}` — embedded bash engine, runs to completion (never backgrounded)
   returns stdout+stderr; non-zero exit raises ShellError (.exit_code/.exitCode, .output)
-  JS interpolations are shell-quoted; each call starts in the session cwd; external commands are direct children of omp (never signal `$PPID`/`getppid()`)
+  JS interpolations are shell-quoted; each call starts in the session cwd
 ```
 {% else %}
 `await` marks async helpers; the rest are sync.
@@ -41,7 +42,7 @@ read(path, offset?, limit?)  write(path, content)  output(*ids, format?, query?,
 wait(handles, timeout?=None, raise_errors?=True) — agent/completion barrier, ordered results; `raise_errors=False` retains failures.
 await tool.<name>(args) — session tool; `args` is its parameter object
 sh(command, timeout?) — embedded bash engine, runs to completion (never backgrounded)
-  returns stdout+stderr; non-zero exit raises ShellError (`.exit_code`, `.output`); each call starts in the session cwd; external commands are direct children of omp (never signal `$PPID`/`getppid()`)
+  returns stdout+stderr; non-zero exit raises ShellError (`.exit_code`, `.output`); each call starts in the session cwd
 ```
 {% endif %}
 {% if js %}
@@ -53,7 +54,7 @@ await wait(handles, { timeout?, raiseErrors? }) — agent/completion barrier, or
 await tool.<name>(args) — session tool; `args` is its parameter object
 await sh(command, { timeout? })  await sh`cmd ${arg}` — embedded bash engine, runs to completion (never backgrounded)
   resolves to stdout+stderr; non-zero exit throws ShellError (`.exitCode`, `.output`)
-  interpolations are shell-quoted; each call starts in the session cwd; external commands are direct children of omp (never signal `$PPID`/`getppid()`)
+  interpolations are shell-quoted; each call starts in the session cwd
 ```
 {% endif %}
 {% endif %}

@@ -1103,6 +1103,7 @@ describe("AgentSession retry delay cap", () => {
 		const blocked = await authStorage.limits.markReached("anthropic", "other-session", { retryAfterMs: 2_000 });
 		expect(blocked.switched).toBe(true);
 
+		const beforeSiblingLimit = Date.now();
 		const { session, requested, events, waits } = await run({
 			pool: true,
 			replies: [
@@ -1118,6 +1119,9 @@ describe("AgentSession retry delay cap", () => {
 		expect(moreStarts).toEqual([]);
 		expect(start.delayMs).toBeGreaterThanOrEqual(1_000);
 		expect(start.delayMs).toBeLessThanOrEqual(3_000);
+		expect(start.usageLimit).toBe(true);
+		// resetAtMs reports the provider's stated reset (~11,180s out), not the 2s sibling wait.
+		expect(start.resetAtMs).toBeGreaterThanOrEqual(beforeSiblingLimit + 11_180_000 - 5_000);
 		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true, attempt: 1 })]);
 		expect(Math.max(0, ...waits())).toBeLessThanOrEqual(5_000);
 		expect(lastAssistant(session)).toMatchObject({

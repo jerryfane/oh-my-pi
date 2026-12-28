@@ -16437,16 +16437,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
 	}
 
-	/** Emit `session_move` to extensions once a session relocation has committed without rollback. */
-	async notifySessionMove(previous: { previousSessionFile: string | undefined; previousCwd: string }): Promise<void> {
-		if (!this.#extensionRunner) return;
-		await this.#extensionRunner.emit({
-			type: "session_move",
-			previousSessionFile: previous.previousSessionFile,
-			sessionFile: this.sessionManager.getSessionFile(),
-			previousCwd: previous.previousCwd,
-			cwd: this.sessionManager.getCwd(),
-		});
+	/**
+	 * Move the active session to `newCwd`, run `rescope` to apply host cwd
+	 * updates, and emit `session_move` once committed when the session actually
+	 * relocated (never on rollback or no-op).
+	 */
+	async relocateSession(
+		newCwd: string,
+		rescope: (previousState: ReturnType<SessionManager["captureState"]>) => Promise<boolean>,
+	): Promise<boolean> {
+		const previousState = this.sessionManager.captureState();
+		await this.moveSession(newCwd);
+		const committed = await rescope(previousState);
+		if (!committed) return false;
+		const nextSessionFile = this.sessionManager.getSessionFile();
+		const nextCwd = this.sessionManager.getCwd();
+		if (this.#extensionRunner && (previousState.cwd !== nextCwd || previousState.sessionFile !== nextSessionFile)) {
+			await this.#extensionRunner.emit({
+				type: "session_move",
+				previousSessionFile: previousState.sessionFile,
+				sessionFile: nextSessionFile,
+				previousCwd: previousState.cwd,
+				cwd: nextCwd,
+			});
+		}
+		return true;
 	}
 
 	// =========================================================================
