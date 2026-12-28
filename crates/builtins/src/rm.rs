@@ -86,8 +86,9 @@ use uucore::{display::Quotable, safe_traversal::{DirFd, SymlinkBehavior}};
 
 use super::{
 	Host,
-	InteractiveMode, Options, is_dir_empty, is_missing_under_force, prompt_descend,
-	remove_dir_with_special_cases, remove_file, remove_unreadable_dir, report_unless_missing,
+	InteractiveMode, Options, dev_root_identity, is_device_mode, is_dir_empty,
+	is_dir_within_dev_root, is_missing_under_force, prompt_descend, remove_dir_with_special_cases,
+	remove_file, remove_unreadable_dir, report_unless_missing, show_protected_device_error,
 	show_removal_error, verbose_removed_directory, verbose_removed_file,
 };
 
@@ -277,6 +278,13 @@ pub fn safe_remove_file(host: &mut Host,
 ) -> Option<bool> {
 	let (parent, file_name) = native_entry(host, path)?;
 	let dir_fd = DirFd::open(&parent, SymlinkBehavior::Follow).ok()?;
+	if let Ok(stat) = dir_fd.stat_at(&file_name, SymlinkBehavior::NoFollow)
+		&& is_device_mode(stat.st_mode as libc::mode_t)
+		&& is_dir_within_dev_root(host, &parent)
+	{
+		show_protected_device_error(host, path);
+		return Some(true);
+	}
 	// The unlink below bypasses the filesystem facade.
 	host.fs().note_change(parent.join(&file_name));
 
@@ -441,6 +449,7 @@ struct Frame {
 	dir_fd:     Option<DirFd>,
 	dev:        u64,
 	ino:        u64,
+	in_dev:     bool,
 	entries:    std::vec::IntoIter<OsString>,
 	error:      bool,
 	/// The entry being emptied, removed once that is done.
@@ -559,6 +568,8 @@ pub fn safe_remove_dir_recursive_impl(
 	// its own ancestor (a bind mount inside itself) would otherwise be walked
 	// until memory runs out, since descriptors let the walk pass PATH_MAX.
 	let mut ancestors = HashSet::from([(dev, ino)]);
+	let dev_root_id = dev_root_identity(host);
+	let mut in_dev = is_dir_within_dev_root(host, &host.resolve(path)) || dev_root_id == Some((dev, ino));
 
 	loop {
 		if host.is_cancelled() {
@@ -584,7 +595,7 @@ pub fn safe_remove_dir_recursive_impl(
 			};
 			let child_error = error;
 			ancestors.remove(&(dev, ino));
-			(dev, ino, entries) = (parent.dev, parent.ino, parent.entries);
+			(dev, ino, entries, in_dev) = (parent.dev, parent.ino, parent.entries, parent.in_dev);
 			error = parent.error | child_error;
 
 			// Ask user permission if needed for this subdirectory, then remove
@@ -613,6 +624,11 @@ pub fn safe_remove_dir_recursive_impl(
 
 			let is_dir = ((entry_stat.st_mode as libc::mode_t) & libc::S_IFMT) == libc::S_IFDIR;
 			if !is_dir {
+				if in_dev && is_device_mode(entry_stat.st_mode as libc::mode_t) {
+					show_protected_device_error(host, path_of(&path_buf));
+					error = true;
+					break 'entry false;
+				}
 				// Remove file - check if user wants to remove it first
 				if prompt_file_with_stat(host, path_of(&path_buf), &entry_stat, options) {
 					error |= handle_unlink(host, &cur_fd, &entry_name, path_of(&path_buf), false, options);
@@ -673,10 +689,12 @@ pub fn safe_remove_dir_recursive_impl(
 			};
 
 			// Suspend this directory and empty the subdirectory first.
+			let child_in_dev = in_dev || dev_root_id == Some(entry_id);
 			stack.push(Frame {
 				dir_fd: Some(std::mem::replace(&mut cur_fd, child_fd)),
 				dev,
 				ino,
+				in_dev,
 				entries: std::mem::replace(&mut entries, child_entries.into_iter()),
 				error: std::mem::replace(&mut error, false),
 				entry_name,
@@ -688,6 +706,7 @@ pub fn safe_remove_dir_recursive_impl(
 			}
 			ancestors.insert(entry_id);
 			(dev, ino) = entry_id;
+			in_dev = child_in_dev;
 			true
 		};
 		if !descended {
@@ -730,8 +749,88 @@ enum RmError {
 	UseNoPreserveRoot,
 	#[error("refusing to remove '.' or '..' directory: skipping {}", _0.quote())]
 	RefusingToRemoveDirectory(OsString),
+	#[cfg(unix)]
+	#[error("cannot remove {}: refusing to remove device file under '/dev'", _0.quote())]
+	RefusingToRemoveDeviceFile(OsString),
 	#[error("you may not abbreviate the --no-preserve-root option")]
 	MayNotAbbreviateNoPreserveRoot,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+	static TEST_DEV_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(unix)]
+fn protected_dev_root() -> PathBuf {
+	#[cfg(test)]
+	if let Some(root) = TEST_DEV_ROOT.with(|cell| cell.borrow().clone()) {
+		return root;
+	}
+	PathBuf::from("/dev")
+}
+
+#[cfg(unix)]
+fn is_device_mode(mode: libc::mode_t) -> bool {
+	matches!(mode & libc::S_IFMT, libc::S_IFCHR | libc::S_IFBLK)
+}
+
+#[cfg(unix)]
+fn is_device_file_type(file_type: &FileType) -> bool {
+	file_type.is_char_device() || file_type.is_block_device()
+}
+
+#[cfg(unix)]
+fn canonical_or_normalized(host: &Host, path: &Path) -> PathBuf {
+	host.fs()
+		.canonicalize(path)
+		.unwrap_or_else(|_| normalize_lexically(path))
+}
+
+#[cfg(unix)]
+fn dev_root_canonical(host: &Host) -> PathBuf {
+	let root = protected_dev_root();
+	canonical_or_normalized(host, &root)
+}
+
+#[cfg(unix)]
+fn dev_root_identity(host: &Host) -> Option<(u64, u64)> {
+	let root = protected_dev_root();
+	let metadata = host.fs().metadata(&root).ok()?;
+	let id = metadata.file_id()?;
+	Some((id.dev(), id.ino()))
+}
+
+#[cfg(unix)]
+fn is_dir_within_dev_root(host: &Host, dir: &Path) -> bool {
+	if is_virtual_path(dir) {
+		return false;
+	}
+	let root = dev_root_canonical(host);
+	let candidate = canonical_or_normalized(host, dir);
+	candidate.starts_with(&root)
+}
+
+#[cfg(unix)]
+fn is_protected_dev_device(host: &Host, path: &Path) -> bool {
+	let resolved = host.resolve(path);
+	if is_virtual_path(&resolved) {
+		return false;
+	}
+	let Ok(metadata) = host.fs().symlink_metadata(&resolved) else {
+		return false;
+	};
+	if !is_device_file_type(&metadata.file_type()) {
+		return false;
+	}
+	resolved
+		.parent()
+		.is_some_and(|parent| is_dir_within_dev_root(host, parent))
+}
+
+#[cfg(unix)]
+fn show_protected_device_error(host: &mut Host, path: &Path) {
+	show_error!(host, "{}", RmError::RefusingToRemoveDeviceFile(path.as_os_str().to_os_string()));
 }
 
 /// Lexically normalized operand for verbose output; URL operands keep their
@@ -1618,6 +1717,12 @@ fn remove_dir(host: &mut Host, path: &Path, options: &Options) -> bool {
 }
 
 fn remove_file(host: &mut Host, path: &Path, options: &Options) -> bool {
+	#[cfg(unix)]
+	if is_protected_dev_device(host, path) {
+		show_protected_device_error(host, path);
+		return true;
+	}
+
 	if prompt_file(host, path, options) {
 		// Use safe traversal on Unix (except Redox) for individual file removal
 		#[cfg(all(unix, not(target_os = "redox")))]
@@ -2771,6 +2876,305 @@ mod tests {
 		// Without -f (and without a terminal to prompt on) the removal must
 		// report exactly the same.
 		assert_eq!(run("-r"), Some((code, err)));
+	}
+
+	#[cfg(unix)]
+	struct DevRootGuard;
+
+	#[cfg(unix)]
+	impl DevRootGuard {
+		fn set(root: std::path::PathBuf) -> Self {
+			super::TEST_DEV_ROOT.set(Some(root));
+			Self
+		}
+	}
+
+	#[cfg(unix)]
+	impl Drop for DevRootGuard {
+		fn drop(&mut self) {
+			super::TEST_DEV_ROOT.set(None);
+		}
+	}
+
+	/// Host filesystem overlay that reports selected real paths as character
+	/// or block devices so `/dev` device-refusal tests run without CAP_MKNOD
+	/// and never touch the real `/dev`.
+	#[cfg(unix)]
+	#[derive(Debug)]
+	struct DeviceOverlayFs {
+		native:  omp_vfs::BlockingFs,
+		devices: std::collections::HashMap<std::path::PathBuf, omp_vfs::FileKind>,
+	}
+
+	#[cfg(unix)]
+	impl DeviceOverlayFs {
+		fn device_kind(&self, path: &Path) -> Option<omp_vfs::FileKind> {
+			let parent = path.parent().and_then(|p| std::fs::canonicalize(p).ok())?;
+			let name = path.file_name()?;
+			self.devices.get(&parent.join(name)).copied()
+		}
+	}
+
+	#[cfg(unix)]
+	#[async_trait::async_trait]
+	impl omp_vfs::FileSystem for DeviceOverlayFs {
+		async fn open(&self, path: &Path, options: &omp_vfs::OpenOptions) -> std::io::Result<omp_vfs::File> {
+			self.native.open_with(path, options)
+		}
+
+		async fn metadata(&self, path: &Path) -> std::io::Result<omp_vfs::Metadata> {
+			if let Some(kind) = self.device_kind(path) {
+				if std::fs::symlink_metadata(path).is_ok() {
+					return Ok(omp_vfs::Metadata::new(
+						omp_vfs::FileType::from_kind(kind),
+						0,
+						omp_vfs::Permissions::from_mode(0o666),
+					));
+				}
+			}
+			self.native.metadata(path)
+		}
+
+		async fn symlink_metadata(&self, path: &Path) -> std::io::Result<omp_vfs::Metadata> {
+			let real = self.native.symlink_metadata(path)?;
+			if !real.is_symlink()
+				&& let Some(kind) = self.device_kind(path)
+			{
+				return Ok(omp_vfs::Metadata::new(
+					omp_vfs::FileType::from_kind(kind),
+					0,
+					omp_vfs::Permissions::from_mode(0o666),
+				));
+			}
+			Ok(real)
+		}
+
+		async fn read_dir(&self, path: &Path) -> std::io::Result<omp_vfs::ReadDir> {
+			self.native.read_dir(path)
+		}
+
+		async fn read_link(&self, path: &Path) -> std::io::Result<std::path::PathBuf> {
+			self.native.read_link(path)
+		}
+
+		async fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+			self.native.remove_file(path)
+		}
+
+		async fn remove_dir(&self, path: &Path) -> std::io::Result<()> {
+			self.native.remove_dir(path)
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn refuses_dev_device_files_even_with_force() {
+		let cwd = tempdir().unwrap();
+		let root = std::fs::canonicalize(cwd.path()).unwrap();
+		let fake_dev = root.join("dev");
+		let shm = fake_dev.join("shm");
+		let shm_sub = shm.join("sub");
+		let dev_sub = fake_dev.join("sub");
+		let outside = root.join("outside");
+		std::fs::create_dir_all(&shm_sub).unwrap();
+		std::fs::create_dir_all(&dev_sub).unwrap();
+		std::fs::create_dir_all(&outside).unwrap();
+
+		let dev_null = fake_dev.join("null");
+		let dev_sda = fake_dev.join("sda");
+		let dev_sub_char = dev_sub.join("char0");
+		let shm_regular = shm.join("regular");
+		let shm_nested = shm_sub.join("nested");
+		let shm_link = shm.join("link_to_null");
+		let outside_link = outside.join("link_to_null");
+		let outside_dev_link = outside.join("link_to_dev");
+		let outside_char = outside.join("char_outside");
+
+		for f in [&dev_null, &dev_sda, &dev_sub_char, &shm_regular, &shm_nested, &outside_char] {
+			std::fs::write(f, b"x").unwrap();
+		}
+		std::os::unix::fs::symlink("../null", &shm_link).unwrap();
+		std::os::unix::fs::symlink("../dev/null", &outside_link).unwrap();
+		std::os::unix::fs::symlink("../dev", &outside_dev_link).unwrap();
+
+		let devices = std::collections::HashMap::from([
+			(dev_null.clone(), omp_vfs::FileKind::CharDevice),
+			(dev_sda.clone(), omp_vfs::FileKind::BlockDevice),
+			(dev_sub_char.clone(), omp_vfs::FileKind::CharDevice),
+			(outside_char.clone(), omp_vfs::FileKind::CharDevice),
+		]);
+
+		let _guard = DevRootGuard::set(fake_dev.clone());
+		let run = |args: &[&str]| {
+			let provider = DeviceOverlayFs {
+				native: omp_vfs::BlockingFs::native(),
+				devices: devices.clone(),
+			};
+			let (mut host, capture) = Host::for_test(Rm::NAME, "", &root);
+			host.set_test_filesystem(omp_vfs::Fs::new(std::sync::Arc::new(provider)).blocking());
+			let code = Rm::try_parse_from(std::iter::once("rm").chain(args.iter().copied()))
+				.unwrap()
+				.run(&mut host);
+			(code, capture.err())
+		};
+
+		// Direct char and block device removals must be refused even with -f / -rf or -i with "y".
+		for flags in [&["dev/null"][..], &["-f", "dev/null"], &["-rf", "dev/null"]] {
+			let (code, err) = run(flags);
+			assert_eq!(code, 1, "{flags:?}: {err}");
+			assert_eq!(err, "rm: cannot remove 'dev/null': refusing to remove device file under '/dev'\n");
+			assert!(dev_null.exists(), "{flags:?}");
+		}
+		{
+			let provider = DeviceOverlayFs {
+				native: omp_vfs::BlockingFs::native(),
+				devices: devices.clone(),
+			};
+			let (mut host, capture) = Host::for_test(Rm::NAME, "y\n", &root);
+			host.set_test_filesystem(omp_vfs::Fs::new(std::sync::Arc::new(provider)).blocking());
+			let code = Rm::try_parse_from(["rm", "-i", "dev/null"]).unwrap().run(&mut host);
+			assert_eq!(code, 1, "{}", capture.err());
+			assert_eq!(
+				capture.err(),
+				"rm: cannot remove 'dev/null': refusing to remove device file under '/dev'\n"
+			);
+			assert!(dev_null.exists());
+		}
+
+		for target in ["dev/sda", "dev/sub/char0", "dev/shm/../null", "outside/link_to_dev/null"] {
+			let (code, err) = run(&["-rf", target]);
+			assert_eq!(code, 1, "{target}: {err}");
+			assert_eq!(
+				err,
+				format!("rm: cannot remove '{target}': refusing to remove device file under '/dev'\n")
+			);
+		}
+		assert!(dev_null.exists());
+		assert!(dev_sda.exists());
+		assert!(dev_sub_char.exists());
+
+		// Recursive removal of dev keeps device nodes while deleting ordinary files and symlinks in dev/shm.
+		let (code, err) = run(&["-rf", "dev"]);
+		assert_eq!(code, 1, "{err}");
+		assert!(err.contains("refusing to remove device file under '/dev'"), "{err}");
+		assert!(dev_null.exists());
+		assert!(dev_sda.exists());
+		assert!(dev_sub_char.exists());
+		assert!(!shm_regular.exists());
+		assert!(!shm_nested.exists());
+		assert!(std::fs::symlink_metadata(&shm_link).is_err());
+
+		// Symlink outside dev pointing to dev/null is removed without touching dev/null.
+		let (code, err) = run(&["-f", "outside/link_to_null"]);
+		assert_eq!((code, err.as_str()), (0, ""));
+		assert!(std::fs::symlink_metadata(&outside_link).is_err());
+		assert!(dev_null.exists());
+
+		// Device files outside /dev remain removable.
+		let (code, err) = run(&["-f", "outside/char_outside"]);
+		assert_eq!((code, err.as_str()), (0, ""));
+		assert!(!outside_char.exists());
+	}
+
+	/// Native Unix end-to-end test using real `mknod` nodes in a throwaway
+	/// directory (never touching real `/dev`) to exercise `safe_remove_file`
+	/// and `safe_remove_dir_recursive_impl`. Skips cleanly when unprivileged.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn native_mknod_refuses_dev_device_files_and_allows_shm_files() {
+		use std::ffi::CString;
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let cwd = tempdir().unwrap();
+		let root = std::fs::canonicalize(cwd.path()).unwrap();
+		let fake_dev = root.join("dev");
+		let shm = fake_dev.join("shm");
+		let dev_sub = fake_dev.join("sub");
+		let outside = root.join("outside");
+		std::fs::create_dir_all(&shm).unwrap();
+		std::fs::create_dir_all(&dev_sub).unwrap();
+		std::fs::create_dir_all(&outside).unwrap();
+
+		let make_dev = |path: &Path, mode: libc::mode_t, major: u32, minor: u32| -> Result<(), std::io::Error> {
+			let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+			// SAFETY: c_path is NUL-terminated and mknod writes no memory.
+			let rc = unsafe { libc::mknod(c_path.as_ptr(), mode, libc::makedev(major, minor)) };
+			if rc == 0 {
+				Ok(())
+			} else {
+				Err(std::io::Error::last_os_error())
+			}
+		};
+
+		let dev_null = fake_dev.join("null");
+		if let Err(err) = make_dev(&dev_null, libc::S_IFCHR | 0o666, 1, 3) {
+			if err.raw_os_error() == Some(libc::EPERM) {
+				eprintln!("skipped: mknod requires CAP_MKNOD/root");
+				return;
+			}
+			panic!("mknod {dev_null:?} failed: {err}");
+		}
+		let dev_blk = fake_dev.join("loop0");
+		make_dev(&dev_blk, libc::S_IFBLK | 0o660, 7, 0).unwrap();
+		let dev_sub_char = dev_sub.join("char0");
+		make_dev(&dev_sub_char, libc::S_IFCHR | 0o666, 1, 3).unwrap();
+		let outside_char = outside.join("char_outside");
+		make_dev(&outside_char, libc::S_IFCHR | 0o666, 1, 3).unwrap();
+
+		let shm_file = shm.join("regular");
+		std::fs::write(&shm_file, b"ok").unwrap();
+		let shm_link = shm.join("link_to_null");
+		std::os::unix::fs::symlink("../null", &shm_link).unwrap();
+		let outside_dev_link = outside.join("link_to_dev");
+		std::os::unix::fs::symlink("../dev", &outside_dev_link).unwrap();
+
+		let _guard = DevRootGuard::set(fake_dev.clone());
+
+		for target in ["dev/null", "dev/loop0", "dev/sub/char0", "dev/shm/../null", "outside/link_to_dev/null"] {
+			let (code, capture) = run_util::<Rm>(&["-rf", target], "", &root);
+			assert_eq!(code, 1, "{target}: {}", capture.err());
+			assert_eq!(
+				capture.err(),
+				format!("rm: cannot remove '{target}': refusing to remove device file under '/dev'\n")
+			);
+		}
+		assert!(std::fs::symlink_metadata(&dev_null).is_ok());
+		assert!(std::fs::symlink_metadata(&dev_blk).is_ok());
+		assert!(std::fs::symlink_metadata(&dev_sub_char).is_ok());
+
+		// Recursive removal of an ancestor directory containing fake_dev must
+		// protect device nodes inside fake_dev while still deleting dev/shm
+		// regular files and outside devices.
+		let (code, capture) = run_util::<Rm>(&["-rf", "dev"], "", &root);
+		assert_eq!(code, 1, "{}", capture.err());
+		assert!(capture.err().contains("refusing to remove device file under '/dev'"), "{}", capture.err());
+		assert!(std::fs::symlink_metadata(&dev_null).is_ok());
+		assert!(std::fs::symlink_metadata(&dev_blk).is_ok());
+		assert!(std::fs::symlink_metadata(&dev_sub_char).is_ok());
+		assert!(!shm_file.exists());
+		assert!(std::fs::symlink_metadata(&shm_link).is_err());
+
+		let (code, capture) = run_util::<Rm>(&["-rf", "outside/char_outside"], "", &root);
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert!(std::fs::symlink_metadata(&outside_char).is_err());
+
+		// Descending from an ancestor above fake_dev must flip in_dev on entry
+		// to fake_dev (via dev_root_id) and restore in_dev=false after popping.
+		std::fs::create_dir_all(&shm).unwrap();
+		let ancestor_outside = root.join("z_outside_char");
+		make_dev(&ancestor_outside, libc::S_IFCHR | 0o666, 1, 3).unwrap();
+		let shm_file2 = shm.join("regular2");
+		std::fs::write(&shm_file2, b"ok2").unwrap();
+		let ancestor_parent = root.parent().unwrap();
+		let root_name = root.file_name().unwrap().to_str().unwrap();
+		let (code, capture) = run_util::<Rm>(&["-rf", root_name], "", ancestor_parent);
+		assert_eq!(code, 1, "{}", capture.err());
+		assert!(capture.err().contains("refusing to remove device file under '/dev'"), "{}", capture.err());
+		assert!(std::fs::symlink_metadata(&dev_null).is_ok());
+		assert!(std::fs::symlink_metadata(&dev_blk).is_ok());
+		assert!(std::fs::symlink_metadata(&dev_sub_char).is_ok());
+		assert!(!shm_file2.exists());
+		assert!(std::fs::symlink_metadata(&ancestor_outside).is_err());
 	}
 
 	#[cfg(windows)]
