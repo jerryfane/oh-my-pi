@@ -17,6 +17,7 @@ Top-level `await` works; so does `asyncio.run(…)`, but its coroutine runs on a
 On error, retry only the failed step; earlier steps may have taken effect.
 Printing an image{% if py %} or figure{% endif %} attaches it.
 `tool.<name>()` images attach on return, unprinted; the result's `images` is a placeholder.
+External commands run via `sh` are direct children of omp; never signal the parent PID from a script or test—target an explicitly test-owned child process instead.
 
 <prelude>
 {% if py and js %}

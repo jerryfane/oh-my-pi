@@ -1356,6 +1356,10 @@ class AutoRetryStartEvent:
     delay_ms: int
     error_message: str
     error_id: int | None = None
+    usage_limit: bool | None = None
+    """True when waiting on a provider usage-limit reset."""
+    reset_at_ms: int | None = None
+    """Authoritative provider reset timestamp in epoch milliseconds, when known."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -3096,6 +3100,8 @@ def parse_auto_retry_start_event(value: object, path: str = "AutoRetryStartEvent
         delay_ms=required(payload, "delayMs", decode_int, path),
         error_message=required(payload, "errorMessage", decode_str, path),
         error_id=optional(payload, "errorId", decode_int, path),
+        usage_limit=optional(payload, "usageLimit", decode_bool, path),
+        reset_at_ms=optional(payload, "resetAtMs", decode_int, path),
     )
 
 

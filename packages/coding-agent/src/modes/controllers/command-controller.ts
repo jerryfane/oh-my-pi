@@ -52,7 +52,6 @@ import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod } from "../../session/compaction/presentation";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
-import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { announceSessionMove, isEmptySession } from "../../session/session-move-notice";
 import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
@@ -1893,12 +1892,16 @@ export class CommandController {
 				}
 			}
 			// A turn still running would keep issuing tool calls against the directory
-			// being left, so stop it first; the paused drain keeps its withdrawn
-			// messages from restarting a turn in the old cwd while the move lands.
-			if (this.ctx.session.isStreaming) {
-				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
-			}
-			return this.#relocateSession(resolvedPath);
+			// being left, so stop it first; hold the paused drain across relocation so
+			// queued messages cannot start a turn in the old cwd before the move lands.
+			let relocated = false;
+			await this.ctx.session.withQueueDrainPaused(async () => {
+				if (this.ctx.session.isStreaming) {
+					await this.ctx.session.abort({ goalReason: "internal" });
+				}
+				relocated = await this.#relocateSession(resolvedPath);
+			});
+			return relocated;
 		});
 		if (moved && !quiet) {
 			this.ctx.present(() => successLineView(`Moved to ${resolvedPath}`));
@@ -1928,43 +1931,47 @@ export class CommandController {
 			const branchName = branch?.trim() || defaultSessionWorktreeBranch();
 			const cwd = this.ctx.sessionManager.getCwd();
 			// Creating the worktree and cleaning the source checkout rewrite the directory a
-			// running turn works in, so stop it first; the paused drain keeps its withdrawn
-			// messages from restarting a turn in the source checkout while the move lands.
-			if (this.ctx.session.isStreaming) {
-				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
-			}
-			this.ctx.showWorking("maintenance", {
-				label: `Creating worktree on ${branchName}…`,
-				startedAt: Date.now(),
+			// running turn works in, so stop it first; hold the paused drain across worktree
+			// creation and relocation so queued messages cannot start in the source checkout.
+			let relocated = false;
+			await this.ctx.session.withQueueDrainPaused(async () => {
+				if (this.ctx.session.isStreaming) {
+					await this.ctx.session.abort({ goalReason: "internal" });
+				}
+				this.ctx.showWorking("maintenance", {
+					label: `Creating worktree on ${branchName}…`,
+					startedAt: Date.now(),
+				});
+				let worktree: SessionWorktree;
+				try {
+					worktree = await createSessionWorktree(cwd, this.ctx.settings, branchName, {
+						...options,
+						session: this.ctx.sessionManager.getSessionId(),
+					});
+				} catch (err) {
+					this.ctx.showError(`Worktree creation failed: ${err instanceof Error ? err.message : String(err)}`);
+					return;
+				} finally {
+					this.ctx.clearWorking("maintenance");
+				}
+				if (worktree.cloneError) {
+					logger.warn("worktree clone fell back to plain checkout", {
+						path: worktree.path,
+						error: worktree.cloneError,
+					});
+				}
+				if (!(await this.#relocateSession(worktree.path))) return;
+				created = worktree;
+				const cleanup = worktree.keptChanges
+					? await cleanSourceCheckoutIfConfigured(cwd, this.ctx.settings)
+					: { cleaned: false, errorMessage: undefined };
+				if (cleanup.errorMessage !== undefined) {
+					this.ctx.showWarning(`Worktree created, but cleaning source checkout failed: ${cleanup.errorMessage}`);
+				}
+				this.ctx.present(() => successLineView(formatSessionWorktreeSummary(worktree, cleanup.cleaned)));
+				relocated = true;
 			});
-			let worktree: SessionWorktree;
-			try {
-				worktree = await createSessionWorktree(cwd, this.ctx.settings, branchName, {
-					...options,
-					session: this.ctx.sessionManager.getSessionId(),
-				});
-			} catch (err) {
-				this.ctx.showError(`Worktree creation failed: ${err instanceof Error ? err.message : String(err)}`);
-				return false;
-			} finally {
-				this.ctx.clearWorking("maintenance");
-			}
-			if (worktree.cloneError) {
-				logger.warn("worktree clone fell back to plain checkout", {
-					path: worktree.path,
-					error: worktree.cloneError,
-				});
-			}
-			if (!(await this.#relocateSession(worktree.path))) return false;
-			created = worktree;
-			const cleanup = worktree.keptChanges
-				? await cleanSourceCheckoutIfConfigured(cwd, this.ctx.settings)
-				: { cleaned: false, errorMessage: undefined };
-			if (cleanup.errorMessage !== undefined) {
-				this.ctx.showWarning(`Worktree created, but cleaning source checkout failed: ${cleanup.errorMessage}`);
-			}
-			this.ctx.present(() => successLineView(formatSessionWorktreeSummary(worktree, cleanup.cleaned)));
-			return true;
+			return relocated;
 		});
 		if (created)
 			await announceSessionMove(this.ctx.session, {
@@ -2012,13 +2019,6 @@ export class CommandController {
 	async #relocateSession(resolvedPath: string): Promise<boolean> {
 		if (resolvedPath === path.resolve(this.ctx.sessionManager.getCwd())) return false;
 
-		const previousState = this.ctx.sessionManager.captureState();
-		try {
-			await this.ctx.session.moveSession(resolvedPath);
-		} catch (err) {
-			this.ctx.showError(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
-			return false;
-		}
 		// A failed move applies the source cwd again after rolling the session file back. Only the last
 		// application's memory warning names where the session ends up, so it shows once they all settled.
 		let memoryWarning: string | undefined;
@@ -2032,17 +2032,27 @@ export class CommandController {
 			});
 		};
 		try {
-			let applied = false;
+			let committed = false;
 			try {
-				applied = await applyCwdChange(resolvedPath, false);
-			} catch (error) {
-				await this.#restoreAfterMoveFailure(previousState, applyCwdChange, error);
+				committed = await this.ctx.session.relocateSession(resolvedPath, async previousState => {
+					let applied = false;
+					try {
+						applied = await applyCwdChange(resolvedPath, false);
+					} catch (error) {
+						await this.#restoreAfterMoveFailure(previousState, applyCwdChange, error);
+						return false;
+					}
+					if (!applied) {
+						await this.#restoreAfterMoveFailure(previousState, applyCwdChange);
+						return false;
+					}
+					return true;
+				});
+			} catch (err) {
+				this.ctx.showError(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
 				return false;
 			}
-			if (!applied) {
-				await this.#restoreAfterMoveFailure(previousState, applyCwdChange);
-				return false;
-			}
+			if (!committed) return false;
 
 			this.ctx.updateEditorBorderColor();
 			await this.ctx.reloadTodos();

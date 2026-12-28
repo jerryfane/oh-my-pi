@@ -18,7 +18,7 @@ import {
 	parseCompactArgs,
 	type ShakeMode,
 } from "../session/compaction";
-import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
+import { isInterruptReason } from "../session/messages";
 import { compactionLabel } from "../session/compaction/labels";
 import { completedCompactionMethod } from "../session/compaction/presentation";
 import { saveLocalHandoff } from "../session/compaction/local-handoff";
@@ -353,36 +353,42 @@ async function relocateHeadlessSession(
 	} catch (err) {
 		return usage(`Failed to save pending settings: ${errorMessage(err)}`, runtime);
 	}
-	const previousState = runtime.sessionManager.captureState();
-	try {
-		await runtime.session.moveSession(resolvedPath);
-	} catch (err) {
-		return usage(`Move failed: ${errorMessage(err)}`, runtime);
-	}
-	try {
-		setProjectDir(resolvedPath);
-	} catch (err) {
-		try {
-			await runtime.sessionManager.rollbackMove(previousState);
-		} catch (rollbackError) {
-			return reportFailedRollback(runtime, rollbackError);
-		}
-		return usage(`Move failed: ${errorMessage(err)}`, runtime);
-	}
 	let memoryWarning: string | undefined;
 	let failure: SlashCommandResult | undefined;
+	let committed = false;
 	try {
-		memoryWarning = await rescopeHeadlessToCwd(runtime, resolvedPath);
+		committed = await runtime.session.relocateSession(resolvedPath, async previousState => {
+			try {
+				setProjectDir(resolvedPath);
+			} catch (err) {
+				try {
+					await runtime.sessionManager.rollbackMove(previousState);
+				} catch (rollbackError) {
+					failure = await reportFailedRollback(runtime, rollbackError);
+					return false;
+				}
+				failure = await usage(`Move failed: ${errorMessage(err)}`, runtime);
+				return false;
+			}
+			try {
+				memoryWarning = await rescopeHeadlessToCwd(runtime, resolvedPath);
+			} catch (err) {
+				try {
+					await runtime.sessionManager.rollbackMove(previousState);
+					memoryWarning = await rescopeHeadlessToCwd(runtime, previousState.cwd, { restore: true });
+				} catch (rollbackError) {
+					failure = await reportFailedRollback(runtime, rollbackError);
+					return false;
+				}
+				failure = await usage(`Move failed: ${errorMessage(err)}`, runtime);
+				return false;
+			}
+			return true;
+		});
 	} catch (err) {
-		try {
-			await runtime.sessionManager.rollbackMove(previousState);
-			memoryWarning = await rescopeHeadlessToCwd(runtime, previousState.cwd, { restore: true });
-		} catch (rollbackError) {
-			return reportFailedRollback(runtime, rollbackError);
-		}
-		failure = await usage(`Move failed: ${errorMessage(err)}`, runtime);
+		return usage(`Move failed: ${errorMessage(err)}`, runtime);
 	}
-	if (!failure) {
+	if (committed && !failure) {
 		await runtime.notifyConfigChanged?.();
 		await runtime.notifyTitleChanged?.();
 	}
@@ -875,12 +881,15 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			const missing = await requireDirectory(resolvedPath, runtime);
 			if (missing) return missing;
 			// A turn still running would keep issuing tool calls against the directory
-			// being left, so stop it first; the paused drain keeps its withdrawn
-			// messages from restarting a turn in the old cwd while the move lands.
-			if (runtime.session.isStreaming) {
-				await runtime.session.withQueueDrainPaused(() => runtime.session.abort({ reason: USER_INTERRUPT_LABEL }));
-			}
-			const failure = await relocateHeadlessSession(runtime, resolvedPath);
+			// being left, so stop it first; hold the paused drain across relocation so
+			// queued messages cannot start a turn in the old cwd before the move lands.
+			let failure: SlashCommandResult | undefined;
+			await runtime.session.withQueueDrainPaused(async () => {
+				if (runtime.session.isStreaming) {
+					await runtime.session.abort({ goalReason: "internal" });
+				}
+				failure = await relocateHeadlessSession(runtime, resolvedPath);
+			});
 			if (failure) return failure;
 			const cwd = runtime.sessionManager.getCwd();
 			// Neither a move to the directory the session already ran in nor one of an empty session
@@ -902,21 +911,25 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			const branch = command.args.trim() || defaultSessionWorktreeBranch();
 			const sourceCwd = runtime.sessionManager.getCwd();
 			// Creating the worktree and cleaning the source checkout rewrite the directory a
-			// running turn works in, so stop it first; the paused drain keeps its withdrawn
-			// messages from restarting a turn in the source checkout while the move lands.
-			if (runtime.session.isStreaming) {
-				await runtime.session.withQueueDrainPaused(() => runtime.session.abort({ reason: USER_INTERRUPT_LABEL }));
-			}
-			let worktree: SessionWorktree;
-			try {
-				worktree = await createSessionWorktree(sourceCwd, runtime.settings, branch, {
-					session: runtime.sessionManager.getSessionId(),
-				});
-			} catch (err) {
-				return usage(`Worktree creation failed: ${errorMessage(err)}`, runtime);
-			}
-			const failure = await relocateHeadlessSession(runtime, worktree.path);
-			if (failure) return failure;
+			// running turn works in, so stop it first; hold the paused drain across worktree
+			// creation and relocation so queued messages cannot start in the source checkout.
+			let worktree: SessionWorktree | undefined;
+			let failure: SlashCommandResult | undefined;
+			await runtime.session.withQueueDrainPaused(async () => {
+				if (runtime.session.isStreaming) {
+					await runtime.session.abort({ goalReason: "internal" });
+				}
+				try {
+					worktree = await createSessionWorktree(sourceCwd, runtime.settings, branch, {
+						session: runtime.sessionManager.getSessionId(),
+					});
+				} catch (err) {
+					failure = await usage(`Worktree creation failed: ${errorMessage(err)}`, runtime);
+					return;
+				}
+				failure = await relocateHeadlessSession(runtime, worktree.path);
+			});
+			if (failure || !worktree) return failure;
 			const cwd = runtime.sessionManager.getCwd();
 			if (cwd !== sourceCwd) await announceSessionMove(runtime.session, { fromCwd: sourceCwd, cwd });
 			const cleanup = await cleanSourceCheckoutIfConfigured(sourceCwd, runtime.settings);

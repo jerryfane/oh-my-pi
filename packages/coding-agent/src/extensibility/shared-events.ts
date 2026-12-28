@@ -55,6 +55,19 @@ export interface SessionSwitchEvent {
 	previousSessionFile: string | undefined;
 }
 
+/** Fired after moving a session to a new directory */
+export interface SessionMoveEvent {
+	type: "session_move";
+	/** Session file we came from */
+	previousSessionFile: string | undefined;
+	/** Session file after the move */
+	sessionFile: string | undefined;
+	/** Working directory before the move */
+	previousCwd: string;
+	/** Working directory after the move */
+	cwd: string;
+}
+
 /** Fired after successfully clearing the live/model context without changing session identity. */
 export interface SessionClearEvent {
 	type: "session_clear";
@@ -184,6 +197,7 @@ export type SessionEvent =
 	| SessionStartEvent
 	| SessionBeforeSwitchEvent
 	| SessionSwitchEvent
+	| SessionMoveEvent
 	| SessionClearEvent
 	| SessionBeforeBranchEvent
 	| SessionBranchEvent
@@ -313,6 +327,10 @@ export interface AutoRetryStartEvent {
 	delayMs: number;
 	errorMessage: string;
 	errorId?: number;
+	/** True when waiting on a provider usage-limit reset (not a 0 ms credential/model switch). */
+	usageLimit?: boolean;
+	/** Authoritative provider reset timestamp in epoch milliseconds, when known. */
+	resetAtMs?: number;
 }
 
 /** Persisted retry error whose transcript presentation changed when the retry saga settled. */

@@ -9,8 +9,18 @@ import * as sessionWorktree from "@oh-my-pi/pi-coding-agent/session/session-work
 type MoveCtx = InteractiveModeContext & { working: WorkingKind | undefined };
 
 function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void>) {
-	const state = { cwd: sourceDir, movedTo: undefined as string | undefined, completedBtwVisible: true };
-	const captureState = vi.fn(() => ({ cwd: state.cwd, sessionDir: `${sourceDir}/.sessions`, movedTo: state.movedTo }));
+	const state = {
+		cwd: sourceDir,
+		sessionFile: `${sourceDir}/.sessions/session-1.jsonl` as string | undefined,
+		movedTo: undefined as string | undefined,
+		completedBtwVisible: true,
+	};
+	const captureState = vi.fn(() => ({
+		cwd: state.cwd,
+		sessionDir: `${sourceDir}/.sessions`,
+		sessionFile: state.sessionFile,
+		movedTo: state.movedTo,
+	}));
 	const restoreState = vi.fn((snapshot: { cwd: string }) => {
 		state.cwd = snapshot.cwd;
 	});
@@ -27,21 +37,45 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 	const sendCustomMessage = vi.fn(
 		async (_message: { customType?: string; content?: string; display?: boolean; details?: unknown }) => false,
 	);
+	const sessionMoveEvents: Array<{ previousSessionFile: string | undefined; previousCwd: string }> = [];
+	const session = {
+		isStreaming: false,
+		// A session with history: its moves are announced.
+		messages: [{ role: "user", content: "Fix the build", timestamp: 0 }],
+		moveSession: vi.fn(async (cwd: string) => {
+			state.cwd = cwd;
+			state.movedTo = cwd;
+		}),
+		relocateSession: vi.fn(
+			async (
+				cwd: string,
+				rescope: (previousState: {
+					cwd: string;
+					sessionDir: string;
+					sessionFile: string | undefined;
+					movedTo: string | undefined;
+				}) => Promise<boolean>,
+			) => {
+				const previousState = captureState();
+				await session.moveSession(cwd);
+				const committed = await rescope(previousState);
+				if (committed && (previousState.cwd !== state.cwd || previousState.sessionFile !== state.sessionFile)) {
+					sessionMoveEvents.push({
+						previousSessionFile: previousState.sessionFile,
+						previousCwd: previousState.cwd,
+					});
+				}
+				return committed;
+			},
+		),
+		abort: vi.fn(async () => {}),
+		withQueueDrainPaused: vi.fn(async (teardown: () => Promise<void>) => {
+			await teardown();
+		}),
+		sendCustomMessage,
+	};
 	const ctx = {
-		session: {
-			isStreaming: false,
-			// A session with history: its moves are announced.
-			messages: [{ role: "user", content: "Fix the build", timestamp: 0 }],
-			moveSession: vi.fn(async (cwd: string) => {
-				state.cwd = cwd;
-				state.movedTo = cwd;
-			}),
-			abort: vi.fn(async () => {}),
-			withQueueDrainPaused: vi.fn(async (teardown: () => Promise<void>) => {
-				await teardown();
-			}),
-			sendCustomMessage,
-		},
+		session,
 		sessionManager: {
 			getCwd: () => state.cwd,
 			getSessionId: () => "session-1",
@@ -111,6 +145,7 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		rollbackMove,
 		withBtwSessionMove,
 		sendCustomMessage,
+		sessionMoveEvents,
 		expectUnmoved,
 		trackGate,
 	};
@@ -213,7 +248,7 @@ describe("CommandController /wt", () => {
 
 	it("interrupts a running turn before creating the worktree", async () => {
 		await withDirs(async (sourceDir, targetDir) => {
-			const { ctx, state, sendCustomMessage } = createMoveContext(sourceDir);
+			const { ctx, state, sendCustomMessage, sessionMoveEvents } = createMoveContext(sourceDir);
 			const order: string[] = [];
 			Object.defineProperty(ctx.session, "isStreaming", { value: true });
 			ctx.session.withQueueDrainPaused = vi.fn(async (teardown: () => Promise<void>) => {
@@ -239,9 +274,16 @@ describe("CommandController /wt", () => {
 				path: targetDir,
 			});
 
-			// The turn stops before the checkout is rewritten, so no tool call lands in the
-			// source directory while it is being carried over and cleaned.
-			expect(order).toEqual(["pause", "abort", "resume", "create", "move"]);
+			// Queue draining stays paused across abort, worktree creation, and relocation so
+			// queued messages cannot start a turn in the source checkout before the move lands.
+			expect(order).toEqual(["pause", "abort", "create", "move", "resume"]);
+			expect(ctx.session.abort).toHaveBeenCalledWith({ goalReason: "internal" });
+			expect(sessionMoveEvents).toEqual([
+				{
+					previousSessionFile: `${sourceDir}/.sessions/session-1.jsonl`,
+					previousCwd: sourceDir,
+				},
+			]);
 			expect(ctx.showWarning).not.toHaveBeenCalled();
 			expect(sendCustomMessage).toHaveBeenCalledWith(
 				expect.objectContaining({
@@ -296,7 +338,7 @@ describe("CommandController /move", () => {
 
 	it("interrupts a running turn before moving", async () => {
 		await withDirs(async (sourceDir, targetDir) => {
-			const { ctx, state, sendCustomMessage } = createMoveContext(sourceDir);
+			const { ctx, state, sendCustomMessage, sessionMoveEvents } = createMoveContext(sourceDir);
 			const order: string[] = [];
 			Object.defineProperty(ctx.session, "isStreaming", { value: true });
 			ctx.session.withQueueDrainPaused = vi.fn(async (teardown: () => Promise<void>) => {
@@ -315,9 +357,15 @@ describe("CommandController /move", () => {
 
 			await new CommandController(ctx).handleMoveCommand(targetDir);
 
-			// The turn stops inside the paused drain, before the relocation, so nothing
-			// restarts in the directory being left.
-			expect(order).toEqual(["pause", "abort", "resume", "move"]);
+			// Queue draining stays paused across abort and relocation so nothing restarts in the old cwd.
+			expect(order).toEqual(["pause", "abort", "move", "resume"]);
+			expect(ctx.session.abort).toHaveBeenCalledWith({ goalReason: "internal" });
+			expect(sessionMoveEvents).toEqual([
+				{
+					previousSessionFile: `${sourceDir}/.sessions/session-1.jsonl`,
+					previousCwd: sourceDir,
+				},
+			]);
 			expect(ctx.showWarning).not.toHaveBeenCalled();
 			expect(state.movedTo).toBe(targetDir);
 			expect(sendCustomMessage).toHaveBeenCalledTimes(1);
@@ -500,7 +548,7 @@ describe("CommandController /move", () => {
 
 	it("preserves completed BTW state when moving the session fails", async () => {
 		await withDirs(async (sourceDir, targetDir) => {
-			const { ctx, withBtwSessionMove, expectUnmoved } = createMoveContext(sourceDir);
+			const { ctx, withBtwSessionMove, sessionMoveEvents, expectUnmoved } = createMoveContext(sourceDir);
 			const moveSession = vi.fn(async () => {
 				throw new Error("session move denied");
 			});
@@ -509,7 +557,17 @@ describe("CommandController /move", () => {
 			expect(await withBtwSessionMove.mock.results[0]?.value).toBe(false);
 			moveSession.mockClear();
 			expectUnmoved();
+			expect(sessionMoveEvents).toEqual([]);
 			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("session move denied"));
+		});
+	});
+
+	it("does not emit session_move when applyCwdChange fails and rolls back", async () => {
+		await withDirs(async (sourceDir, targetDir) => {
+			const { ctx, sessionMoveEvents } = createMoveContext(sourceDir);
+			ctx.applyCwdChange = vi.fn(async (_cwd: string, options?: { restore?: boolean }) => Boolean(options?.restore));
+			await new CommandController(ctx).handleMoveCommand(targetDir);
+			expect(sessionMoveEvents).toEqual([]);
 		});
 	});
 });

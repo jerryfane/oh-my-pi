@@ -81,6 +81,8 @@ export type AgentSessionEvent =
 			delayMs: number;
 			errorMessage: string;
 			errorId?: number;
+			usageLimit?: boolean;
+			resetAtMs?: number;
 	  }
 	| {
 			type: "auto_retry_end";

@@ -201,6 +201,8 @@ export function extensionEventFromSessionEvent(
 				delayMs: event.delayMs,
 				errorMessage: event.errorMessage,
 				errorId: event.errorId,
+				...(event.usageLimit !== undefined ? { usageLimit: event.usageLimit } : {}),
+				...(event.resetAtMs !== undefined ? { resetAtMs: event.resetAtMs } : {}),
 			};
 		case "auto_retry_end":
 			return {

@@ -4809,6 +4809,14 @@
 				},
 				"errorId": {
 					"type": "integer"
+				},
+				"usageLimit": {
+					"type": "boolean",
+					"description": "True when waiting on a provider usage-limit reset."
+				},
+				"resetAtMs": {
+					"type": "integer",
+					"description": "Authoritative provider reset timestamp in epoch milliseconds, when known."
 				}
 			},
 			"required": [

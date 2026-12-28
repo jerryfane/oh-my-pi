@@ -93,6 +93,28 @@ const TRANSCRIPT_MAX_TOOL_ARGS_BYTES = 16 * 1024;
 const TRANSCRIPT_MAX_TOOL_OUTPUT_BYTES = 64 * 1024;
 const TRANSCRIPT_MAX_TOOL_OUTPUT_LINES = 1000;
 const SAFE_TRANSCRIPT_ID_RE = /^[A-Za-z0-9_.-]+$/;
+
+/**
+ * Herdr pane-binding environment variables stripped from spawned child `agy`
+ * helpers so their lifecycle hooks never overwrite the parent seat's Herdr pane
+ * session or name.
+ */
+const AGY_CHILD_STRIPPED_ENV_KEYS = [
+	"HERDR_PANE_ID",
+	"HERDR_ENV",
+	"HERDR_SOCKET_PATH",
+	"HERDR_TAB_ID",
+	"HERDR_WORKSPACE_ID",
+] as const;
+
+/** Build the child `agy` process environment without parent Herdr pane hooks. */
+function buildAgyChildEnv(): Record<string, string | undefined> {
+	const env: Record<string, string | undefined> = { ...Bun.env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" };
+	for (const key of AGY_CHILD_STRIPPED_ENV_KEYS) {
+		delete env[key];
+	}
+	return env;
+}
 const DISABLED_VALUES = new Set(["off", "false", "none", "disabled", "0"]);
 const DEFAULT_MODEL_VALUES = new Set(["default", "auto", "true", "on", "1"]);
 
@@ -1241,7 +1263,7 @@ async function runSingleAgyStep(params: {
 			descendantDrainMs: POST_EXIT_DRAIN_MS,
 			...(params.abortSignal ? { signal: params.abortSignal } : {}),
 			...(remainingMs !== undefined ? { timeout: remainingMs } : {}),
-			env: { ...Bun.env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+			env: buildAgyChildEnv(),
 		});
 
 		params.onProcessAttached?.({
