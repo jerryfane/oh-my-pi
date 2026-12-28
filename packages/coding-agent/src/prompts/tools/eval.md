@@ -29,7 +29,7 @@ wait(handles, timeout?=None, raise_errors?=True); JS: await wait(…) — agent/
 await tool.<name>(args) — session tool; `args` is its parameter object
 sh(command, timeout?); JS: await sh(…) or await sh`cmd ${arg}` — embedded bash engine, runs to completion (never backgrounded)
   returns stdout+stderr; non-zero exit raises ShellError (.exit_code/.exitCode, .output)
-  JS interpolations are shell-quoted; each call starts in the session cwd
+  JS interpolations are shell-quoted; each call starts in the session cwd; external commands are direct children of omp (never signal `$PPID`/`getppid()`)
 ```
 {% else %}
 `await` marks async helpers; the rest are sync.
@@ -41,7 +41,7 @@ read(path, offset?, limit?)  write(path, content)  output(*ids, format?, query?,
 wait(handles, timeout?=None, raise_errors?=True) — agent/completion barrier, ordered results; `raise_errors=False` retains failures.
 await tool.<name>(args) — session tool; `args` is its parameter object
 sh(command, timeout?) — embedded bash engine, runs to completion (never backgrounded)
-  returns stdout+stderr; non-zero exit raises ShellError (`.exit_code`, `.output`); each call starts in the session cwd
+  returns stdout+stderr; non-zero exit raises ShellError (`.exit_code`, `.output`); each call starts in the session cwd; external commands are direct children of omp (never signal `$PPID`/`getppid()`)
 ```
 {% endif %}
 {% if js %}
@@ -53,7 +53,7 @@ await wait(handles, { timeout?, raiseErrors? }) — agent/completion barrier, or
 await tool.<name>(args) — session tool; `args` is its parameter object
 await sh(command, { timeout? })  await sh`cmd ${arg}` — embedded bash engine, runs to completion (never backgrounded)
   resolves to stdout+stderr; non-zero exit throws ShellError (`.exitCode`, `.output`)
-  interpolations are shell-quoted; each call starts in the session cwd
+  interpolations are shell-quoted; each call starts in the session cwd; external commands are direct children of omp (never signal `$PPID`/`getppid()`)
 ```
 {% endif %}
 {% endif %}

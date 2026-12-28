@@ -3985,8 +3985,15 @@ export class TurnRecovery {
 		}
 
 		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });
+		const isUsageLimit = AIError.is(id, AIError.Flag.UsageLimit);
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
-		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;
+		const usageResetDeadline = isUsageLimit ? Date.now() + delayMs : undefined;
+		const waitingForUsageLimit = isUsageLimit && !switchedCredential && !switchedModel && delayMs > 0;
+		const resetAtMs =
+			waitingForUsageLimit &&
+			(parsedRetryAfterMs !== undefined || recordedUsageLimitOutcome?.reportResetAtMs !== undefined)
+				? usageResetDeadline
+				: undefined;
 
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_start",
@@ -3995,6 +4002,7 @@ export class TurnRecovery {
 			delayMs,
 			errorMessage,
 			errorId: message.errorId,
+			...(waitingForUsageLimit ? { usageLimit: true, ...(resetAtMs !== undefined ? { resetAtMs } : {}) } : {}),
 		});
 		if (this.#retryCancelRequested || this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
 			return this.#endCancelledRetry();

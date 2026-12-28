@@ -16437,6 +16437,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
 	}
 
+	/** Emit `session_move` to extensions once a session relocation has committed without rollback. */
+	async notifySessionMove(previous: { previousSessionFile: string | undefined; previousCwd: string }): Promise<void> {
+		if (!this.#extensionRunner) return;
+		await this.#extensionRunner.emit({
+			type: "session_move",
+			previousSessionFile: previous.previousSessionFile,
+			sessionFile: this.sessionManager.getSessionFile(),
+			previousCwd: previous.previousCwd,
+			cwd: this.sessionManager.getCwd(),
+		});
+	}
+
 	// =========================================================================
 	// Model Management
 	// =========================================================================

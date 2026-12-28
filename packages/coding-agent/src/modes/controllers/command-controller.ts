@@ -52,7 +52,6 @@ import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod } from "../../session/compaction/presentation";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
-import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { announceSessionMove, isEmptySession } from "../../session/session-move-notice";
 import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
@@ -1896,7 +1895,7 @@ export class CommandController {
 			// being left, so stop it first; the paused drain keeps its withdrawn
 			// messages from restarting a turn in the old cwd while the move lands.
 			if (this.ctx.session.isStreaming) {
-				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
+				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ goalReason: "internal" }));
 			}
 			return this.#relocateSession(resolvedPath);
 		});
@@ -1931,7 +1930,7 @@ export class CommandController {
 			// running turn works in, so stop it first; the paused drain keeps its withdrawn
 			// messages from restarting a turn in the source checkout while the move lands.
 			if (this.ctx.session.isStreaming) {
-				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
+				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ goalReason: "internal" }));
 			}
 			this.ctx.showWorking("maintenance", {
 				label: `Creating worktree on ${branchName}…`,
@@ -2044,6 +2043,10 @@ export class CommandController {
 				return false;
 			}
 
+			await this.ctx.session.notifySessionMove?.({
+				previousSessionFile: previousState.sessionFile,
+				previousCwd: previousState.cwd,
+			});
 			this.ctx.updateEditorBorderColor();
 			await this.ctx.reloadTodos();
 			return true;

@@ -3708,4 +3708,65 @@ console.log(JSON.stringify({ event: "result", result: { conversation_id: "conv-c
 		expect(wtCaptured).toContain("SUBPKG_CONTEXT_KEPT");
 		expect(wtCaptured).toContain("SUBPKG_RULE_KEPT");
 	}, 30_000);
+
+	it("strips HERDR_* pane-binding env vars from spawned child agy processes", async () => {
+		const root = await makeTempDir("agy-herdr-env-");
+		const capturedEnvPath = path.join(root, "captured-env.json");
+		const fakeAgy = await createFakeAgyBinary(
+			root,
+			`
+${READ_FIRST_STDIN_PROMPT_SNIPPET}
+await readFirstPrompt();
+await Bun.write(${JSON.stringify(capturedEnvPath)}, JSON.stringify({
+	HERDR_PANE_ID: Bun.env.HERDR_PANE_ID ?? null,
+	HERDR_ENV: Bun.env.HERDR_ENV ?? null,
+	HERDR_SOCKET_PATH: Bun.env.HERDR_SOCKET_PATH ?? null,
+	HERDR_TAB_ID: Bun.env.HERDR_TAB_ID ?? null,
+	HERDR_WORKSPACE_ID: Bun.env.HERDR_WORKSPACE_ID ?? null,
+	AGY_CLI_DISABLE_AUTO_UPDATE: Bun.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null,
+	OMP_HERDR_ENV_CONTROL: Bun.env.OMP_HERDR_ENV_CONTROL ?? null,
+}));
+console.log(JSON.stringify({ event: "init", conversation_id: "herdr-strip-1", init: { model: "gemini-4-neon-medium" } }));
+console.log(JSON.stringify({ event: "result", result: { conversation_id: "herdr-strip-1", status: "SUCCESS", response: "OK" } }));
+`,
+		);
+		const settings = makeSettings(fakeAgy, { task: "gemini-4-neon-medium" });
+		const savedEnv: Record<string, string | undefined> = {};
+		const injected: Record<string, string> = {
+			HERDR_PANE_ID: "w1:pE6",
+			HERDR_ENV: "1",
+			HERDR_SOCKET_PATH: "/tmp/herdr-test.sock",
+			HERDR_TAB_ID: "w1:t1",
+			HERDR_WORKSPACE_ID: "w1",
+			OMP_HERDR_ENV_CONTROL: "preserved-value",
+		};
+		for (const [k, v] of Object.entries(injected)) {
+			savedEnv[k] = process.env[k];
+			process.env[k] = v;
+		}
+		try {
+			const res = await runSubprocess({
+				cwd: root,
+				agent: makeAgent({ name: "task" }),
+				task: "Return OK",
+				index: 0,
+				id: "HerdrStrip-1",
+				settings,
+			});
+			expect(res.exitCode).toBe(0);
+			const childEnv = JSON.parse(await fs.readFile(capturedEnvPath, "utf8")) as Record<string, string | null>;
+			expect(childEnv.HERDR_PANE_ID).toBeNull();
+			expect(childEnv.HERDR_ENV).toBeNull();
+			expect(childEnv.HERDR_SOCKET_PATH).toBeNull();
+			expect(childEnv.HERDR_TAB_ID).toBeNull();
+			expect(childEnv.HERDR_WORKSPACE_ID).toBeNull();
+			expect(childEnv.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("1");
+			expect(childEnv.OMP_HERDR_ENV_CONTROL).toBe("preserved-value");
+		} finally {
+			for (const [k, prev] of Object.entries(savedEnv)) {
+				if (prev === undefined) delete process.env[k];
+				else process.env[k] = prev;
+			}
+		}
+	}, 20_000);
 });

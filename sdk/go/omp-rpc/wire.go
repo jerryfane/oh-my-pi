@@ -4776,6 +4776,10 @@ type AutoRetryStartEvent struct {
 	DelayMs      int64  `json:"delayMs"`
 	ErrorMessage string `json:"errorMessage"`
 	ErrorID      *int64 `json:"errorId,omitempty"`
+	// True when waiting on a provider usage-limit reset.
+	UsageLimit *bool `json:"usageLimit,omitempty"`
+	// Authoritative provider reset timestamp in epoch milliseconds, when known.
+	ResetAtMs *int64 `json:"resetAtMs,omitempty"`
 }
 
 func (v *AutoRetryStartEvent) UnmarshalJSON(data []byte) error {
@@ -4791,6 +4795,8 @@ func (v *AutoRetryStartEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("delayMs", &out.DelayMs)
 	d.required("errorMessage", &out.ErrorMessage)
 	d.optional("errorId", &out.ErrorID)
+	d.optional("usageLimit", &out.UsageLimit)
+	d.optional("resetAtMs", &out.ResetAtMs)
 	if d.err != nil {
 		return d.err
 	}

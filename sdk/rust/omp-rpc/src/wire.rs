@@ -4314,6 +4314,12 @@ pub struct AutoRetryStartEvent {
 	pub error_message: String,
 	#[serde(rename = "errorId", default, skip_serializing_if = "Option::is_none")]
 	pub error_id: Option<i64>,
+	/// True when waiting on a provider usage-limit reset.
+	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
+	pub usage_limit: Option<bool>,
+	/// Authoritative provider reset timestamp in epoch milliseconds, when known.
+	#[serde(rename = "resetAtMs", default, skip_serializing_if = "Option::is_none")]
+	pub reset_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -9,8 +9,18 @@ import * as sessionWorktree from "@oh-my-pi/pi-coding-agent/session/session-work
 type MoveCtx = InteractiveModeContext & { working: WorkingKind | undefined };
 
 function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void>) {
-	const state = { cwd: sourceDir, movedTo: undefined as string | undefined, completedBtwVisible: true };
-	const captureState = vi.fn(() => ({ cwd: state.cwd, sessionDir: `${sourceDir}/.sessions`, movedTo: state.movedTo }));
+	const state = {
+		cwd: sourceDir,
+		sessionFile: `${sourceDir}/.sessions/session-1.jsonl` as string | undefined,
+		movedTo: undefined as string | undefined,
+		completedBtwVisible: true,
+	};
+	const captureState = vi.fn(() => ({
+		cwd: state.cwd,
+		sessionDir: `${sourceDir}/.sessions`,
+		sessionFile: state.sessionFile,
+		movedTo: state.movedTo,
+	}));
 	const restoreState = vi.fn((snapshot: { cwd: string }) => {
 		state.cwd = snapshot.cwd;
 	});
@@ -36,6 +46,7 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 				state.cwd = cwd;
 				state.movedTo = cwd;
 			}),
+			notifySessionMove: vi.fn(async () => {}),
 			abort: vi.fn(async () => {}),
 			withQueueDrainPaused: vi.fn(async (teardown: () => Promise<void>) => {
 				await teardown();
@@ -242,6 +253,11 @@ describe("CommandController /wt", () => {
 			// The turn stops before the checkout is rewritten, so no tool call lands in the
 			// source directory while it is being carried over and cleaned.
 			expect(order).toEqual(["pause", "abort", "resume", "create", "move"]);
+			expect(ctx.session.abort).toHaveBeenCalledWith({ goalReason: "internal" });
+			expect(ctx.session.notifySessionMove).toHaveBeenCalledWith({
+				previousSessionFile: `${sourceDir}/.sessions/session-1.jsonl`,
+				previousCwd: sourceDir,
+			});
 			expect(ctx.showWarning).not.toHaveBeenCalled();
 			expect(sendCustomMessage).toHaveBeenCalledWith(
 				expect.objectContaining({
@@ -318,6 +334,11 @@ describe("CommandController /move", () => {
 			// The turn stops inside the paused drain, before the relocation, so nothing
 			// restarts in the directory being left.
 			expect(order).toEqual(["pause", "abort", "resume", "move"]);
+			expect(ctx.session.abort).toHaveBeenCalledWith({ goalReason: "internal" });
+			expect(ctx.session.notifySessionMove).toHaveBeenCalledWith({
+				previousSessionFile: `${sourceDir}/.sessions/session-1.jsonl`,
+				previousCwd: sourceDir,
+			});
 			expect(ctx.showWarning).not.toHaveBeenCalled();
 			expect(state.movedTo).toBe(targetDir);
 			expect(sendCustomMessage).toHaveBeenCalledTimes(1);
@@ -509,7 +530,17 @@ describe("CommandController /move", () => {
 			expect(await withBtwSessionMove.mock.results[0]?.value).toBe(false);
 			moveSession.mockClear();
 			expectUnmoved();
+			expect(ctx.session.notifySessionMove).not.toHaveBeenCalled();
 			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("session move denied"));
+		});
+	});
+
+	it("does not emit session_move when applyCwdChange fails and rolls back", async () => {
+		await withDirs(async (sourceDir, targetDir) => {
+			const { ctx } = createMoveContext(sourceDir);
+			ctx.applyCwdChange = vi.fn(async (_cwd: string, options?: { restore?: boolean }) => Boolean(options?.restore));
+			await new CommandController(ctx).handleMoveCommand(targetDir);
+			expect(ctx.session.notifySessionMove).not.toHaveBeenCalled();
 		});
 	});
 });

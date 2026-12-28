@@ -383,6 +383,10 @@ async function relocateHeadlessSession(
 		failure = await usage(`Move failed: ${errorMessage(err)}`, runtime);
 	}
 	if (!failure) {
+		await runtime.session.notifySessionMove?.({
+			previousSessionFile: previousState.sessionFile,
+			previousCwd: previousState.cwd,
+		});
 		await runtime.notifyConfigChanged?.();
 		await runtime.notifyTitleChanged?.();
 	}

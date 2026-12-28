@@ -114,6 +114,8 @@ export const eventDefs = {
 		delayMs: "number.integer",
 		errorMessage: "string",
 		"errorId?": "number.integer",
+		"usageLimit?": doc("boolean", "True when waiting on a provider usage-limit reset."),
+		"resetAtMs?": doc("number.integer", "Authoritative provider reset timestamp in epoch milliseconds, when known."),
 	},
 	AutoRetryEndEvent: {
 		type: "'auto_retry_end'",

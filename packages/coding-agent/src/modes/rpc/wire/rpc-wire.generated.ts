@@ -1149,6 +1149,10 @@ export interface AutoRetryStartEvent {
 	delayMs: number;
 	errorMessage: string;
 	errorId?: number;
+	/** True when waiting on a provider usage-limit reset. */
+	usageLimit?: boolean;
+	/** Authoritative provider reset timestamp in epoch milliseconds, when known. */
+	resetAtMs?: number;
 }
 
 export interface AutoRetryEndEvent {
