@@ -8009,6 +8009,7 @@ export class SessionMaintenance {
 									provider: candidate.provider,
 									modelId: candidate.id,
 									sessionId: this.#host.sessionId(),
+									baseUrl: candidate.baseUrl,
 								}).until(Date.now() + delayMs, autoCompactionSignal);
 							} else {
 								await scheduler.wait(delayMs, { signal: autoCompactionSignal });

@@ -3431,6 +3431,7 @@ export class TurnRecovery {
 						provider: limitedModel.provider,
 						modelId: limitedModel.id,
 						sessionId: this.#host.sessionId(),
+						baseUrl: limitedModel.baseUrl,
 					})
 				: undefined;
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
