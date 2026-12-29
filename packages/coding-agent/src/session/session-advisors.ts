@@ -162,6 +162,13 @@ const ADVISOR_CODEX_SSE_MAX_ATTEMPTS = 1;
 const ADVISOR_SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 /** Long quota windows can exceed the platform's single-timer limit. */
 const MAX_ADVISOR_QUOTA_TIMER_MS = 2_147_483_647;
+/**
+ * Quiet window after a user interrupt (Escape) during which explicit
+ * turn-triggering idle extension asides (such as inbox wakes) fold into
+ * context instead of immediately restarting a stopped session. Once elapsed
+ * without another interrupt, a new `triggerTurn: true` aside wakes the seat.
+ */
+export const POST_INTERRUPT_TRIGGER_ASIDE_QUIET_MS = 5 * 60_000;
 
 export interface AdvisorUsageLimitWaitArgs {
 	retryAtMs?: number;
@@ -671,6 +678,7 @@ export class SessionAdvisors {
 	/** Holds recorder writes behind the active resume-cost byte snapshot. */
 	#advisorCostSnapshotBarrier: Promise<void> | undefined;
 	#advisorAutoResumeSuppressed = false;
+	#advisorAutoResumeSuppressedAt: number | undefined;
 	#preserveAdvisorAdvice = false;
 	#preserveTerminalYieldAdvice = false;
 	/** Routes late advice against a finished run through the boundary-flush continuation policy during unwind. */
@@ -1070,6 +1078,28 @@ export class SessionAdvisors {
 
 	set autoResumeSuppressed(value: boolean) {
 		this.#advisorAutoResumeSuppressed = value;
+		this.#advisorAutoResumeSuppressedAt = value ? Date.now() : undefined;
+	}
+
+	/**
+	 * Whether a user interrupt still suppresses an idle `deliverAs: "aside"`.
+	 * Passive/internal asides (`triggerTurn` false/omitted) stay suppressed until
+	 * the next user turn. Explicit `triggerTurn: true` extension wakes (e.g.
+	 * inbox notifications) stay suppressed for {@link POST_INTERRUPT_TRIGGER_ASIDE_QUIET_MS}
+	 * after the interrupt, then release suppression so unattended seats cannot
+	 * remain permanently deaf after one Escape.
+	 */
+	shouldSuppressIdleAside(triggerTurn: boolean, nowMs = Date.now()): boolean {
+		if (!this.#advisorAutoResumeSuppressed) return false;
+		if (
+			triggerTurn &&
+			this.#advisorAutoResumeSuppressedAt !== undefined &&
+			nowMs - this.#advisorAutoResumeSuppressedAt >= POST_INTERRUPT_TRIGGER_ASIDE_QUIET_MS
+		) {
+			this.autoResumeSuppressed = false;
+			return false;
+		}
+		return true;
 	}
 
 	/** Tracks persistence of a visible advisor card emitted outside the primary loop. */
@@ -1207,6 +1237,7 @@ export class SessionAdvisors {
 		this.#advisorContinuation = undefined;
 		this.#advisorInterruptImmuneTurnStart = undefined;
 		this.#advisorAutoResumeSuppressed = false;
+		this.#advisorAutoResumeSuppressedAt = undefined;
 		this.#advisorBoundaryNotes = [];
 		this.#advisorBoundaryGuidanceLastTurn = undefined;
 		this.#host.yieldQueue.clear("advisor");

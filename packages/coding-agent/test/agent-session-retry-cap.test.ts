@@ -895,6 +895,98 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "continued" }]);
 	});
 
+	it.each([
+		{
+			name: "resumes a multi-day usage wait when cached usage turns free early",
+			recoversEarly: true,
+			resetInMs: 5 * DAY + 19 * 3_600_000,
+		},
+		{
+			name: "keeps waiting through a usage wait while cached usage stays exhausted",
+			recoversEarly: false,
+			resetInMs: 2 * 3_600_000,
+		},
+	])("$name", async ({ recoversEarly, resetInMs }) => {
+		const provider = "openai-codex";
+		const sessionId = `codex-early-usage-recovery-${recoversEarly}`;
+		const recoversAtOffsetMs = 80 * 60_000;
+		const startMs = Date.now();
+		let usagePolls = 0;
+		const usageProvider = {
+			...openaiCodexUsageProvider,
+			fetchUsage: async () => {
+				usagePolls++;
+				const nowMs = Date.now();
+				const free = recoversEarly && nowMs - startMs >= recoversAtOffsetMs;
+				return {
+					provider,
+					fetchedAt: nowMs,
+					account: { accountId: "primary" },
+					metadata: { allowed: free, limitReached: !free },
+					limits: [
+						{
+							id: "openai-codex:primary",
+							label: "5h",
+							scope: { provider, windowId: "5h", shared: true },
+							window: { id: "5h", label: "5h", durationMs: 5 * 3_600_000, resetsAt: startMs + resetInMs },
+							amount: {
+								unit: "percent" as const,
+								used: free ? 5 : 100,
+								limit: 100,
+								remaining: free ? 95 : 0,
+								usedFraction: free ? 0.05 : 1,
+							},
+							status: (free ? "ok" : "exhausted") as "ok" | "exhausted",
+						},
+					],
+				};
+			},
+		};
+		const storage = await isolatedStorage({
+			usageProviderResolver: id => (id === provider ? usageProvider : undefined),
+		});
+		await storage.credentials.set(provider, [
+			{
+				type: "oauth",
+				access: "access-primary",
+				refresh: "refresh-primary",
+				expires: startMs + 30 * DAY,
+				accountId: "primary",
+			},
+		]);
+
+		const keys: string[] = [];
+		const { session, times, events } = retrySession({
+			model: CODEX,
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+			pool: sessionId,
+			settings: WAIT_FOR_RESET,
+			clock: false,
+			replies: ({ options: request }) => {
+				keys.push(keyOf(request));
+				if (keys.length === 1) {
+					return { throw: `429 Usage limit reached. retry-after-ms=${resetInMs}` };
+				}
+				return { content: ["continued"] };
+			},
+		});
+		mockSchedulerWaitWithClock();
+
+		await turn(session, "Go");
+		expect(events("auto_retry_start")).toHaveLength(1);
+		expect(keys).toEqual(["access-primary", "access-primary"]);
+		expect(usagePolls).toBeGreaterThanOrEqual(1);
+		const waitedMs = times[1] - times[0];
+		if (recoversEarly) {
+			expect(waitedMs).toBeGreaterThanOrEqual(recoversAtOffsetMs);
+			expect(waitedMs).toBeLessThan(recoversAtOffsetMs + 15 * 60_000);
+			expect(waitedMs).toBeLessThan(resetInMs);
+			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "continued" }]);
+		} else {
+			expect(waitedMs).toBeGreaterThanOrEqual(resetInMs);
+		}
+	});
+
 	it("keeps a fallback chain off its primary until the reported usage reset", async () => {
 		// Returning on the 30-minute heuristic would hit a still-exhausted primary and switch models twice.
 		const startMs = Date.now();

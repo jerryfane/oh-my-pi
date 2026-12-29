@@ -465,6 +465,55 @@ describe("AgentSession aside delivery", () => {
 		expect(transcriptCount(session, "SUPPRESSED_ASIDE")).toBe(1);
 	});
 
+	it("sendCustomMessage(deliverAs: 'aside', triggerTurn: true) wakes an interrupted idle session after the quiet window while keeping immediate and passive asides suppressed", async () => {
+		const baseNow = Date.now();
+		let nowMs = baseNow;
+		const nowSpy = spyOn(Date, "now").mockImplementation(() => nowMs);
+		try {
+			const slow = createSlowTool();
+			const { session, mock } = createSession({ responses: [slowCall, { content: ["woke"] }], tools: [slow.tool] });
+			const run = session.prompt("go");
+			await slow.started.promise;
+			slow.release.resolve();
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await run.catch(() => {});
+			await session.waitForIdle();
+			const callsBefore = mock.calls.length;
+
+			// Immediately after Escape, even an explicit triggerTurn aside folds without starting a turn.
+			const immediate = await session.sendCustomMessage(extAside("IMMEDIATE_TRIGGER_ASIDE"), {
+				deliverAs: "aside",
+				triggerTurn: true,
+			});
+			expect(immediate).toBe(false);
+			expect(mock.calls).toHaveLength(callsBefore);
+			expect(transcriptCount(session, "IMMEDIATE_TRIGGER_ASIDE")).toBe(1);
+
+			// Once the quiet window elapses, passive asides (without triggerTurn) stay folded,
+			// while an explicit triggerTurn aside wakes the seat and sees earlier folded entries.
+			nowMs = baseNow + 5 * 60_000;
+			const latePassive = await session.sendCustomMessage(extAside("LATE_PASSIVE_ASIDE"), {
+				deliverAs: "aside",
+			});
+			expect(latePassive).toBe(false);
+			expect(mock.calls).toHaveLength(callsBefore);
+
+			const lateWake = await session.sendCustomMessage(extAside("LATE_INBOX_WAKE"), {
+				deliverAs: "aside",
+				triggerTurn: true,
+			});
+			await session.waitForIdle();
+			expect(lateWake).toBe(true);
+			expect(mock.calls).toHaveLength(callsBefore + 1);
+			const modelPrompt = sent(mock, callsBefore);
+			expect(modelPrompt).toContain("IMMEDIATE_TRIGGER_ASIDE");
+			expect(modelPrompt).toContain("LATE_PASSIVE_ASIDE");
+			expect(modelPrompt).toContain("LATE_INBOX_WAKE");
+		} finally {
+			nowSpy.mockRestore();
+		}
+	});
+
 	it("sendCustomMessage(deliverAs: 'aside') reports false when the agent-initiated turn never dispatches", async () => {
 		// An abort racing the usage-aware preflight returns before agent.prompt; callers treating the
 		// boolean as proof of dispatched work (RPC's hasAgentMessageTask gate) must see false.

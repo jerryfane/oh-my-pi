@@ -14400,13 +14400,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordWithoutTurn([normalizedAppMessage]);
 				return false;
 			}
-			if (this.#advisors.autoResumeSuppressed) {
-				// A user interrupt (Esc) is still in effect. isStreaming was true when this method
-				// was entered but image normalization above outlasted the interrupt, landing here
-				// instead of the streaming branch's queueAside — starting a fresh autonomous turn
-				// would undo the user's deliberate stop. Fold into context (same event-emitting path
-				// as the plan-mode branch above) and stay user-driven, matching
-				// #resumeStrandedIrcAsides's post-interrupt fold branch.
+			if (this.#advisors.shouldSuppressIdleAside(options?.triggerTurn === true)) {
+				// A user interrupt (Esc) is still in effect. Passive asides (and explicit
+				// triggerTurn asides arriving right after Esc) fold into context rather than
+				// undoing the user's deliberate stop; once the post-interrupt quiet window
+				// elapses, a new explicit triggerTurn aside wakes the idle seat normally.
 				this.#recordWithoutTurn([normalizedAppMessage]);
 				return false;
 			}
