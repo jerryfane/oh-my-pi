@@ -37,6 +37,7 @@
 import type { AssistantMessage, Message, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import {
 	compactShakeText,
+	DEFAULT_PROSE_MIN_TOKENS,
 	shakeBlockRanges,
 	shakeCollapsedExchangeNote,
 	shakeCompactFooter,
@@ -48,11 +49,11 @@ import type { AgentMessage } from "../types";
 import type { CustomMessageEntry, SessionEntry, SessionMessageEntry } from "./entries";
 import { invalidateMessageCache } from "./message-cache";
 import {
+	BASE_PROTECTED_TOOLS,
 	collectToolCallsById,
 	getToolResultMessage,
 	isArtifactRecoveryToolResult,
 	isProtectedToolResult,
-	isSkillReadToolResult,
 	type ProtectedToolMatcher,
 } from "./tool-protection";
 
@@ -62,7 +63,7 @@ export interface ShakeConfig {
 	/** Only shake when total estimated savings meets this threshold. */
 	minSavings: number;
 	/** Tool-result protection matchers. String entries protect every result from that tool; predicates may inspect the paired tool call. */
-	protectedTools: ProtectedToolMatcher[];
+	protectedTools: readonly ProtectedToolMatcher[];
 	/** Minimum token size for a fenced/XML block to be eligible. */
 	fenceMinTokens: number;
 	/**
@@ -102,7 +103,7 @@ export interface ShakeConfig {
 export const DEFAULT_SHAKE_CONFIG: ShakeConfig = {
 	protectTokens: 16_000,
 	minSavings: 4_000,
-	protectedTools: ["skill", isSkillReadToolResult, isArtifactRecoveryToolResult],
+	protectedTools: [...BASE_PROTECTED_TOOLS, isArtifactRecoveryToolResult],
 	fenceMinTokens: 400,
 };
 
@@ -115,7 +116,7 @@ export const DEFAULT_SHAKE_CONFIG: ShakeConfig = {
 export const AGGRESSIVE_SHAKE_CONFIG: ShakeConfig = {
 	protectTokens: 4_000,
 	minSavings: 0,
-	protectedTools: ["skill", isSkillReadToolResult],
+	protectedTools: BASE_PROTECTED_TOOLS,
 	fenceMinTokens: 400,
 };
 
@@ -166,8 +167,6 @@ function resolveCollapsedExchangeNote(toolName: string, replacement: string): st
 }
 /** Default {@link ShakeConfig.toolCallArgMinTokens}. */
 const DEFAULT_TOOL_CALL_ARG_MIN_TOKENS = 200;
-/** Default minimum tokens for a prose block to be considered during Stage 4 deep trim. */
-const DEFAULT_PROSE_MIN_TOKENS = 600;
 /** Fraction of non-dead-weight eligible regions kept structurally compacted in unbudgeted progressive `/shake`. */
 const UNBUDGETED_COMPACT_TOP_FRACTION = 0.3;
 /** Minimum relative token reduction required for Stage 2 structural compaction to beat keeping/eliding. */

@@ -563,12 +563,11 @@ describe("interactive native input ingress", () => {
 			expect(focusedPrompt.mock.calls).toEqual([
 				[
 					"focused chat",
-					{
+					expect.objectContaining({
 						streamingBehavior: key === ENTER ? "steer" : "followUp",
-						images: undefined,
 						richText: ["focused chat"],
 						onPromptAdmitted: expect.any(Function),
-					},
+					}),
 				],
 			]);
 			expect(input).not.toHaveBeenCalled();

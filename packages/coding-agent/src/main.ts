@@ -889,6 +889,8 @@ async function runInteractiveMode(
 			show[notify.kind].call(mode, notify.message);
 		}
 
+		mode.watchLoginExpiry();
+
 		if (offersStartupWorktree) await mode.maybeAutoCreateWorktree();
 
 		if (foreignConfigTools.length > 0) {
@@ -1957,7 +1959,7 @@ export async function runRootCommand(
 		createAuthStorageSettingsSync(settingsInstance, authStorage, modelRegistry);
 		// The tool UIs of rpc-ui and ACP cannot show the PTY overlay: their `custom()` resolves to undefined.
 		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui" || parsedArgs.mode === "acp") Bun.env.PI_NO_PTY = "1";
-		if (parsedArgs.noTitle || isRpcMode(parsedArgs.mode) || parsedArgs.mode === "acp") Bun.env.PI_NO_TITLE = "1";
+		if (parsedArgs.noTitle || isRpcMode(parsedArgs.mode)) Bun.env.PI_NO_TITLE = "1";
 
 		logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
 
@@ -2253,7 +2255,7 @@ export async function runRootCommand(
 				backgroundLifecycle: isInteractive ? "interactive" : "externalHost",
 				waitShellJobs: parsedArgs.waitAsync === true && !isInteractive && !isProtocolMode,
 				printMode: !isInteractive && !isProtocolMode,
-				autoTitle: isInteractive,
+				autoTitle: isInteractive || mode === "acp",
 				showsTitle: isProtocolMode,
 				deferHintCompression: isInteractive,
 				settings: settingsInstance,

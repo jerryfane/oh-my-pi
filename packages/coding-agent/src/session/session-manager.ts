@@ -3,6 +3,7 @@ import type { Settings } from "../config/settings";
 import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type {
 	ImageContent,
 	Message,
@@ -160,7 +161,7 @@ import {
 } from "./session-listing";
 import {
 	loadSessionFile,
-	normalizeAssistantUsage,
+	normalizeAssistantMessage,
 	parseSessionContent,
 	readSessionHeaderId,
 	resolveBlobRefsInEntries,
@@ -493,11 +494,11 @@ function resolveBreadcrumbToInteractiveRoot(sessionFile: string): string {
 	return current;
 }
 
-/** Complete incomplete assistant usage in loaded history; returns how many messages were repaired. */
-function normalizeLoadedUsage(entries: SessionEntry[]): number {
+/** Complete incomplete assistant messages in loaded history; returns how many were repaired. */
+function normalizeLoadedMessages(entries: SessionEntry[]): number {
 	let repaired = 0;
 	for (const entry of entries) {
-		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
+		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantMessage(entry.message)) {
 			repaired++;
 		}
 	}
@@ -1358,6 +1359,8 @@ export class SessionManager {
 	#recapJournalPath: string | undefined;
 
 	#sessionId = "";
+	/** Ids this conversation had before {@link #moveOffSessionFile} gave it a new one; see {@link continuesSession}. */
+	#movedOffSessionIds: string[] = [];
 	/**
 	 * Parent-derived sibling family candidate stashed by the Task executor once
 	 * the child session exists. Session-scoped and non-persisted: the header
@@ -1515,6 +1518,8 @@ export class SessionManager {
 	 * in a terminal never picks its sessions.
 	 */
 	readonly #origin: SessionOrigin | undefined;
+	/** Stamped as header `threadId` on every session this manager starts; see {@link joinThread}. */
+	#threadId: string | undefined;
 	/**
 	 * The last breadcrumb this manager wrote marked a lazy fresh session whose
 	 * JSONL is not yet on disk. Cleared (and the crumb re-stamped non-fresh) once
@@ -2126,6 +2131,7 @@ export class SessionManager {
 		const from = this.#sessionFile as string;
 		const previousSessionId = this.#sessionId;
 		const timestamp = nowIso();
+		this.#movedOffSessionIds.push(previousSessionId);
 		this.#sessionId = mintSessionId();
 		this.#taskSiblingCandidate = undefined;
 		const to = path.join(path.dirname(from), `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
@@ -2137,6 +2143,7 @@ export class SessionManager {
 			timestamp: _timestamp,
 			parentSession: _parent,
 			continuationOf: _of,
+			threadId: _thread,
 			...carried
 		} = this.#header;
 		this.#header = {
@@ -2145,6 +2152,7 @@ export class SessionManager {
 			timestamp,
 			parentSession: previousSessionId,
 			continuationOf: previousSessionId,
+			threadId: this.#threadId,
 			...carried,
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 		};
@@ -2837,9 +2845,8 @@ export class SessionManager {
 
 	/**
 	 * Shared fenced atomic-rewrite loop used by `#rewriteAtomically` and the
-	 * `#persistTitleChangeEntry` fallback. Holds `#atomicRewriteActive` across
-	 * the writer close and the full-file replace, and loops on
-	 * `#atomicRewriteDirty` so any fenced append that lands during the rewrite
+	 * `#persistTitleChangeEntry` fallback. Fences the writer close and full-file
+	 * replace, and loops on `#atomicRewriteDirty` so any fenced append
 	 * is captured before the task resolves. On a store that defers its
 	 * publishes, entries recorded while the body published follow it as one
 	 * append when they are all the body lacks, instead of another full
@@ -2849,14 +2856,15 @@ export class SessionManager {
 	 */
 	async #runFencedAtomicRewrite(epoch: number): Promise<boolean> {
 		if (this.#released) return false;
-		this.#atomicRewriteFenceEpoch = epoch;
 		// The first body holds every entry recorded before it, those that waited
 		// on an earlier rewrite included.
 		this.#unsavedWaitingEntry = undefined;
 		let recoveries = 0;
 		try {
 			do {
+				if (this.#diskEpoch !== epoch) return false;
 				this.#atomicRewriteDirty = false;
+				this.#atomicRewriteFenceEpoch = epoch;
 				await this.#closeWriterHandle();
 				const candidateFile = this.#sessionFile;
 				if (!candidateFile) return false;
@@ -2945,17 +2953,18 @@ export class SessionManager {
 	 * header, a replaced history), which only a full rewrite saves.
 	 */
 	#entriesRecordedSince(stamp: SessionBodyStamp): readonly SessionEntry[] | undefined {
+		if (this.#matchesBodyPrefix(stamp)) return this.#entries.slice(stamp.entryCount);
+	}
+
+	#matchesBodyPrefix(stamp: SessionBodyStamp): boolean {
 		const entries = this.#entries;
-		if (
-			stamp.entries !== entries ||
-			entries.length < stamp.entryCount ||
-			entries[stamp.entryCount - 1] !== stamp.lastEntry ||
-			stamp.revision !== this.#bodyRevision ||
-			stamp.prefix !== this.#titleSlotLine() + this.#lineFor(this.#header)
-		) {
-			return undefined;
-		}
-		return entries.slice(stamp.entryCount);
+		return (
+			stamp.entries === entries &&
+			entries.length >= stamp.entryCount &&
+			entries[stamp.entryCount - 1] === stamp.lastEntry &&
+			stamp.revision === this.#bodyRevision &&
+			stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header)
+		);
 	}
 
 	/**
@@ -3268,6 +3277,7 @@ export class SessionManager {
 			this.#rememberSessionStorageDir(this.#sessionDir);
 		}
 		this.#sessionId = options?.sessionId ?? mintSessionId();
+		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
 		this.#titleSource = undefined;
@@ -3282,6 +3292,7 @@ export class SessionManager {
 			timestamp,
 			cwd: this.#cwd,
 			origin: this.#origin,
+			threadId: this.#threadId,
 			parentSession: options?.parentSession,
 			forkTrigger: options?.parentSession === undefined ? undefined : (options.forkTrigger ?? "linked"),
 			...origin,
@@ -3331,12 +3342,13 @@ export class SessionManager {
 		this.#header = header;
 		this.#entries = entries;
 		this.#cold = undefined;
+		if (header.id !== this.#sessionId) this.#movedOffSessionIds = [];
 		this.#sessionId = header.id;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
 		this.#titleUpdatedAt = header.timestamp;
-		const repairedUsage = normalizeLoadedUsage(entries);
-		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
+		const repaired = normalizeLoadedMessages(entries);
+		if (repaired > 0) logger.warn("Loaded assistant messages with missing usage or model", { count: repaired });
 		this.#index.rebuild(entries);
 	}
 
@@ -3364,8 +3376,8 @@ export class SessionManager {
 			logger.warn("Dropped session entry appended after terminal release", { type: entry.type });
 			return;
 		}
-		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
-			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
+		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantMessage(entry.message)) {
+			logger.warn("Assistant message recorded with missing usage or model", { id: entry.id });
 		}
 		this.#entries.push(entry);
 		this.#index.insert(entry);
@@ -3485,7 +3497,8 @@ export class SessionManager {
 		}
 	}
 
-	static #cleanTitle(raw: string): string {
+	/** `raw` as {@link SessionManager.setSessionName} stores it; empty when it would be refused. */
+	static normalizeSessionTitle(raw: string): string {
 		return raw
 			.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
 			.replace(/ +/g, " ")
@@ -4016,6 +4029,7 @@ export class SessionManager {
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
+		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		this.#expectedDiskSize = null;
@@ -4028,6 +4042,7 @@ export class SessionManager {
 			timestamp,
 			cwd: this.#cwd,
 			origin: this.#origin,
+			threadId: this.#threadId,
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
 			parentSession: parentSessionId,
 			forkTrigger: "fork",
@@ -5027,6 +5042,14 @@ export class SessionManager {
 	}
 
 	/**
+	 * Whether this is still the conversation that had `sessionId`: the id is current, or a write conflict moved
+	 * the conversation to a new file and id since. False after a new, switched, forked or branched session.
+	 */
+	continuesSession(sessionId: string): boolean {
+		return sessionId === this.#sessionId || this.#movedOffSessionIds.includes(sessionId);
+	}
+
+	/**
 	 * Check a caller-chosen id for a session this manager would start: in `sessionDir`, else its own
 	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
 	 */
@@ -5192,6 +5215,14 @@ export class SessionManager {
 		return ++this.#titleRevision;
 	}
 
+	/**
+	 * Make every session this manager starts from now on part of the client thread `threadId`.
+	 * The open session, and any stored one it switches to, keep the thread they were started in.
+	 */
+	joinThread(threadId: string): void {
+		this.#threadId = threadId;
+	}
+
 	getSessionName(): string | undefined {
 		return this.#sessionName;
 	}
@@ -5285,7 +5316,7 @@ export class SessionManager {
 		if (this.#released) return false;
 		if (this.#titleSource === "user" && source === "auto") return false;
 
-		const title = SessionManager.#cleanTitle(name);
+		const title = SessionManager.normalizeSessionTitle(name);
 		if (!title) return false;
 
 		const previousTitle = this.#sessionName;
@@ -6549,6 +6580,7 @@ export class SessionManager {
 			timestamp,
 			cwd: this.#cwd,
 			origin: this.#origin,
+			threadId: this.#threadId,
 			title: this.#sessionName,
 			titleSource: this.#titleSource,
 			parentSession: this.#persist ? sourceSessionFile : undefined,
@@ -6593,6 +6625,7 @@ export class SessionManager {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}
 		this.#sessionId = newSessionId;
+		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
@@ -6727,7 +6760,7 @@ export class SessionManager {
 
 		const sourceHeader = sourceEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		const history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
-		const repairedUsage = normalizeLoadedUsage(history);
+		const repaired = normalizeLoadedMessages(history);
 		if (options?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(history);
 		const remappedArchives =
 			options?.copyArtifacts === false ? refreshArchivedSegmentSources(history, sourcePath) : false;
@@ -6742,7 +6775,7 @@ export class SessionManager {
 			typeof sourceSize === "number" &&
 			!migrated &&
 			loaded.malformedRecords === 0 &&
-			repairedUsage === 0 &&
+			repaired === 0 &&
 			!remappedArchives &&
 			!options?.resetInheritedCost &&
 			options?.trigger !== "transfer"
