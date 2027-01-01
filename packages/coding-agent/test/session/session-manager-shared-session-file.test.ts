@@ -449,4 +449,68 @@ describe("SessionManager on a session file another omp process writes", () => {
 			await owner.close().catch(() => {});
 		}
 	});
+
+	it("coalesces a synchronous burst of 20 appends while owned elsewhere into one full rewrite", async () => {
+		const owner = await resumeElsewhere(original);
+		try {
+			await owner.run("append owner burst");
+			const storage = new FileSessionStorage();
+			let fullRewrites = 0;
+			const origWriteAtomic = storage.writeTextAtomic.bind(storage);
+			storage.writeTextAtomic = async (...args) => {
+				fullRewrites++;
+				return origWriteAtomic(...args);
+			};
+			const origWriteSync = storage.writeTextSync.bind(storage);
+			storage.writeTextSync = (...args) => {
+				fullRewrites++;
+				return origWriteSync(...args);
+			};
+
+			const ours = await SessionManager.open(original, tempDir.path(), storage, { suppressBreadcrumb: true });
+			for (let i = 0; i < 20; i++) {
+				ours.appendMessage(userTurn(`burst-${i}`));
+			}
+			await ours.flush();
+			const sibling = ours.getSessionFile()!;
+			await ours.close();
+
+			expect(fullRewrites).toBe(1);
+			expect(sibling).not.toBe(original);
+			const turns = await userTurnsIn(sibling);
+			expect(turns).toContain("burst-0");
+			expect(turns).toContain("burst-19");
+		} finally {
+			await owner.close().catch(() => {});
+		}
+	});
+
+	it("saves entries buffered by an aborted flush when seal() and close() follow while owner still holds the lease", async () => {
+		const owner = await resumeElsewhere(original);
+		try {
+			await owner.run("append owner seal");
+			const ours = await open(original);
+			const notices: SessionPersistenceNotice[] = [];
+			ours.onPersistenceNotice(notice => notices.push(notice));
+
+			ours.appendMessage(userTurn("buffered before seal"));
+			const ac = new AbortController();
+			setTimeout(() => ac.abort(), 100);
+			await expect(ours.flush({ signal: ac.signal })).rejects.toThrow(/abort/i);
+			expect(ours.getSessionFile()).toBe(original);
+
+			ours.seal();
+			await ours.close();
+
+			const sibling = ours.getSessionFile()!;
+			expect(sibling).not.toBe(original);
+			expect(notices).toEqual([{ reason: "open-elsewhere", from: original, to: sibling }]);
+			expect(await userTurnsIn(sibling)).toContain("buffered before seal");
+			await owner.run("append owner after seal");
+			await owner.close();
+			expect(await userTurnsIn(original)).toEqual(["before", "owner seal", "owner after seal"]);
+		} finally {
+			await owner.close().catch(() => {});
+		}
+	});
 });

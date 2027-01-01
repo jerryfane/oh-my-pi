@@ -521,7 +521,10 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		{
 			path: "an append",
 			firstTurns: ["our first write"],
-			firstWrite: async (ours: SessionManager) => ours.appendMessage(userTurn("our first write")),
+			firstWrite: async (ours: SessionManager) => {
+				ours.appendMessage(userTurn("our first write"));
+				await ours.flush();
+			},
 		},
 		{ path: "an atomic rewrite", firstTurns: [], firstWrite: (ours: SessionManager) => ours.rewriteEntries() },
 	])(
