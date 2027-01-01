@@ -1840,7 +1840,15 @@ export class InputController {
 			// compaction queueing) is main-session-only. A tool-approval dialog
 			// owning the composer is the main session's, so its draft steers main.
 			if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-				await this.#submitToAgent(this.ctx.focusedAgentId, text, "steer", activity, richText, inputImages, inputImageLinks);
+				await this.#submitToAgent(
+					this.ctx.focusedAgentId,
+					text,
+					"steer",
+					activity,
+					richText,
+					inputImages,
+					inputImageLinks,
+				);
 				return;
 			}
 

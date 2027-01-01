@@ -290,7 +290,6 @@ function waitPast(state: Int32Array, seen: number, timeoutMs: number): boolean {
 }
 
 const bridges = new Map<string, LeaseBridge>();
-const REQUEST_TIMEOUT_MS = 10_000;
 const STALL_MIN_MS = 1_000;
 const STALL_MAX_MS = 60_000;
 const OFFLINE_POLL_MS = 500;

@@ -3,7 +3,6 @@ import type { Settings } from "../config/settings";
 import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { setImmediate } from "node:timers/promises";
 import type {
 	ImageContent,
 	Message,
