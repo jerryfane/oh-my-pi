@@ -193,6 +193,7 @@ import {
 	type SessionStorageWriter,
 	SessionWriteConflictError,
 	writeLinesToFile,
+	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
@@ -1935,7 +1936,7 @@ export class SessionManager {
 		this.#claimWaitAbort = ac;
 		this.#claimWaitActive = true;
 
-		const deadline = Date.now() + SESSION_CLAIM_RETRY_TIMEOUT_MS;
+		const deadline = performance.now() + SESSION_CLAIM_RETRY_TIMEOUT_MS;
 		let delay = SESSION_CLAIM_RETRY_INITIAL_DELAY_MS;
 		try {
 			while (!ac.signal.aborted) {
@@ -1947,7 +1948,7 @@ export class SessionManager {
 				) {
 					return "cancelled";
 				}
-				const remaining = deadline - Date.now();
+				const remaining = deadline - performance.now();
 				if (remaining <= 0) return "owned-elsewhere";
 				try {
 					await sleepLong(Math.min(delay, remaining), ac.signal);
@@ -2859,12 +2860,20 @@ export class SessionManager {
 		// on an earlier rewrite included.
 		this.#unsavedWaitingEntry = undefined;
 		let recoveries = 0;
+		const stageBeforeFence =
+			!this.#storage.defersSyncPublish &&
+			this.#storage instanceof FileSessionStorage &&
+			this.#storage.writeTextAtomic === FileSessionStorage.prototype.writeTextAtomic;
 		try {
 			do {
 				if (this.#diskEpoch !== epoch) return false;
 				this.#atomicRewriteDirty = false;
-				this.#atomicRewriteFenceEpoch = epoch;
-				await this.#closeWriterHandle();
+				if (stageBeforeFence) {
+					if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
+				} else {
+					this.#atomicRewriteFenceEpoch = epoch;
+					await this.#closeWriterHandle();
+				}
 				const candidateFile = this.#sessionFile;
 				if (!candidateFile) return false;
 				if (this.#diskEpoch !== epoch) return false;
@@ -2888,9 +2897,39 @@ export class SessionManager {
 				// here on is not, and replaces the one read here.
 				const waitingInBody: SessionEntry | undefined = this.#unsavedWaitingEntry;
 				const body = this.#streamBody();
-				const options = {
+				let prepared = !stageBeforeFence;
+				const options: WriteTextAtomicOptions = {
 					expectedSize: this.#expectedDiskSize,
-					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
+					...(stageBeforeFence
+						? {
+								prepareCommit: async () => {
+									if (this.#released || this.#diskEpoch !== epoch) return false;
+									if (body.stamp.entryCount !== this.#entries.length || !this.#matchesBodyPrefix(body.stamp)) {
+										this.#atomicRewriteDirty = true;
+										return false;
+									}
+									this.#atomicRewriteFenceEpoch = epoch;
+									await this.#closeWriterHandle();
+									if (this.#released || this.#diskEpoch !== epoch) return false;
+									if (body.stamp.entryCount !== this.#entries.length || !this.#matchesBodyPrefix(body.stamp)) {
+										this.#atomicRewriteDirty = true;
+										return false;
+									}
+									if (this.#sessionOwnedElsewhere()) {
+										this.#atomicRewriteDirty = true;
+										return false;
+									}
+									this.#storage.assertWriteLeaseSync?.(sessionFile);
+									prepared = true;
+									return true;
+								},
+							}
+						: {}),
+					commitGuard: () =>
+						!this.#released &&
+						this.#diskEpoch === epoch &&
+						(!stageBeforeFence ||
+							(body.stamp.entryCount === this.#entries.length && this.#matchesBodyPrefix(body.stamp))),
 				};
 				try {
 					await (this.#storage.writeLinesAtomic
@@ -2911,6 +2950,10 @@ export class SessionManager {
 						// Preserve the publish error when durable state cannot be read back.
 					}
 					throw error;
+				}
+				if (!prepared) {
+					if (this.#atomicRewriteDirty) continue;
+					return false;
 				}
 				if (this.#diskEpoch !== epoch) {
 					try {

@@ -18,7 +18,6 @@ import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { isEexist, isEnoent, logger, pathIsWithin } from "@oh-my-pi/pi-utils";
 import { MEMORY_RECALL_ENTRY_TYPE } from "../memory-backend/recall-entry";
-import { isTaskToolDetails } from "../task/task-details";
 import { TASK_STEPS_ENTRY } from "../task/steps";
 import { TODO_HUD_STATE_CUSTOM_TYPE, USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import { VIBE_LIFECYCLE_CUSTOM_TYPE } from "../vibe/lifecycle";
@@ -267,7 +266,7 @@ export function entryUsage(entry: SessionEntry): Usage | undefined {
 	if (entry.type !== "message") return undefined;
 	const message = entry.message;
 	if (message.role === "assistant") return message.usage;
-	if (message.role === "toolResult" && message.toolName === "task" && isTaskToolDetails(message.details)) {
+	if (message.role === "toolResult" && message.toolName === "task") {
 		return usageFieldFrom(message.details);
 	}
 	return undefined;
