@@ -246,4 +246,207 @@ describe("SessionManager on a session file another omp process writes", () => {
 			expect(await userTurnsIn(original)).not.toContain("ours");
 		}).finally(() => ours.close());
 	});
+
+	it("waits cleanly for a synthetic delayed shutdown and keeps the original session without copying artifacts", async () => {
+		const artifactsDir = original.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsDir);
+		const artifactPath = path.join(artifactsDir, "1.bash.log");
+		fs.writeFileSync(artifactPath, "original artifact bytes");
+
+		const departing = await resumeElsewhere(original);
+		await departing.run("append owner 1");
+
+		const ours = await open(original);
+		const notices: SessionPersistenceNotice[] = [];
+		ours.onPersistenceNotice(notice => notices.push(notice));
+
+		// Simulate a departing process finishing its final write and shutdown after 350 ms.
+		const delayedShutdown = (async () => {
+			await Bun.sleep(350);
+			await departing.run("append owner final");
+			await departing.close();
+		})();
+
+		ours.appendMessage(userTurn("replacement 1"));
+		ours.appendMessage(userTurn("replacement 2"));
+		await Promise.all([delayedShutdown, ours.flush()]);
+		await ours.close();
+
+		expect(ours.getSessionFile()).toBe(original);
+		expect(notices).toEqual([]);
+		// No sibling journal and no copied artifacts directory were created.
+		expect(fs.readdirSync(tempDir.path()).filter(name => name.endsWith(".jsonl"))).toEqual([path.basename(original)]);
+		expect(
+			fs
+				.readdirSync(tempDir.path(), { withFileTypes: true })
+				.filter(entry => entry.isDirectory())
+				.map(entry => entry.name),
+		).toEqual([path.basename(artifactsDir)]);
+		expect(fs.readFileSync(artifactPath, "utf8")).toBe("original artifact bytes");
+		// Both the departing process's final turn and the replacement's turns survived.
+		const turns = await userTurnsIn(original);
+		expect(turns).toContain("before");
+		expect(turns).toContain("owner 1");
+		expect(turns).toContain("owner final");
+		expect(turns).toContain("replacement 1");
+		expect(turns).toContain("replacement 2");
+	});
+
+	it("recovers after a delayed crash (stale lease) with independent contents and no duplicate folder", async () => {
+		const artifactsDir = original.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsDir);
+		fs.writeFileSync(path.join(artifactsDir, "1.bash.log"), "crash artifact bytes");
+
+		const crashed = await resumeElsewhere(original);
+		await crashed.run("append crashed owner");
+
+		const ours = await open(original);
+		const notices: SessionPersistenceNotice[] = [];
+		ours.onPersistenceNotice(notice => notices.push(notice));
+
+		const delayedCrash = (async () => {
+			await Bun.sleep(250);
+			await crashed.close(true);
+		})();
+
+		ours.appendMessage(userTurn("after stale lease"));
+		await Promise.all([delayedCrash, ours.flush()]);
+		await ours.close();
+
+		expect(ours.getSessionFile()).toBe(original);
+		expect(notices).toEqual([]);
+		expect(fs.readdirSync(tempDir.path()).filter(name => name.endsWith(".jsonl"))).toEqual([path.basename(original)]);
+		expect(
+			fs
+				.readdirSync(tempDir.path(), { withFileTypes: true })
+				.filter(entry => entry.isDirectory())
+				.map(entry => entry.name),
+		).toEqual([path.basename(artifactsDir)]);
+		expect(await userTurnsIn(original)).toEqual(["before", "crashed owner", "after stale lease"]);
+	});
+
+	it("preserves concurrent-open isolation with bounded timeout and independent artifact copies for a genuine competing writer", async () => {
+		const artifactsDir = original.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsDir);
+		const origArtifact = path.join(artifactsDir, "1.bash.log");
+		fs.writeFileSync(origArtifact, "owner artifact");
+
+		const owner = await resumeElsewhere(original);
+		try {
+			await owner.run("append owner A");
+			const competing = await open(original);
+			const notices: SessionPersistenceNotice[] = [];
+			competing.onPersistenceNotice(notice => notices.push(notice));
+
+			const startedAt = Date.now();
+			competing.appendMessage(userTurn("competing B"));
+			await competing.flush();
+			const elapsedMs = Date.now() - startedAt;
+
+			// Bounded retry timeout: waited briefly (~2s) then isolated without hanging or stealing the live lease.
+			expect(elapsedMs).toBeGreaterThanOrEqual(1_800);
+			expect(elapsedMs).toBeLessThan(5_000);
+			await owner.run("append owner C");
+
+			const sibling = competing.getSessionFile()!;
+			expect(sibling).not.toBe(original);
+			expect(notices).toEqual([{ reason: "open-elsewhere", from: original, to: sibling }]);
+			await competing.close();
+
+			// Artifacts are independent copies (not hardlinked): mutating the sibling does not alter the original.
+			const siblingArtifact = path.join(sibling.slice(0, -".jsonl".length), "1.bash.log");
+			expect(fs.readFileSync(siblingArtifact, "utf8")).toBe("owner artifact");
+			expect(fs.statSync(origArtifact).ino).not.toBe(fs.statSync(siblingArtifact).ino);
+			fs.writeFileSync(siblingArtifact, "sibling modified");
+			expect(fs.readFileSync(origArtifact, "utf8")).toBe("owner artifact");
+
+			await owner.close();
+			expect(await userTurnsIn(original)).toEqual(["before", "owner A", "owner C"]);
+			expect(await userTurnsIn(sibling)).toEqual(["before", "owner A", "competing B"]);
+		} finally {
+			await owner.close().catch(() => {});
+		}
+	});
+
+	it("cancels a bounded claim wait promptly on AbortSignal without creating a sibling or losing buffered writes", async () => {
+		const artifactsDir = original.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsDir);
+		fs.writeFileSync(path.join(artifactsDir, "1.bash.log"), "cancel artifact");
+
+		const owner = await resumeElsewhere(original);
+		try {
+			await owner.run("append owner live");
+			const ours = await open(original);
+			const notices: SessionPersistenceNotice[] = [];
+			ours.onPersistenceNotice(notice => notices.push(notice));
+
+			ours.appendMessage(userTurn("buffered ours"));
+			const ac = new AbortController();
+			setTimeout(() => ac.abort(), 100);
+			const startedAt = Date.now();
+			await expect(ours.flush({ signal: ac.signal })).rejects.toThrow(/abort/i);
+			const elapsedMs = Date.now() - startedAt;
+
+			// Cancelled well before the 2s bounded timeout; no sibling created, no live lease stolen.
+			expect(elapsedMs).toBeLessThan(1_000);
+			expect(ours.getSessionFile()).toBe(original);
+			expect(notices).toEqual([]);
+			expect(fs.readdirSync(tempDir.path()).filter(name => name.endsWith(".jsonl"))).toEqual([
+				path.basename(original),
+			]);
+
+			// Owner still holds the original file and writes independently.
+			await owner.run("append owner intact");
+			await owner.close();
+
+			// Once the owner exits cleanly, a subsequent flush persists the buffered entry onto original cleanly.
+			await ours.flush();
+			await ours.close();
+			expect(ours.getSessionFile()).toBe(original);
+			expect(notices).toEqual([]);
+			expect(fs.readdirSync(tempDir.path()).filter(name => name.endsWith(".jsonl"))).toEqual([
+				path.basename(original),
+			]);
+			const turns = await userTurnsIn(original);
+			expect(turns).toContain("owner live");
+			expect(turns).toContain("owner intact");
+			expect(turns).toContain("buffered ours");
+		} finally {
+			await owner.close().catch(() => {});
+		}
+	});
+
+	it("cancels close({ signal }) promptly mid-retry without creating a sibling or leaking claims", async () => {
+		const owner = await resumeElsewhere(original);
+		try {
+			await owner.run("append owner live");
+			const ours = await open(original);
+			const notices: SessionPersistenceNotice[] = [];
+			ours.onPersistenceNotice(notice => notices.push(notice));
+
+			ours.appendMessage(userTurn("cancelled on close"));
+			const ac = new AbortController();
+			setTimeout(() => ac.abort(), 100);
+			const startedAt = Date.now();
+			await expect(ours.close({ signal: ac.signal })).rejects.toThrow(/abort/i);
+			const elapsedMs = Date.now() - startedAt;
+
+			expect(elapsedMs).toBeLessThan(1_000);
+			expect(ours.getSessionFile()).toBe(original);
+			expect(notices).toEqual([]);
+			expect(fs.readdirSync(tempDir.path()).filter(name => name.endsWith(".jsonl"))).toEqual([
+				path.basename(original),
+			]);
+
+			// Owner's live lease is still intact, and after owner closes the session is free to claim.
+			await owner.run("append owner after close cancel");
+			await owner.close();
+			const probe = tryAcquireSessionLease(ours.getSessionId());
+			probe?.release();
+			expect(probe).not.toBeNull();
+			expect(await userTurnsIn(original)).toEqual(["before", "owner live", "owner after close cancel"]);
+		} finally {
+			await owner.close().catch(() => {});
+		}
+	});
 });

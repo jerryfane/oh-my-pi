@@ -406,3 +406,29 @@ it("allows a newer same-process bridge generation to reclaim a live claim, but r
 		setSystemTime();
 	}
 });
+
+it("evicts an active-connection claim only once its owning process is provably dead, never while live", async () => {
+	const f = fixture();
+	const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 10_000)"], {
+		stdin: "ignore",
+		stdout: "ignore",
+		stderr: "ignore",
+	});
+	const ephemeral: ModuleClient = { connectionId: "ephemeral-conn", pid: child.pid, build: "test" };
+	try {
+		expect(await f.claim(ephemeral, "stale-dead-pid", true)).toBe(true);
+		// While the owning process is live, another connection must never steal the lease.
+		expect(await f.claim(cli, "stale-dead-pid")).toBe(false);
+		expect(await f.call(cli, "probe", { profile, ids: ["stale-dead-pid"] })).toEqual([true]);
+
+		// Simulate abrupt death before the daemon observes socket EOF (`disconnected` NOT called).
+		child.kill("SIGKILL");
+		await child.exited;
+
+		expect(await f.call(cli, "probe", { profile, ids: ["stale-dead-pid"] })).toEqual([false]);
+		expect(await f.claim(cli, "stale-dead-pid")).toBe(true);
+	} finally {
+		child.kill("SIGKILL");
+		await child.exited.catch(() => {});
+	}
+});

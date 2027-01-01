@@ -1059,6 +1059,39 @@ export type ReadonlySessionManager = Pick<
 >;
 
 /**
+ * Bounded retry budget before moving off a session file whose ownership lease is
+ * held elsewhere (for example, a departing omp process finishing dispose() or a
+ * stale daemon claim being reaped after a crash). Kept short so a genuine
+ * competing writer still isolates to a sibling promptly without stalling.
+ */
+const SESSION_CLAIM_RETRY_TIMEOUT_MS = 2_000;
+const SESSION_CLAIM_RETRY_INITIAL_DELAY_MS = 50;
+const SESSION_CLAIM_RETRY_MAX_DELAY_MS = 200;
+
+function abortErrorFromSignal(signal: AbortSignal): Error {
+	if (signal.reason instanceof Error) return signal.reason;
+	const err = new Error(typeof signal.reason === "string" ? signal.reason : "The operation was aborted.");
+	err.name = "AbortError";
+	return err;
+}
+
+function sleepCancellable(ms: number, signal: AbortSignal): Promise<void> {
+	if (signal.aborted || ms <= 0) return Promise.resolve();
+	return new Promise(resolve => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve();
+		};
+		const timer = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		timer.unref?.();
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+/**
  * Opaque handle for an ownership claim detached during a transactional switch (see
  * {@link SessionManager.takeSessionClaim}, {@link SessionManager.commitSessionClaim},
  * and {@link SessionManager.restoreSessionClaim}).
@@ -1538,6 +1571,14 @@ export class SessionManager {
 	 * {@link #moveOffSessionFile}, {@link createBranchedSession}). Never rejects.
 	 */
 	#pendingArtifactCopy: { sessionFile: string; done: Promise<void> } | undefined;
+	/** Active abort controller for a bounded ownership-claim retry wait. */
+	#claimWaitAbort: AbortController | undefined;
+	/** True while an async write is waiting on a bounded ownership-claim retry. */
+	#claimWaitActive = false;
+	/** Number of `#rewriteAtomically()` tasks currently queued or running on `#diskTail`. */
+	#atomicRewritePending = 0;
+	/** Caller-provided cancellation signals registered by in-flight `flush`/`close` calls. */
+	readonly #claimCancelSignals = new Set<AbortSignal>();
 
 	private constructor(
 		cwd: string,
@@ -1854,6 +1895,112 @@ export class SessionManager {
 		return claim !== undefined && claim.sessionId === this.#sessionId && claim.release === undefined;
 	}
 
+	#cancelClaimWait(reason?: unknown): void {
+		const active = this.#claimWaitAbort;
+		if (!active) return;
+		this.#claimWaitAbort = undefined;
+		if (!active.signal.aborted) active.abort(reason);
+	}
+
+	/**
+	 * Whether it is safe to wait briefly for an existing session's ownership lease
+	 * to become free before moving off to a sibling. Refuses when another session
+	 * already replaced `sessionFile` on disk, or when this manager is released/relocating.
+	 */
+	#canRetryOwnershipClaim(sessionFile: string | undefined): boolean {
+		if (!this.#persist || this.#released || this.#sessionFileRelocating) return false;
+		if (!sessionFile || !this.#storage.claimSession) return false;
+		if (this.#storage instanceof FileSessionStorage) {
+			const onDisk = readSessionHeaderIdSync(sessionFile);
+			if (onDisk !== undefined && onDisk !== this.#sessionId) return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Wait up to {@link SESSION_CLAIM_RETRY_TIMEOUT_MS} for a departing or stale
+	 * session lease to clear before moving off to a sibling. Never steals a live
+	 * lease; returns `"cancelled"` immediately on session transition, release, or
+	 * caller `AbortSignal`.
+	 */
+	async #waitForSessionOwnership(
+		epoch: number,
+		expectedFile: string,
+	): Promise<"claimed" | "owned-elsewhere" | "cancelled"> {
+		if (!this.#sessionOwnedElsewhere()) return "claimed";
+		if (!this.#canRetryOwnershipClaim(expectedFile)) return "owned-elsewhere";
+		for (const signal of this.#claimCancelSignals) {
+			if (signal.aborted) return "cancelled";
+		}
+
+		const ac = new AbortController();
+		this.#claimWaitAbort = ac;
+		this.#claimWaitActive = true;
+		const cleanups: (() => void)[] = [];
+		const attachSignal = (signal: AbortSignal) => {
+			if (signal.aborted) {
+				if (!ac.signal.aborted) ac.abort(signal.reason);
+				return;
+			}
+			const onAbort = () => {
+				if (!ac.signal.aborted) ac.abort(signal.reason);
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+			cleanups.push(() => signal.removeEventListener("abort", onAbort));
+		};
+		for (const signal of this.#claimCancelSignals) attachSignal(signal);
+
+		const deadline = Date.now() + SESSION_CLAIM_RETRY_TIMEOUT_MS;
+		let delay = SESSION_CLAIM_RETRY_INITIAL_DELAY_MS;
+		try {
+			while (!ac.signal.aborted) {
+				if (
+					this.#released ||
+					this.#sessionFileRelocating ||
+					this.#diskEpoch !== epoch ||
+					this.#sessionFile !== expectedFile
+				) {
+					return "cancelled";
+				}
+				const remaining = deadline - Date.now();
+				if (remaining <= 0) return "owned-elsewhere";
+				await sleepCancellable(Math.min(delay, remaining), ac.signal);
+				if (
+					ac.signal.aborted ||
+					this.#released ||
+					this.#sessionFileRelocating ||
+					this.#diskEpoch !== epoch ||
+					this.#sessionFile !== expectedFile
+				) {
+					return "cancelled";
+				}
+				if (!this.#canRetryOwnershipClaim(expectedFile)) return "owned-elsewhere";
+				if (!this.#sessionOwnedElsewhere()) return "claimed";
+				delay = Math.min(delay * 2, SESSION_CLAIM_RETRY_MAX_DELAY_MS);
+			}
+			return "cancelled";
+		} finally {
+			for (const cleanup of cleanups) cleanup();
+			this.#claimWaitActive = false;
+			if (this.#claimWaitAbort === ac) this.#claimWaitAbort = undefined;
+		}
+	}
+
+	#registerClaimCancelSignal(signal: AbortSignal | undefined): () => void {
+		if (!signal) return () => {};
+		this.#claimCancelSignals.add(signal);
+		const onAbort = () => this.#cancelClaimWait(signal.reason);
+		if (signal.aborted) {
+			this.#cancelClaimWait(signal.reason);
+		} else {
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
+		return () => {
+			signal.removeEventListener("abort", onAbort);
+			this.#claimCancelSignals.delete(signal);
+		};
+	}
+
 	/**
 	 * `#sessionFile` when `error` reports that it changed since this manager
 	 * last wrote it, which the caller can recover from; `undefined` reports the
@@ -2135,6 +2282,7 @@ export class SessionManager {
 		if (!this.#persist || !this.#sessionFile) return;
 		const previousDiskTail = this.#diskTail;
 		const writer = this.#writer;
+		this.#cancelClaimWait();
 		this.#diskEpoch++;
 		const epoch = this.#diskEpoch;
 		this.#writer = undefined;
@@ -2213,10 +2361,18 @@ export class SessionManager {
 		commitGuard?: () => boolean,
 		recoveries = 0,
 	): Promise<void> {
-		const target =
-			sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()
-				? this.#moveOffSessionFile("open-elsewhere")
-				: sessionFile;
+		let target = sessionFile;
+		if (sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()) {
+			const ownership = await this.#waitForSessionOwnership(this.#diskEpoch, sessionFile);
+			if (ownership === "cancelled") {
+				const aborted = [...this.#claimCancelSignals].find(signal => signal.aborted);
+				if (aborted) throw abortErrorFromSignal(aborted);
+				return;
+			}
+			if (ownership === "owned-elsewhere") {
+				target = this.#moveOffSessionFile("open-elsewhere");
+			}
+		}
 		const body = this.#streamBody();
 		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
 		try {
@@ -2571,6 +2727,7 @@ export class SessionManager {
 			// Fast append-only recovery when only trailing appends failed and the on-disk prefix is intact.
 			if (this.#tryAppendUnsavedTailSync(targetPath)) return;
 			let body = this.#streamBody();
+			this.#cancelClaimWait();
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
 			this.#closeWriterEventually();
@@ -2667,18 +2824,23 @@ export class SessionManager {
 
 		const startEpoch = this.#diskEpoch;
 		let landed = false;
-		await this.#scheduleDiskWork(
-			async () => {
-				if (await this.#runFencedAtomicRewrite(startEpoch)) {
-					landed = true;
-					this.#fileIsCurrent = true;
-					this.#materializeBreadcrumb();
-					this.#rewriteRequired = false;
-					this.#hasTitleSlot = true;
-				}
-			},
-			{ epoch: startEpoch },
-		);
+		this.#atomicRewritePending++;
+		try {
+			await this.#scheduleDiskWork(
+				async () => {
+					if (await this.#runFencedAtomicRewrite(startEpoch)) {
+						landed = true;
+						this.#fileIsCurrent = true;
+						this.#materializeBreadcrumb();
+						this.#rewriteRequired = false;
+						this.#hasTitleSlot = true;
+					}
+				},
+				{ epoch: startEpoch },
+			);
+		} finally {
+			this.#atomicRewritePending--;
+		}
 		return landed;
 	}
 
@@ -2705,7 +2867,20 @@ export class SessionManager {
 			do {
 				this.#atomicRewriteDirty = false;
 				await this.#closeWriterHandle();
-				if (this.#sessionOwnedElsewhere()) this.#moveOffSessionFile("open-elsewhere");
+				const candidateFile = this.#sessionFile;
+				if (!candidateFile) return false;
+				if (this.#diskEpoch !== epoch) return false;
+				if (this.#sessionOwnedElsewhere()) {
+					const ownership = await this.#waitForSessionOwnership(epoch, candidateFile);
+					if (ownership === "cancelled") {
+						this.#fileIsCurrent = false;
+						this.#rewriteRequired = true;
+						return false;
+					}
+					if (ownership === "owned-elsewhere") {
+						this.#moveOffSessionFile("open-elsewhere");
+					}
+				}
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return false;
 				if (this.#diskEpoch !== epoch) return false;
@@ -2889,6 +3064,12 @@ export class SessionManager {
 			this.#rewriteSynchronously();
 			return;
 		}
+		if (this.#claimWaitActive) {
+			this.#atomicRewriteDirty = true;
+			this.#fileIsCurrent = false;
+			this.#rewriteRequired = true;
+			return;
+		}
 		if (this.#atomicRewriteFenceEpoch !== null && this.#atomicRewriteFenceEpoch === this.#diskEpoch) {
 			this.#atomicRewriteDirty = true;
 			if (this.#storage.defersSyncPublish) {
@@ -2899,9 +3080,18 @@ export class SessionManager {
 			return;
 		}
 		// Cold/divergent: not on disk yet, in-memory entries diverged from the
-		// file, or another live process owns it → rewrite the whole file
-		// synchronously (to a sibling in the last case) and keep going.
-		if (!this.#fileIsCurrent || this.#rewriteRequired || this.#sessionOwnedElsewhere()) {
+		// file, or another live process owns it. When another process holds the
+		// lease on this same session file, run a bounded async claim retry before
+		// moving off so a departing process (or stale lease) hands off cleanly
+		// without duplicating the session folder.
+		const ownedElsewhere = this.#sessionOwnedElsewhere();
+		if (ownedElsewhere && this.#canRetryOwnershipClaim(this.#sessionFile)) {
+			this.#fileIsCurrent = false;
+			this.#rewriteRequired = true;
+			void this.#rewriteAtomically().catch(() => undefined);
+			return;
+		}
+		if (!this.#fileIsCurrent || this.#rewriteRequired || ownedElsewhere) {
 			this.#rewriteSynchronously();
 			return;
 		}
@@ -3062,6 +3252,7 @@ export class SessionManager {
 		forcedSessionFile?: string,
 		origin?: SessionBranchOrigin,
 	): string | undefined {
+		this.#cancelClaimWait();
 		this.#diskEpoch++;
 		this.#sessionEpoch++;
 		this.#archiveRetryDelayMs = 0;
@@ -3360,6 +3551,7 @@ export class SessionManager {
 
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
 		this.#moveWriter.assertWritable();
+		this.#cancelClaimWait();
 		this.#diskEpoch++;
 		this.#sessionEpoch++;
 		this.#archiveRetryDelayMs = 0;
@@ -3577,6 +3769,7 @@ export class SessionManager {
 		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions },
 	): Promise<void> {
 		await this.#drainAndCloseWriter();
+		this.#cancelClaimWait();
 		this.#diskEpoch++;
 		this.#sessionEpoch++;
 		this.#archiveRetryDelayMs = 0;
@@ -3813,6 +4006,7 @@ export class SessionManager {
 		const oldSessionFile = this.#sessionFile;
 		const parentSessionId = this.#sessionId;
 		await this.#drainAndCloseWriter();
+		this.#cancelClaimWait();
 		this.#diskEpoch++;
 		this.#sessionEpoch++;
 		this.#archiveRetryDelayMs = 0;
@@ -4320,22 +4514,40 @@ export class SessionManager {
 	}
 
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
-	async flush(): Promise<void> {
+	async flush(options?: { signal?: AbortSignal }): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
-		if (this.#canRetryDeferredBackoffSave()) {
-			this.retryPersistenceNow();
+		const signal = options?.signal;
+		const unregister = this.#registerClaimCancelSignal(signal);
+		try {
+			if (signal?.aborted) throw abortErrorFromSignal(signal);
+			if (this.#canRetryDeferredBackoffSave()) {
+				this.retryPersistenceNow();
+			}
+			if (
+				(!this.#fileIsCurrent || this.#rewriteRequired) &&
+				this.#shouldHaveSessionFile() &&
+				!this.#diskFailure &&
+				this.#atomicRewritePending === 0 &&
+				!this.#released
+			) {
+				await this.#rewriteAtomically();
+			}
+			await this.#scheduleDiskWork(async () => {
+				if (this.#writer?.isOpen()) await this.#writer.flush();
+			});
+			if (signal?.aborted) throw abortErrorFromSignal(signal);
+			// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
+			// on IndexedSessionStorage during `flushSync`) so callers relying on
+			// flush() see the write durably visible to readers.
+			await this.#scheduleDiskWork(async () => {
+				await this.#storage.drain();
+			});
+			if (signal?.aborted) throw abortErrorFromSignal(signal);
+			await this.#pendingArtifactCopy?.done;
+			if (this.#diskFailure) throw this.#diskFailure;
+		} finally {
+			unregister();
 		}
-		await this.#scheduleDiskWork(async () => {
-			if (this.#writer?.isOpen()) await this.#writer.flush();
-		});
-		// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
-		// on IndexedSessionStorage during `flushSync`) so callers relying on
-		// flush() see the write durably visible to readers.
-		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain();
-		});
-		await this.#pendingArtifactCopy?.done;
-		if (this.#diskFailure) throw this.#diskFailure;
 	}
 
 	/**
@@ -4424,74 +4636,101 @@ export class SessionManager {
 	}
 
 	/** Flush, then close the append writer. */
-	async close(): Promise<void> {
-		// Wait for any in-flight atomic persistence or background archive to settle/abort
-		// before releasing ownership claims or closing the writer.
-		await this.#atomicPersistenceTail.catch(() => undefined);
-		using _writer = this.#moveWriter.enter();
-		// Make one final save attempt ignoring backoff before releasing claims or closing
-		// when backoff deferred appends, while still failing closed on indeterminate or batch errors.
-		if (this.#canRetryDeferredBackoffSave()) {
-			this.retryPersistenceNow();
-		}
-		this.#closedOnce = true;
-		this.#stopPersistenceRetry();
-		if (!this.#persist) return;
-		// Closing gives up this process's ownership claims, those that switches in flight hold
-		// included; a later write reclaims the session.
-		SessionManager.#giveUpClaim(this.#sessionClaim);
-		this.#sessionClaim = undefined;
-		for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
-		this.#switchClaims.clear();
-		// A prior `flushSync` can self-conflict with this manager's own
-		// unconfirmed deferred publish; drain despite the latch so that
-		// publish can still confirm before we give up on the transcript.
-		await this.#scheduleDiskWork(
-			async () => {
-				const hadWriter = this.#writer !== undefined;
-				await this.#closeWriterHandle();
-				if (hadWriter || (this.#sessionFile && this.#storage.existsSync(this.#sessionFile)))
-					this.#fileIsCurrent = true;
-			},
-			{ ignorePriorError: true },
-		);
-		await this.#pendingArtifactCopy?.done;
-		await this.#dropIfEmptyAndNoDraft();
-		// Wait for any queued backing writes (IndexedSessionStorage per-path
-		// tail) to become durable so a graceful shutdown does not exit while
-		// a fire-and-forget publish is still on the wire.
-		await this.#scheduleDiskWork(
-			async () => {
-				await this.#storage.drain();
-			},
-			{ ignorePriorError: true },
-		);
-		if (
-			(this.#diskFailure || this.#sealSupersededWaitingEntries) &&
-			this.#sessionFile &&
-			this.#storage.defersSyncPublish &&
-			!this.#entriesReleased &&
-			this.#shouldHaveSessionFile()
-		) {
-			// Deferred-publish only: a synchronous backend's drain() is a
-			// no-op, so any failure there is a genuine external conflict or a
-			// permanent write failure, not a self-race this retry can catch
-			// up on. seal() disabled the ordinary mid-life repair path, so
-			// close() issues the terminal write directly instead, also for
-			// entries that waited on a rewrite the seal superseded.
-			const operationError =
-				this.#diskFailure ?? new Error("Session entries recorded during a superseded rewrite were not saved.");
-			this.#sealSupersededWaitingEntries = false;
-			const sessionFile = this.#sessionFile;
+	async close(options?: { signal?: AbortSignal }): Promise<void> {
+		const signal = options?.signal;
+		const unregister = this.#registerClaimCancelSignal(signal);
+		try {
+			// Wait for any in-flight atomic persistence or background archive to settle/abort
+			// before releasing ownership claims or closing the writer.
+			await this.#atomicPersistenceTail.catch(() => undefined);
+			using _writer = this.#moveWriter.enter();
+			// Make one final save attempt ignoring backoff before releasing claims or closing
+			// when backoff deferred appends, while still failing closed on indeterminate or batch errors.
+			if (this.#canRetryDeferredBackoffSave()) {
+				this.retryPersistenceNow();
+			}
+			this.#closedOnce = true;
+			this.#stopPersistenceRetry();
+			if (!this.#persist) return;
+			try {
+				if (
+					!signal?.aborted &&
+					!this.#released &&
+					(!this.#fileIsCurrent || this.#rewriteRequired) &&
+					this.#shouldHaveSessionFile() &&
+					!this.#diskFailure &&
+					this.#atomicRewritePending === 0
+				) {
+					await this.#rewriteAtomically();
+				}
+				// Drain any in-flight atomic rewrite (including a bounded claim retry) and
+				// close the writer BEFORE giving up ownership claims, so a queued rewrite
+				// neither loses its lease mid-write nor leaks a newly acquired claim after close().
+				// A prior `flushSync` can self-conflict with this manager's own
+				// unconfirmed deferred publish; drain despite the latch so that
+				// publish can still confirm before we give up on the transcript.
+				await this.#scheduleDiskWork(
+					async () => {
+						const hadWriter = this.#writer !== undefined;
+						await this.#closeWriterHandle();
+						if (
+							!signal?.aborted &&
+							(hadWriter || (this.#sessionFile && this.#storage.existsSync(this.#sessionFile)))
+						) {
+							this.#fileIsCurrent = true;
+						}
+					},
+					{ ignorePriorError: true },
+				);
+			} finally {
+				// Closing gives up this process's ownership claims, those that switches in flight hold
+				// included; a later write reclaims the session.
+				SessionManager.#giveUpClaim(this.#sessionClaim);
+				this.#sessionClaim = undefined;
+				for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
+				this.#switchClaims.clear();
+			}
+			if (signal?.aborted) throw abortErrorFromSignal(signal);
+			await this.#pendingArtifactCopy?.done;
+			await this.#dropIfEmptyAndNoDraft();
+			// Wait for any queued backing writes (IndexedSessionStorage per-path
+			// tail) to become durable so a graceful shutdown does not exit while
+			// a fire-and-forget publish is still on the wire.
 			await this.#scheduleDiskWork(
 				async () => {
-					await this.#publishAuthoritativeBody(sessionFile, operationError);
-					this.#clearDiskError();
+					await this.#storage.drain();
 				},
 				{ ignorePriorError: true },
-			).catch(() => undefined);
+			);
+			if (
+				(this.#diskFailure || this.#sealSupersededWaitingEntries) &&
+				this.#sessionFile &&
+				this.#storage.defersSyncPublish &&
+				!this.#entriesReleased &&
+				this.#shouldHaveSessionFile()
+			) {
+				// Deferred-publish only: a synchronous backend's drain() is a
+				// no-op, so any failure there is a genuine external conflict or a
+				// permanent write failure, not a self-race this retry can catch
+				// up on. seal() disabled the ordinary mid-life repair path, so
+				// close() issues the terminal write directly instead, also for
+				// entries that waited on a rewrite the seal superseded.
+				const operationError =
+					this.#diskFailure ?? new Error("Session entries recorded during a superseded rewrite were not saved.");
+				this.#sealSupersededWaitingEntries = false;
+				const sessionFile = this.#sessionFile;
+				await this.#scheduleDiskWork(
+					async () => {
+						await this.#publishAuthoritativeBody(sessionFile, operationError);
+						this.#clearDiskError();
+					},
+					{ ignorePriorError: true },
+				).catch(() => undefined);
+			}
+			if (this.#diskFailure) throw this.#diskFailure;
+		} finally {
+			unregister();
 		}
-		if (this.#diskFailure) throw this.#diskFailure;
 	}
 
 	/**
@@ -4515,8 +4754,17 @@ export class SessionManager {
 		if (this.#canRetryDeferredBackoffSave()) {
 			this.retryPersistenceNow();
 		}
+		// If an async bounded claim retry is holding unsaved entries, abort the wait
+		// and settle synchronously before sealing so dispose() neither hangs nor drops writes.
+		if (this.#claimWaitActive || this.#atomicRewritePending > 0) {
+			this.#cancelClaimWait();
+			if ((!this.#fileIsCurrent || this.#rewriteRequired) && !this.#diskFailure && this.#shouldHaveSessionFile()) {
+				this.#rewriteSynchronously();
+			}
+		}
 		this.#released = true;
 		this.#stopPersistenceRetry();
+		this.#cancelClaimWait();
 		this.#diskEpoch++;
 		this.#sessionEpoch++;
 	}

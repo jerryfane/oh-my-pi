@@ -205,10 +205,33 @@ export class SessionLeasesModule implements DaemonModule {
 		if (claims.length) await Bun.write(this.#stateFile, JSON.stringify({ claims }));
 	}
 
-	/** The claim on `key`, dropping an orphan whose grace ended or whose process is gone. */
+	#ownerInActiveMove(owner: string): boolean {
+		for (const move of this.#moves.values()) {
+			if (move.coordinator === owner || move.participants.has(owner)) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * The claim on `key`, dropping an orphan whose grace ended or whose process is gone,
+	 * as well as an active-connection claim whose process is provably dead (e.g. SIGKILL
+	 * before socket EOF reached the daemon) when not involved in an active project move.
+	 * Never evicts a live process or a claim without a recorded process start time.
+	 */
 	#lease(key: string): Lease | undefined {
 		const lease = this.#claims.get(key);
-		if (!lease || lease.owner !== undefined) return lease;
+		if (!lease) return undefined;
+		if (lease.owner !== undefined) {
+			if (
+				lease.startedAt !== undefined &&
+				!isSameProcess(lease.pid, lease.startedAt) &&
+				!this.#ownerInActiveMove(lease.owner)
+			) {
+				this.#claims.delete(key);
+				return undefined;
+			}
+			return lease;
+		}
 		if (Date.now() < (lease.until ?? 0) && isSameProcess(lease.pid, lease.startedAt)) return lease;
 		this.#claims.delete(key);
 		return undefined;
