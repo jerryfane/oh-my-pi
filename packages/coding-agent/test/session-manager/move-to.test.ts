@@ -322,6 +322,18 @@ describe("SessionManager.moveTo", () => {
 		expect(hasAssistant(entries)).toBe(true);
 	});
 
+	it("does not write back to the vacated source when flush() runs during moveTo()", async () => {
+		const session = await persistedSession();
+		const entries = await moveRacingRename(session, async () => {
+			session.appendMessage({ role: "user", content: "mid-move turn", timestamp: 5 });
+			await session.flush();
+		});
+		expect(
+			entries.some(e => e.type === "message" && e.message.role === "user" && e.message.content === "mid-move turn"),
+		).toBe(true);
+		await session.close();
+	});
+
 	it("moves a custom session and artifacts when rename crosses devices", async () => {
 		const { session, oldFile, oldArtifacts } = await customSession();
 		await Bun.write(spillPath(oldArtifacts, "1"), "saved output");

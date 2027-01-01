@@ -27,6 +27,7 @@ import {
 	logger,
 	normalizePathForComparison,
 	pathIsWithin,
+	sleepLong,
 	spillIdOfFileName,
 	stringifyJson,
 	toError,
@@ -1068,29 +1069,6 @@ const SESSION_CLAIM_RETRY_TIMEOUT_MS = 2_000;
 const SESSION_CLAIM_RETRY_INITIAL_DELAY_MS = 50;
 const SESSION_CLAIM_RETRY_MAX_DELAY_MS = 200;
 
-function abortErrorFromSignal(signal: AbortSignal): Error {
-	if (signal.reason instanceof Error) return signal.reason;
-	const err = new Error(typeof signal.reason === "string" ? signal.reason : "The operation was aborted.");
-	err.name = "AbortError";
-	return err;
-}
-
-function sleepCancellable(ms: number, signal: AbortSignal): Promise<void> {
-	if (signal.aborted || ms <= 0) return Promise.resolve();
-	return new Promise(resolve => {
-		const onAbort = () => {
-			clearTimeout(timer);
-			resolve();
-		};
-		const timer = setTimeout(() => {
-			signal.removeEventListener("abort", onAbort);
-			resolve();
-		}, ms);
-		timer.unref?.();
-		signal.addEventListener("abort", onAbort, { once: true });
-	});
-}
-
 /**
  * Opaque handle for an ownership claim detached during a transactional switch (see
  * {@link SessionManager.takeSessionClaim}, {@link SessionManager.commitSessionClaim},
@@ -1575,8 +1553,10 @@ export class SessionManager {
 	#claimWaitAbort: AbortController | undefined;
 	/** True while an async write is waiting on a bounded ownership-claim retry. */
 	#claimWaitActive = false;
-	/** Number of `#rewriteAtomically()` tasks currently queued or running on `#diskTail`. */
-	#atomicRewritePending = 0;
+	/** True when a cancelled claim wait left buffered entries waiting for a later flush/close/seal. */
+	#claimWaitDeferredRewrite = false;
+	/** Count of `#rewriteAtomically()` tasks queued or running for the current `#diskEpoch`. */
+	#atomicRewritePending: { epoch: number; count: number } | undefined;
 	/** Caller-provided cancellation signals registered by in-flight `flush`/`close` calls. */
 	readonly #claimCancelSignals = new Set<AbortSignal>();
 
@@ -1902,6 +1882,20 @@ export class SessionManager {
 		if (!active.signal.aborted) active.abort(reason);
 	}
 
+	#bumpDiskEpoch(): void {
+		this.#cancelClaimWait();
+		this.#claimWaitDeferredRewrite = false;
+		this.#diskEpoch++;
+	}
+
+	#hasPendingAtomicRewrite(): boolean {
+		return (
+			this.#atomicRewritePending !== undefined &&
+			this.#atomicRewritePending.epoch === this.#diskEpoch &&
+			this.#atomicRewritePending.count > 0
+		);
+	}
+
 	/**
 	 * Whether it is safe to wait briefly for an existing session's ownership lease
 	 * to become free before moving off to a sibling. Refuses when another session
@@ -1936,19 +1930,6 @@ export class SessionManager {
 		const ac = new AbortController();
 		this.#claimWaitAbort = ac;
 		this.#claimWaitActive = true;
-		const cleanups: (() => void)[] = [];
-		const attachSignal = (signal: AbortSignal) => {
-			if (signal.aborted) {
-				if (!ac.signal.aborted) ac.abort(signal.reason);
-				return;
-			}
-			const onAbort = () => {
-				if (!ac.signal.aborted) ac.abort(signal.reason);
-			};
-			signal.addEventListener("abort", onAbort, { once: true });
-			cleanups.push(() => signal.removeEventListener("abort", onAbort));
-		};
-		for (const signal of this.#claimCancelSignals) attachSignal(signal);
 
 		const deadline = Date.now() + SESSION_CLAIM_RETRY_TIMEOUT_MS;
 		let delay = SESSION_CLAIM_RETRY_INITIAL_DELAY_MS;
@@ -1964,7 +1945,12 @@ export class SessionManager {
 				}
 				const remaining = deadline - Date.now();
 				if (remaining <= 0) return "owned-elsewhere";
-				await sleepCancellable(Math.min(delay, remaining), ac.signal);
+				try {
+					await sleepLong(Math.min(delay, remaining), ac.signal);
+				} catch (error) {
+					if (ac.signal.aborted) return "cancelled";
+					throw error;
+				}
 				if (
 					ac.signal.aborted ||
 					this.#released ||
@@ -1980,7 +1966,6 @@ export class SessionManager {
 			}
 			return "cancelled";
 		} finally {
-			for (const cleanup of cleanups) cleanup();
 			this.#claimWaitActive = false;
 			if (this.#claimWaitAbort === ac) this.#claimWaitAbort = undefined;
 		}
@@ -2282,8 +2267,7 @@ export class SessionManager {
 		if (!this.#persist || !this.#sessionFile) return;
 		const previousDiskTail = this.#diskTail;
 		const writer = this.#writer;
-		this.#cancelClaimWait();
-		this.#diskEpoch++;
+		this.#bumpDiskEpoch();
 		const epoch = this.#diskEpoch;
 		this.#writer = undefined;
 		this.#diskTail = Promise.resolve();
@@ -2366,7 +2350,7 @@ export class SessionManager {
 			const ownership = await this.#waitForSessionOwnership(this.#diskEpoch, sessionFile);
 			if (ownership === "cancelled") {
 				const aborted = [...this.#claimCancelSignals].find(signal => signal.aborted);
-				if (aborted) throw abortErrorFromSignal(aborted);
+				aborted?.throwIfAborted();
 				return;
 			}
 			if (ownership === "owned-elsewhere") {
@@ -2455,6 +2439,7 @@ export class SessionManager {
 	}
 
 	#recordFullRewrite(bytes: number, sessionFile?: string, stamp?: SessionBodyStamp): void {
+		this.#claimWaitDeferredRewrite = false;
 		this.#expectedDiskSize = bytes;
 		this.#lastSavedAt = Date.now();
 		if (stamp) this.#landedEntryArrays.add(stamp.entries);
@@ -2727,8 +2712,7 @@ export class SessionManager {
 			// Fast append-only recovery when only trailing appends failed and the on-disk prefix is intact.
 			if (this.#tryAppendUnsavedTailSync(targetPath)) return;
 			let body = this.#streamBody();
-			this.#cancelClaimWait();
-			this.#diskEpoch++;
+			this.#bumpDiskEpoch();
 			this.#diskTail = Promise.resolve();
 			this.#closeWriterEventually();
 			for (let recoveries = 0; ; recoveries++) {
@@ -2824,7 +2808,11 @@ export class SessionManager {
 
 		const startEpoch = this.#diskEpoch;
 		let landed = false;
-		this.#atomicRewritePending++;
+		const tracker =
+			this.#atomicRewritePending?.epoch === startEpoch
+				? this.#atomicRewritePending
+				: (this.#atomicRewritePending = { epoch: startEpoch, count: 0 });
+		tracker.count++;
 		try {
 			await this.#scheduleDiskWork(
 				async () => {
@@ -2839,7 +2827,10 @@ export class SessionManager {
 				{ epoch: startEpoch },
 			);
 		} finally {
-			this.#atomicRewritePending--;
+			tracker.count--;
+			if (tracker.count === 0 && this.#atomicRewritePending === tracker) {
+				this.#atomicRewritePending = undefined;
+			}
 		}
 		return landed;
 	}
@@ -2875,6 +2866,7 @@ export class SessionManager {
 					if (ownership === "cancelled") {
 						this.#fileIsCurrent = false;
 						this.#rewriteRequired = true;
+						if (!this.#released) this.#claimWaitDeferredRewrite = true;
 						return false;
 					}
 					if (ownership === "owned-elsewhere") {
@@ -3064,7 +3056,12 @@ export class SessionManager {
 			this.#rewriteSynchronously();
 			return;
 		}
-		if (this.#claimWaitActive) {
+		if (
+			this.#claimWaitActive ||
+			(this.#hasPendingAtomicRewrite() &&
+				this.#sessionClaim?.sessionId === this.#sessionId &&
+				this.#sessionClaim.release === undefined)
+		) {
 			this.#atomicRewriteDirty = true;
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
@@ -3088,6 +3085,10 @@ export class SessionManager {
 		if (ownedElsewhere && this.#canRetryOwnershipClaim(this.#sessionFile)) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
+			if (this.#hasPendingAtomicRewrite()) {
+				this.#atomicRewriteDirty = true;
+				return;
+			}
 			void this.#rewriteAtomically().catch(() => undefined);
 			return;
 		}
@@ -3252,8 +3253,7 @@ export class SessionManager {
 		forcedSessionFile?: string,
 		origin?: SessionBranchOrigin,
 	): string | undefined {
-		this.#cancelClaimWait();
-		this.#diskEpoch++;
+		this.#bumpDiskEpoch();
 		this.#sessionEpoch++;
 		this.#archiveRetryDelayMs = 0;
 		this.#archiveRetryAfter = 0;
@@ -3551,8 +3551,7 @@ export class SessionManager {
 
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
 		this.#moveWriter.assertWritable();
-		this.#cancelClaimWait();
-		this.#diskEpoch++;
+		this.#bumpDiskEpoch();
 		this.#sessionEpoch++;
 		this.#archiveRetryDelayMs = 0;
 		this.#archiveRetryAfter = 0;
@@ -3769,8 +3768,7 @@ export class SessionManager {
 		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions },
 	): Promise<void> {
 		await this.#drainAndCloseWriter();
-		this.#cancelClaimWait();
-		this.#diskEpoch++;
+		this.#bumpDiskEpoch();
 		this.#sessionEpoch++;
 		this.#archiveRetryDelayMs = 0;
 		this.#archiveRetryAfter = 0;
@@ -4006,8 +4004,7 @@ export class SessionManager {
 		const oldSessionFile = this.#sessionFile;
 		const parentSessionId = this.#sessionId;
 		await this.#drainAndCloseWriter();
-		this.#cancelClaimWait();
-		this.#diskEpoch++;
+		this.#bumpDiskEpoch();
 		this.#sessionEpoch++;
 		this.#archiveRetryDelayMs = 0;
 		this.#archiveRetryAfter = 0;
@@ -4519,15 +4516,17 @@ export class SessionManager {
 		const signal = options?.signal;
 		const unregister = this.#registerClaimCancelSignal(signal);
 		try {
-			if (signal?.aborted) throw abortErrorFromSignal(signal);
+			signal?.throwIfAborted();
 			if (this.#canRetryDeferredBackoffSave()) {
 				this.retryPersistenceNow();
 			}
 			if (
-				(!this.#fileIsCurrent || this.#rewriteRequired) &&
+				this.#claimWaitDeferredRewrite &&
+				!this.#sessionFileRelocating &&
+				!this.#storage.defersSyncPublish &&
 				this.#shouldHaveSessionFile() &&
 				!this.#diskFailure &&
-				this.#atomicRewritePending === 0 &&
+				!this.#hasPendingAtomicRewrite() &&
 				!this.#released
 			) {
 				await this.#rewriteAtomically();
@@ -4535,14 +4534,14 @@ export class SessionManager {
 			await this.#scheduleDiskWork(async () => {
 				if (this.#writer?.isOpen()) await this.#writer.flush();
 			});
-			if (signal?.aborted) throw abortErrorFromSignal(signal);
+			signal?.throwIfAborted();
 			// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
 			// on IndexedSessionStorage during `flushSync`) so callers relying on
 			// flush() see the write durably visible to readers.
 			await this.#scheduleDiskWork(async () => {
 				await this.#storage.drain();
 			});
-			if (signal?.aborted) throw abortErrorFromSignal(signal);
+			signal?.throwIfAborted();
 			await this.#pendingArtifactCopy?.done;
 			if (this.#diskFailure) throw this.#diskFailure;
 		} finally {
@@ -4656,10 +4655,12 @@ export class SessionManager {
 				if (
 					!signal?.aborted &&
 					!this.#released &&
-					(!this.#fileIsCurrent || this.#rewriteRequired) &&
+					this.#claimWaitDeferredRewrite &&
+					!this.#sessionFileRelocating &&
+					!this.#storage.defersSyncPublish &&
 					this.#shouldHaveSessionFile() &&
 					!this.#diskFailure &&
-					this.#atomicRewritePending === 0
+					!this.#hasPendingAtomicRewrite()
 				) {
 					await this.#rewriteAtomically();
 				}
@@ -4675,6 +4676,7 @@ export class SessionManager {
 						await this.#closeWriterHandle();
 						if (
 							!signal?.aborted &&
+							!this.#claimWaitDeferredRewrite &&
 							(hadWriter || (this.#sessionFile && this.#storage.existsSync(this.#sessionFile)))
 						) {
 							this.#fileIsCurrent = true;
@@ -4690,7 +4692,7 @@ export class SessionManager {
 				for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
 				this.#switchClaims.clear();
 			}
-			if (signal?.aborted) throw abortErrorFromSignal(signal);
+			signal?.throwIfAborted();
 			await this.#pendingArtifactCopy?.done;
 			await this.#dropIfEmptyAndNoDraft();
 			// Wait for any queued backing writes (IndexedSessionStorage per-path
@@ -4754,9 +4756,18 @@ export class SessionManager {
 		if (this.#canRetryDeferredBackoffSave()) {
 			this.retryPersistenceNow();
 		}
-		// If an async bounded claim retry is holding unsaved entries, abort the wait
-		// and settle synchronously before sealing so dispose() neither hangs nor drops writes.
-		if (this.#claimWaitActive || this.#atomicRewritePending > 0) {
+		// If a bounded claim retry is active, queued, or previously cancelled with
+		// buffered entries, settle synchronously before sealing so dispose() neither
+		// hangs nor drops writes.
+		if (
+			(this.#claimWaitActive ||
+				this.#claimWaitDeferredRewrite ||
+				(this.#hasPendingAtomicRewrite() &&
+					this.#sessionClaim?.sessionId === this.#sessionId &&
+					this.#sessionClaim.release === undefined)) &&
+			!this.#sessionFileRelocating &&
+			!this.#storage.defersSyncPublish
+		) {
 			this.#cancelClaimWait();
 			if ((!this.#fileIsCurrent || this.#rewriteRequired) && !this.#diskFailure && this.#shouldHaveSessionFile()) {
 				this.#rewriteSynchronously();
@@ -4764,8 +4775,7 @@ export class SessionManager {
 		}
 		this.#released = true;
 		this.#stopPersistenceRetry();
-		this.#cancelClaimWait();
-		this.#diskEpoch++;
+		this.#bumpDiskEpoch();
 		this.#sessionEpoch++;
 	}
 
