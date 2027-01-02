@@ -19,7 +19,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, readSeekableZstdRangeSync } from "@oh-my-pi/pi-utils";
+import { isCompressedArchivePath } from "./session-archive";
 
 /** Fields shorter than this, as JSON, stay in memory: their accessor would cost about as much. */
 const MIN_STOW_CHARS = 2048;
@@ -124,7 +125,9 @@ function readArchiveMessageField(resolvePath: () => string, offset: number, byte
 	const archivePath = resolvePath();
 	const fd = fs.openSync(archivePath, "r");
 	try {
-		const data = readExactly(fd, offset, bytes, `Archive segment "${archivePath}" field "${key}"`);
+		const data = isCompressedArchivePath(archivePath)
+			? readSeekableZstdRangeSync(fd, offset, bytes)
+			: readExactly(fd, offset, bytes, `Archive segment "${archivePath}" field "${key}"`);
 		const parsed = JSON.parse(data.toString("utf8")) as { message?: Record<string, unknown> };
 		if (!parsed.message || typeof parsed.message !== "object" || !(key in parsed.message)) {
 			throw new Error(`Archive segment "${archivePath}" is missing message field "${key}"`);

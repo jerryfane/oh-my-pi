@@ -37,6 +37,7 @@ export * from "./read-selector";
 export { AbortError, ChildProcess, Exception, NonZeroExitError } from "./ptree";
 export * from "./runtime-install";
 export * from "./sanitize-text";
+export * from "./seekable-zstd";
 export * from "./slugify";
 export * from "./snowflake";
 export * from "./spill-url";

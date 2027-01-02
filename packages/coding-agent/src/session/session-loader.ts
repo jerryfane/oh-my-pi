@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
 	ConcatSink,
+	decompressSeekableZstdFrameSync,
 	getBlobsDir,
 	isEisdir,
 	isEnoent,
@@ -11,8 +12,11 @@ import {
 	isRecord,
 	JSONL_PARSE_WINDOW,
 	jsonlWindowEnd,
+	logger,
 	parseJsonlLenient,
 	parseJsonlLenientAsync,
+	readSeekableZstdTableSync,
+	SeekableZstdError,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { Semaphore } from "../task/parallel";
@@ -26,7 +30,7 @@ import {
 	resolveImageDataUrlSync,
 } from "./blob-store";
 import { buildSessionContext } from "./session-context";
-import { extractArchivedSegments, resolveArchivedSegmentPath } from "./session-archive";
+import { extractArchivedSegments, isCompressedArchivePath, resolveArchivedSegmentPath } from "./session-archive";
 import {
 	type FileEntry,
 	SESSION_ARCHIVE_SEGMENT_CUSTOM_TYPE,
@@ -366,6 +370,50 @@ export async function visitEntriesFromFileStream(
 		sink.consume(consumed);
 	};
 
+	const pushChunk = async (chunk: Uint8Array): Promise<void> => {
+		bytesSinceYield += chunk.byteLength;
+		options.onBytesConsumed?.(chunk.byteLength);
+		// Parsing before the chunk closes a line re-scans the unfinished record
+		// on every chunk, which is quadratic for large records.
+		if (chunk.lastIndexOf(0x0a) === -1) {
+			// Skipping drain() also skips the only enforcement of the record cap,
+			// so re-check it here: a delimiter-free file would otherwise be read
+			// and buffered in full despite an exhausted budget.
+			if (recordsSeen >= maxRecords) {
+				stopped = true;
+				return;
+			}
+			sink.append(chunk);
+			await yieldToMacrotask();
+			return;
+		}
+		sink.append(chunk);
+		// The optional fixed-width title slot is a physical first line that is
+		// NOT JSON; peel it before the parser would (correctly) reject it. The
+		// first line ends at a '\n' byte, so it is a complete UTF-8 sequence and
+		// safe to decode. A non-slot first line is a real entry and is left for
+		// the parser; a blank first line is left for the parser to skip.
+		if (!sawFirstLine) {
+			const buffered = sink.flush()!;
+			const newline = buffered.indexOf(0x0a);
+			if (newline !== -1) {
+				sawFirstLine = true;
+				const firstLine = decoder.decode(buffered.subarray(0, newline)).trim();
+				if (firstLine) {
+					const slot = parseTitleSlotLine(firstLine);
+					if (slot) {
+						titleSlot = titleUpdateFromSlot(slot);
+						sink.consume(newline + 1);
+					}
+				}
+			}
+		}
+		// parseChunk can leave a value unfinished even after a newline; the
+		// sink keeps that remainder for the next chunk.
+		await drain();
+		await yieldToMacrotask();
+	};
+
 	let handle: fs.FileHandle | undefined;
 	try {
 		// One reused buffer read through the file handle, not Bun.file().stream(),
@@ -374,56 +422,30 @@ export async function visitEntriesFromFileStream(
 		// when opened: records appended while the visitor runs are left for the next
 		// load, as are bytes past the byte budget.
 		handle = await fs.open(filePath, "r");
-		let unread = Math.min(maxBytes, (await handle.stat()).size);
-		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
-		let readSize = STREAM_FIRST_READ_BYTES;
-		while (unread > 0 && !stopped) {
-			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), null);
-			if (bytesRead === 0) break;
-			readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
-			const chunk = readBuffer.subarray(0, bytesRead);
-			unread -= bytesRead;
-			bytesSinceYield += bytesRead;
-			options.onBytesConsumed?.(bytesRead);
-			// Parsing before the chunk closes a line re-scans the unfinished record
-			// on every chunk, which is quadratic for large records.
-			if (chunk.lastIndexOf(0x0a) === -1) {
-				// Skipping drain() also skips the only enforcement of the record cap,
-				// so re-check it here: a delimiter-free file would otherwise be read
-				// and buffered in full despite an exhausted budget.
-				if (recordsSeen >= maxRecords) {
-					stopped = true;
-					break;
-				}
-				sink.append(chunk);
-				await yieldToMacrotask();
-				continue;
+		const fileSize = (await handle.stat()).size;
+		if (isCompressedArchivePath(filePath)) {
+			// Seekable zstd: validate trailing seek table upfront, then stream one
+			// independent frame (<= 4 MiB, normally 1 MiB) at a time.
+			const table = readSeekableZstdTableSync(handle.fd, fileSize);
+			let unread = Math.min(maxBytes, table.totalDecompressedBytes);
+			for (let frameIdx = 0; frameIdx < table.frames.length && unread > 0 && !stopped; frameIdx++) {
+				const frame = decompressSeekableZstdFrameSync(handle.fd, table, frameIdx);
+				const chunk = frame.byteLength > unread ? frame.subarray(0, unread) : frame;
+				unread -= chunk.byteLength;
+				await pushChunk(chunk);
 			}
-			sink.append(chunk);
-			// The optional fixed-width title slot is a physical first line that is
-			// NOT JSON; peel it before the parser would (correctly) reject it. The
-			// first line ends at a '\n' byte, so it is a complete UTF-8 sequence and
-			// safe to decode. A non-slot first line is a real entry and is left for
-			// the parser; a blank first line is left for the parser to skip.
-			if (!sawFirstLine) {
-				const buffered = sink.flush()!;
-				const newline = buffered.indexOf(0x0a);
-				if (newline !== -1) {
-					sawFirstLine = true;
-					const firstLine = decoder.decode(buffered.subarray(0, newline)).trim();
-					if (firstLine) {
-						const slot = parseTitleSlotLine(firstLine);
-						if (slot) {
-							titleSlot = titleUpdateFromSlot(slot);
-							sink.consume(newline + 1);
-						}
-					}
-				}
+		} else {
+			let unread = Math.min(maxBytes, fileSize);
+			const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
+			let readSize = STREAM_FIRST_READ_BYTES;
+			while (unread > 0 && !stopped) {
+				const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), null);
+				if (bytesRead === 0) break;
+				readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
+				const chunk = readBuffer.subarray(0, bytesRead);
+				unread -= bytesRead;
+				await pushChunk(chunk);
 			}
-			// parseChunk can leave a value unfinished even after a newline; the
-			// sink keeps that remainder for the next chunk.
-			await drain();
-			await yieldToMacrotask();
 		}
 		// A trailing record without a final newline: terminate it so the parser
 		// can complete it (readline yielded it; parseChunk needs the delimiter).
@@ -481,8 +503,11 @@ export async function loadEntriesFromFileStream(
 export function parseSessionEntries(content: string): FileEntry[] {
 	return parseSessionContent(content).entries;
 }
-function shouldStreamEntries(storage: SessionStorage, size: number): boolean {
-	return customSessionStorage(storage) === undefined && size >= STREAM_LOAD_THRESHOLD_BYTES;
+function shouldStreamEntries(storage: SessionStorage, size: number, filePath: string): boolean {
+	return (
+		customSessionStorage(storage) === undefined &&
+		(isCompressedArchivePath(filePath) || size >= STREAM_LOAD_THRESHOLD_BYTES)
+	);
 }
 
 async function loadWithKnownSize(
@@ -492,7 +517,7 @@ async function loadWithKnownSize(
 	options?: { throwIfMissing?: boolean },
 ): Promise<SessionLoadResult> {
 	let loaded: SessionLoadResult;
-	if (shouldStreamEntries(storage, size)) {
+	if (shouldStreamEntries(storage, size, filePath)) {
 		loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing });
 	} else {
 		const reader = sessionContentReader(await storage.readText(filePath));
@@ -579,7 +604,7 @@ export async function visitEntriesFromFile(
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<void> {
 	const size = storage.statSync(filePath).size;
-	if (shouldStreamEntries(storage, size)) {
+	if (shouldStreamEntries(storage, size, filePath)) {
 		let sawFirstEntry = false;
 		await visitEntriesFromFileStream(filePath, entry => {
 			if (!sawFirstEntry) {
@@ -864,7 +889,20 @@ export async function loadSessionEntriesWithArchives(
 	for (const segment of segments) {
 		const segPath = resolveArchivedSegmentPath(filePath, segment, header?.parentSession);
 		if (!segPath) continue;
-		const segFileEntries = await loadEntriesFromFile(segPath, storage);
+		let segFileEntries: FileEntry[];
+		try {
+			segFileEntries = await loadEntriesFromFile(segPath, storage);
+		} catch (err) {
+			if (err instanceof SeekableZstdError) {
+				logger.warn("Skipping unreadable compressed archive segment", {
+					sessionFile: filePath,
+					segPath,
+					error: err.message,
+				});
+				continue;
+			}
+			throw err;
+		}
 		if (segFileEntries.length === 0) continue;
 		migrateToCurrentVersion(segFileEntries);
 		archivedSegmentCount++;
