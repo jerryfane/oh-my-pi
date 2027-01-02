@@ -53,8 +53,28 @@ export const DEFAULT_SESSION_ARCHIVE_THRESHOLD_BYTES = 32 * 1024 * 1024;
 /** Environment override for {@link DEFAULT_SESSION_ARCHIVE_THRESHOLD_BYTES}. Set to `0` to disable automatic archiving. */
 export const SESSION_ARCHIVE_THRESHOLD_ENV = "OMP_SESSION_ARCHIVE_THRESHOLD_BYTES";
 
-const ARCHIVE_PART_RE = /^part-(\d+)\.jsonl$/;
+const ARCHIVE_PART_RE = /^part-(\d+)\.jsonl(?:\.zst)?$/;
 const JSONL_EXT_LEN = ".jsonl".length;
+export const COMPRESSED_ARCHIVE_SUFFIX = ".jsonl.zst";
+
+/** Whether `filePath` refers to a seekable-zstd compressed archive part. */
+export function isCompressedArchivePath(filePath: string): boolean {
+	return filePath.endsWith(COMPRESSED_ARCHIVE_SUFFIX);
+}
+
+/**
+ * Candidate relative paths for an archive segment, always preferring the plain
+ * `.jsonl` file when both `.jsonl` and `.jsonl.zst` exist on disk.
+ */
+export function archiveSegmentRelativeCandidates(relFile: string): string[] {
+	if (relFile.endsWith(COMPRESSED_ARCHIVE_SUFFIX)) {
+		return [relFile.slice(0, -".zst".length), relFile];
+	}
+	if (relFile.endsWith(".jsonl")) {
+		return [relFile, `${relFile}.zst`];
+	}
+	return [relFile];
+}
 
 /** Custom entry types whose latest record supersedes earlier records (snapshot-only). */
 const SNAPSHOT_ONLY_CUSTOM_TYPES = new Set<string>([
@@ -120,28 +140,40 @@ function resolveRelativeArchiveFile(sessionFile: string | undefined, relFile: st
 	return resolved;
 }
 
+function resolveExistingRelativeArchiveFile(sessionFile: string | undefined, relFile: string): string | null {
+	for (const candidate of archiveSegmentRelativeCandidates(relFile)) {
+		const resolved = resolveRelativeArchiveFile(sessionFile, candidate);
+		if (resolved && fs.existsSync(resolved)) return resolved;
+	}
+	return null;
+}
+
 /**
  * Resolve one archived segment's path against `sessionFile`'s artifacts directory,
  * falling back to `fallbackSessionFile` (e.g. `header.parentSession`) and then
  * `segment.sourceSessionFile` when a branch/fork (`/btw`, `/tan`) copied the
  * segment reference without duplicating the parent's artifacts directory.
+ *
+ * Accepts both plain `.jsonl` and seekable `.jsonl.zst` archive parts regardless
+ * of which extension `segment.file` records, always preferring plain `.jsonl`
+ * when both exist simultaneously on disk.
  */
 export function resolveArchivedSegmentPath(
 	sessionFile: string | undefined,
 	segment: Pick<ArchivedSessionSegment, "file" | "sourceSessionFile">,
 	fallbackSessionFile?: string,
 ): string | null {
-	const local = resolveRelativeArchiveFile(sessionFile, segment.file);
-	if (local && fs.existsSync(local)) return local;
+	const localExisting = resolveExistingRelativeArchiveFile(sessionFile, segment.file);
+	if (localExisting) return localExisting;
 	if (fallbackSessionFile) {
-		const parentFallback = resolveRelativeArchiveFile(fallbackSessionFile, segment.file);
-		if (parentFallback && fs.existsSync(parentFallback)) return parentFallback;
+		const parentFallback = resolveExistingRelativeArchiveFile(fallbackSessionFile, segment.file);
+		if (parentFallback) return parentFallback;
 	}
 	if (segment.sourceSessionFile) {
-		const fallback = resolveRelativeArchiveFile(segment.sourceSessionFile, segment.file);
-		if (fallback && fs.existsSync(fallback)) return fallback;
+		const fallback = resolveExistingRelativeArchiveFile(segment.sourceSessionFile, segment.file);
+		if (fallback) return fallback;
 	}
-	return local;
+	return resolveRelativeArchiveFile(sessionFile, segment.file);
 }
 
 /**
@@ -179,8 +211,7 @@ export function remapArchivedSegmentSources(
 export function refreshArchivedSegmentSources(entries: SessionEntry[], sourceSessionFile: string | undefined): boolean {
 	if (!sourceSessionFile) return false;
 	return remapArchivedSegmentSources(entries, segment => {
-		const candidate = resolveRelativeArchiveFile(sourceSessionFile, segment.file);
-		if (candidate && fs.existsSync(candidate)) return sourceSessionFile;
+		if (resolveExistingRelativeArchiveFile(sourceSessionFile, segment.file)) return sourceSessionFile;
 		return segment.sourceSessionFile ?? sourceSessionFile;
 	});
 }

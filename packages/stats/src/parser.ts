@@ -14,7 +14,13 @@ import {
 	type Usage,
 } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
-import { getSessionsDir, isEnoent, readLines } from "@oh-my-pi/pi-utils";
+import {
+	decompressSeekableZstdFdSync,
+	forEachSeekableZstdFrameSync,
+	getSessionsDir,
+	isEnoent,
+	readLines,
+} from "@oh-my-pi/pi-utils";
 import type {
 	AgentType,
 	MessageStatsInput,
@@ -54,8 +60,13 @@ const ADVISOR_TRANSCRIPT_BASENAME = "__advisor.jsonl";
 /** Characters a persisted tool name may consist of without sanitization. */
 const TOOL_NAME_PATTERN = /^[\w.:-]+$/;
 
-/** Basename pattern for immutable pre-compaction archive parts (`<session>/archive/part-NNNN.jsonl`). */
-const ARCHIVE_PART_BASENAME_RE = /^part-\d+\.jsonl$/;
+/** Basename pattern for immutable pre-compaction archive parts (`<session>/archive/part-NNNN.jsonl[.zst]`). */
+const ARCHIVE_PART_BASENAME_RE = /^part-\d+\.jsonl(?:\.zst)?$/;
+const COMPRESSED_ARCHIVE_PART_BASENAME_RE = /^part-\d+\.jsonl\.zst$/;
+
+function isCompressedArchivePartPath(filePath: string): boolean {
+	return filePath.endsWith(".jsonl.zst");
+}
 
 /**
  * Classify which agent produced a transcript from its path within the sessions
@@ -923,6 +934,7 @@ export async function parseSessionFile(
 	let info: nodeFs.Stats;
 	let checkpoint: string;
 	let read: number;
+	let newOffset: number;
 	const folder = extractFolderFromPath(sessionPath);
 	const agentType = classifyAgentType(sessionPath);
 	const stats: MessageStatsInput[] = [];
@@ -1059,9 +1071,34 @@ export async function parseSessionFile(
 			}
 			if (fromOffset > info.size) reset = true;
 			if (replay) resume = false;
-			start = reset || replay ? 0 : Math.max(0, fromOffset);
+			const compressed = isCompressedArchivePartPath(sessionPath);
+			if (compressed && resume && fromOffset === info.size && state) {
+				// Immutable compressed archive part already fully ingested at this identity/size/mtime.
+				return {
+					stats: [],
+					userStats: [],
+					userLinks: [],
+					toolCalls: [],
+					toolResults: [],
+					toolApprovals: [],
+					snapcompactCompactions: [],
+					spotlight: emptySpotlightRows(),
+					newOffset: info.size,
+					reset: false,
+					parserState: state,
+				};
+			}
+			if (compressed) {
+				if (fromOffset > 0) reset = true;
+				resume = false;
+				start = 0;
+			} else {
+				start = reset || replay ? 0 : Math.max(0, fromOffset);
+			}
 			let readStart = resume ? start : 0;
-			bytes = await file.slice(readStart, info.size).bytes();
+			bytes = compressed
+				? decompressSeekableZstdFdSync(handle.fd, info.size)
+				: await file.slice(readStart, info.size).bytes();
 
 			const scanAgyMirrorIds = (buf: Uint8Array, target: Set<string>): void => {
 				if (!Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength).includes(AGY_SESSION_NEEDLE)) return;
@@ -1100,7 +1137,9 @@ export async function parseSessionFile(
 						start = 0;
 						readStart = 0;
 						currentAgyConversationId = null;
-						bytes = await file.slice(0, info.size).bytes();
+						bytes = compressed
+							? decompressSeekableZstdFdSync(handle.fd, info.size)
+							: await file.slice(0, info.size).bytes();
 						mirrorConversationIds.clear();
 						scanAgyMirrorIds(bytes, mirrorConversationIds);
 						suppressedConversationIds.clear();
@@ -1134,10 +1173,10 @@ export async function parseSessionFile(
 				}
 			}
 			read = visitSessionEntriesLenient(bytes.subarray(start - readStart), visit);
-			const newOffset = start + read;
+			newOffset = compressed ? info.size : start + read;
 			const checkpointStart = Math.max(0, newOffset - CHECKPOINT_BYTES);
 			const previous =
-				checkpointStart >= readStart
+				!compressed && checkpointStart >= readStart
 					? bytes.subarray(checkpointStart - readStart, newOffset - readStart)
 					: await readCheckpoint(handle, newOffset);
 			checkpoint = Bun.hash(previous).toString(16);
@@ -1161,7 +1200,6 @@ export async function parseSessionFile(
 	}
 
 	await spotlight.finish();
-	const newOffset = start + read;
 	const mirrorList = [...mirrorConversationIds];
 	const agyMirror: AgyMirrorParserState | undefined =
 		mirrorList.length > 0
@@ -1269,10 +1307,18 @@ export async function listSessionFiles(folderPath: string): Promise<string[]> {
 		} catch {
 			continue;
 		}
+		const inArchiveDir = path.basename(dir) === "archive";
+		const plainArchiveNames = inArchiveDir ? new Set<string>() : undefined;
+		const compressedArchiveCandidates: string[] = [];
 		for (const entry of dirents) {
 			// A symlink dirent is neither a file nor a directory, so links are never followed.
 			if (entry.isFile()) {
-				if (entry.name.endsWith(".jsonl")) files.push(path.join(dir, entry.name));
+				if (entry.name.endsWith(".jsonl")) {
+					files.push(path.join(dir, entry.name));
+					if (plainArchiveNames) plainArchiveNames.add(entry.name);
+				} else if (inArchiveDir && COMPRESSED_ARCHIVE_PART_BASENAME_RE.test(entry.name)) {
+					compressedArchiveCandidates.push(entry.name);
+				}
 				continue;
 			}
 			if (!entry.isDirectory()) continue;
@@ -1280,6 +1326,16 @@ export async function listSessionFiles(folderPath: string): Promise<string[]> {
 			const child = path.join(dir, entry.name);
 			if (isCompressScratchPath(path.relative(folderPath, child))) continue;
 			pending.push(child);
+		}
+		// While both `part-NNNN.jsonl` and `part-NNNN.jsonl.zst` exist simultaneously,
+		// prefer the plain file and never double-count the compressed copy.
+		if (plainArchiveNames) {
+			for (const name of compressedArchiveCandidates) {
+				const plainName = name.slice(0, -".zst".length);
+				if (!plainArchiveNames.has(plainName)) {
+					files.push(path.join(dir, name));
+				}
+			}
 		}
 	}
 	return files;
@@ -1302,6 +1358,42 @@ export async function getSessionEntry(sessionPath: string, entryId: string): Pro
 		return getAgySessionEntry(sessionPath, entryId);
 	}
 	try {
+		if (isCompressedArchivePartPath(sessionPath)) {
+			const handle = await fs.open(sessionPath, "r");
+			try {
+				const info = await handle.stat();
+				let found: SessionEntry | null = null;
+				let carry = Buffer.alloc(0);
+				const checkLine = (line: Uint8Array): boolean => {
+					const entry = parseJsonLine(line, 0, line.length);
+					if (entry && "id" in entry && entry.id === entryId) {
+						found = entry;
+						return true;
+					}
+					return false;
+				};
+				forEachSeekableZstdFrameSync(
+					handle.fd,
+					frame => {
+						const combined = carry.length > 0 ? Buffer.concat([carry, frame]) : frame;
+						let lineStart = 0;
+						for (;;) {
+							const nl = combined.indexOf(0x0a, lineStart);
+							if (nl === -1) break;
+							if (checkLine(combined.subarray(lineStart, nl))) return false;
+							lineStart = nl + 1;
+						}
+						carry = lineStart < combined.length ? Buffer.from(combined.subarray(lineStart)) : Buffer.alloc(0);
+						return true;
+					},
+					info.size,
+				);
+				if (!found && carry.length > 0) checkLine(carry);
+				return found;
+			} finally {
+				await handle.close();
+			}
+		}
 		for await (const line of readLines(Bun.file(sessionPath).stream())) {
 			const entry = parseJsonLine(line, 0, line.length);
 			if (entry && "id" in entry && entry.id === entryId) {
