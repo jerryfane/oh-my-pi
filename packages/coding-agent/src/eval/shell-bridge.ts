@@ -11,6 +11,7 @@
  * under its tool name, and so does `o2ctl` while the session serves it.
  */
 import { ShellDeadline, type ShellCommandRequest } from "@oh-my-pi/pi-natives";
+import { formatOutputIncompleteNotice } from "../tools/details/bash";
 import { cfgToolsMaxTimeout } from "../tools/settings";
 import { TOOL_TIMEOUTS } from "../tools/tool-timeouts";
 import { shellJobLaunch, shellJobNotice, validateShellJobTimeout } from "../exec/shell-job-controller";
@@ -19,6 +20,7 @@ import { bashInterception } from "../tools/bash-interceptor";
 import { resolveBashOffload } from "../tools/bash-offload";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { withBridgeTimeoutPause } from "./bridge-timeout";
 import { recordEvalChange } from "./touch-log";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -145,54 +147,61 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		isVirtualCwd: false,
 	});
 	const execCommand = offload.offloaded ? offload.command : command;
-	const result = await executeBash(execCommand, {
-		cwd: session.cwd,
-		env: evalEnv,
-		timeout: seconds * 1000,
-		deadline,
-		backgroundJobs: shellJobLaunch(session, {
-			toolCallId: options.parentToolCallId ?? toolCallId,
-			sessionId,
+	// An explicit positive `timeout` is the caller's deadline, so the cell watchdog pauses for it, as it does
+	// for the `bash` tool. Omitted or zero, the watchdog stays armed.
+	const callerDeadline = typeof timeout === "number" && timeout > 0;
+	const result = await withBridgeTimeoutPause(callerDeadline ? options.emitStatus : undefined, () =>
+		executeBash(execCommand, {
 			cwd: session.cwd,
-			seconds: timeout,
-			maxTimeout,
+			env: evalEnv,
+			timeout: seconds * 1000,
 			deadline,
-			sanitize: toolContext?.toolSecrets?.sanitizeText,
+			backgroundJobs: shellJobLaunch(session, {
+				toolCallId: options.parentToolCallId ?? toolCallId,
+				sessionId,
+				cwd: session.cwd,
+				seconds: timeout,
+				maxTimeout,
+				deadline,
+				sanitize: toolContext?.toolSecrets?.sanitizeText,
+			}),
+			signal,
+			sessionKey: `eval:${sessionId ?? ""}`,
+			isSessionCurrent: () => (session.getSessionId?.() ?? undefined) === sessionId,
+			minimize: false,
+			gitGuard: cfgBashGitGuard.get(session.settings),
+			ovnfs: ovnfsCommand(session.settings),
+			// Builtins read internal URLs (`cat local://x`, `local://3.log`) like the bash tool's; read tier,
+			// and without reply/write sinks handler-written URLs refuse writes.
+			filesystem: new InternalUrlFilesystem({
+				context: sessionResolveContext(session, { signal }),
+				tier: "read",
+				onFileChange:
+					session.recordFileChange || options.onFileChange
+						? change => recordEvalChange(change, session, options.onFileChange)
+						: undefined,
+			}).shellFilesystem(),
+			speech: sessionShellSpeech(session),
+			commands,
+			// The sink's inline window is a bounded preview; collect the whole stream instead.
+			chunkThrottleMs: 0,
+			onChunk: chunk => {
+				if (truncated) return;
+				const room = MAX_OUTPUT_CHARS - length;
+				if (chunk.length > room) {
+					chunks.push(chunk.slice(0, room));
+					truncated = true;
+					return;
+				}
+				chunks.push(chunk);
+				length += chunk.length;
+			},
+		}).finally(() => {
+			returned = true;
 		}),
-		signal,
-		sessionKey: `eval:${sessionId ?? ""}`,
-		isSessionCurrent: () => (session.getSessionId?.() ?? undefined) === sessionId,
-		minimize: false,
-		gitGuard: cfgBashGitGuard.get(session.settings),
-		ovnfs: ovnfsCommand(session.settings),
-		// Builtins read internal URLs (`cat local://x`, `local://3.log`) like the bash tool's; read tier,
-		// and without reply/write sinks handler-written URLs refuse writes.
-		filesystem: new InternalUrlFilesystem({
-			context: sessionResolveContext(session, { signal }),
-			tier: "read",
-			onFileChange:
-				session.recordFileChange || options.onFileChange
-					? change => recordEvalChange(change, session, options.onFileChange)
-					: undefined,
-		}).shellFilesystem(),
-		speech: sessionShellSpeech(session),
-		commands,
-		// The sink's inline window is a bounded preview; collect the whole stream instead.
-		chunkThrottleMs: 0,
-		onChunk: chunk => {
-			if (truncated) return;
-			const room = MAX_OUTPUT_CHARS - length;
-			if (chunk.length > room) {
-				chunks.push(chunk.slice(0, room));
-				truncated = true;
-				return;
-			}
-			chunks.push(chunk);
-			length += chunk.length;
-		},
-	}).finally(() => {
-		returned = true;
-	});
+	);
+	// The executor adds this to its final preview, not to the streamed chunks that sh() returns.
+	if (result.outputIncomplete) chunks.unshift(`[${formatOutputIncompleteNotice(result.exitCode)}]\n`);
 	if (truncated) chunks.push(`\n[output truncated: sh() keeps the first ${MAX_OUTPUT_CHARS} characters]\n`);
 	const jobs = result.backgroundJobs;
 	const promoted = jobs?.length ? shellJobNotice(jobs, session.backgroundLifecycle === "interactive") : undefined;

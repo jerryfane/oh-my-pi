@@ -171,6 +171,12 @@ export class SessionLockError extends Error {
  */
 export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
+	/**
+	 * Optional async hook invoked after staging finishes and before the
+	 * synchronous `commitGuard()` + publish step. Returning `false` discards
+	 * the staged file without throwing so the caller can retry with fresh state.
+	 */
+	prepareCommit?: () => Promise<boolean> | boolean;
 }
 
 export interface SessionStorage {
@@ -1002,6 +1008,19 @@ export class FileSessionStorage implements SessionStorage {
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
+		}
+		if (options?.prepareCommit) {
+			let ready: boolean;
+			try {
+				ready = await options.prepareCommit();
+			} catch (err) {
+				this.#discardTemp(tempPath, target);
+				throw toError(err);
+			}
+			if (!ready) {
+				this.#discardTemp(tempPath, target);
+				return;
+			}
 		}
 		// Guard-check + rename MUST NOT be separated by an await. A concurrent
 		// synchronous rewrite (flushSync -> #rewriteSynchronously) can otherwise

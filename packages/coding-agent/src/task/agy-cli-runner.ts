@@ -46,9 +46,11 @@ import type {
 	AgentSessionHandle,
 	AgentSessionLoopHandle,
 	AgentSessionManagerHandle,
+	InheritedContext,
 } from "../session/agent-session-handle";
 import type {
 	AgentSessionDisposeOptions,
+	HeadReload,
 	PromptOptions,
 	SessionStats,
 	SteerOptions,
@@ -4236,9 +4238,14 @@ class AgySessionHandle implements AgentSessionHandle {
 		// Workpool items stay on native OMP; no-op here.
 	}
 
-	async reloadContext(_keepCache?: boolean): Promise<boolean> {
+	async reloadContext(_keepCache?: boolean): Promise<HeadReload> {
 		// The agy CLI owns its skills, commands and head; OMP has nothing to reload for it.
-		return false;
+		return "unchanged";
+	}
+
+	async inheritableContext(): Promise<InheritedContext> {
+		// External agy CLI subagents do not expose OMP-managed rules/context/skills for inheritance.
+		return {};
 	}
 
 	async dispose(_options?: AgentSessionDisposeOptions): Promise<void> {

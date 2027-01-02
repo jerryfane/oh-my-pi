@@ -59,8 +59,9 @@ export function fitsInlineSpawn(cmd: readonly string[], opts?: { subreaper?: boo
  */
 export function createLinuxSubreaperScript(libcCandidates: readonly string[] = ["libc.so.6", "libc.so"]): string {
 	return `
-import * as fs from "node:fs";
-import { dlopen, FFIType } from "bun:ffi";
+// Standalone script executed via bun -e: it cannot use static imports from the host module graph.
+const fs = await import("node:fs");
+const { dlopen, FFIType } = await import("bun:ffi");
 
 let libc;
 for (const soname of ${JSON.stringify(libcCandidates)}) {

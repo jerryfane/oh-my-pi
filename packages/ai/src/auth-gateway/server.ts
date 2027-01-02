@@ -50,6 +50,7 @@ import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
 import { transportFetch } from "../utils/transport-fetch";
+import { appendRetryAfterHint, extractProviderRetryHint, getHeadersFromError } from "../utils/retry-after";
 import { TUNNEL_SUBPROTOCOL } from "../providers/delta-tunnel-frame";
 import { applyCallerTrust } from "./caller-options";
 import { type AuthGatewayClientScope, AuthGatewayClientTable } from "./clients";
@@ -77,6 +78,7 @@ import {
 	upstreamResponseHeaders,
 	withCors,
 } from "./http";
+import { responseFormatUnsupported, structuredResponseFormat, withResponseFormat } from "./response-format";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
@@ -202,28 +204,6 @@ function normalizeGatewayThinking(model: Model<Api>, options: SimpleStreamOption
 	}
 }
 
-/**
- * The client's `response_format` when it asks for structured output
- * (`json_object` / `json_schema`), or `undefined` when absent or `{type:"text"}`
- * (the default every API already serves).
- */
-function structuredResponseFormat(responseFormat: unknown): unknown {
-	if (responseFormat === undefined) return undefined;
-	if (typeof responseFormat === "object" && responseFormat !== null && "type" in responseFormat) {
-		if (responseFormat.type === "text") return undefined;
-	}
-	return responseFormat;
-}
-
-/**
- * Structured output is forwarded only to Chat Completions upstreams, which take
- * `response_format` verbatim. Any other wire would return unconstrained text as
- * a 200, so the request is rejected and the caller can fall back on purpose.
- */
-function responseFormatUnsupported(model: Model<Api>): string {
-	return `response_format (structured output) is not supported by ${model.provider}/${model.id} (${model.api}); put the schema in the prompt or force a tool call instead`;
-}
-
 function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, signal: AbortSignal): SimpleStreamOptions {
 	const opts: SimpleStreamOptions = { signal, cursorExternalToolExecutor: true };
 	const { options } = parsed;
@@ -295,14 +275,13 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	}
 	const responseFormat = structuredResponseFormat(options.responseFormat);
 	if (responseFormat !== undefined) {
-		// The route already rejected non-Chat-Completions models; a provider
-		// shim can still re-route the wire (Kimi / Cloudflare to Anthropic), so
-		// check the model the payload is actually built for.
+		// The route already rejected models whose API has no structured output; a
+		// provider shim can still re-route the wire (Kimi / Cloudflare to
+		// Anthropic), so check the model the payload is actually built for.
 		opts.onPayload = (payload, payloadModel = model) => {
-			if (payloadModel.api !== "openai-completions") {
-				throw new AIError.ValidationError(responseFormatUnsupported(payloadModel));
-			}
-			return { ...(payload as Record<string, unknown>), response_format: responseFormat };
+			const replacement = withResponseFormat(payloadModel.api, payload, responseFormat);
+			if (!replacement) throw new AIError.ValidationError(responseFormatUnsupported(payloadModel));
+			return replacement;
 		};
 	}
 	// Fields that don't yet have a matching pi-ai `SimpleStreamOptions` slot.
@@ -383,12 +362,38 @@ interface GatewayTurn {
 	stream: boolean;
 	modelId: string;
 	apiKey: ResolvedApiKey;
+	/** When the last rotation left the turn no free account, the epoch ms the first other one it may use unblocks. */
+	siblingRetryAtMs: () => number | undefined;
 	lease: AuthGatewaySessionStateLease;
 	controller: AbortController;
 	requestId: string;
 	startedAt: number;
 	peer: string;
 	wire: GatewayTurnWire;
+}
+
+/**
+ * A failed turn in its wire's envelope. A 429 whose provider said when to retry, in `message` or in
+ * the headers of the thrown `error`, repeats that wait as `Retry-After`, or the time until another
+ * account the turn may use unblocks when that is sooner.
+ */
+function turnErrorResponse(
+	turn: GatewayTurn,
+	status: number,
+	type: string,
+	message: string,
+	error?: unknown,
+): Response {
+	const response = turn.wire.errorResponse(status, type, message, turn.wire.errorHeaders?.());
+	if (status === 429) {
+		const detail = appendRetryAfterHint(message, getHeadersFromError(error));
+		const providerWaitMs = extractProviderRetryHint(turn.model.provider, detail, turn.model.baseUrl) ?? 0;
+		const siblingWaitMs = (turn.siblingRetryAtMs() ?? Number.POSITIVE_INFINITY) - Date.now();
+		const seconds = Math.ceil(Math.min(providerWaitMs, siblingWaitMs) / 1000);
+		// Provider text can name any number; `Retry-After` only takes decimal digits.
+		if (seconds > 0 && Number.isSafeInteger(seconds)) response.headers.set("Retry-After", String(seconds));
+	}
+	return response;
 }
 
 /**
@@ -431,7 +436,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 					return wire.errorResponse(499, "request_aborted", errorMessage, errorHeaders());
 				}
 				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
-				return wire.errorResponse(classified.status, classified.type, errorMessage, errorHeaders());
+				return turnErrorResponse(turn, classified.status, classified.type, errorMessage);
 			}
 			return json(200, wire.encodeResponse(message), {
 				...gatewayResponseHeaders(model, { requestId, costUsd: message.usage.cost.total, startedAt }),
@@ -441,7 +446,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			if (controller.signal.aborted) return aborted();
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway non-streaming aborted", { format: wire.label, error: classified.message, peer });
-			return wire.errorResponse(classified.status, classified.type, classified.message, errorHeaders());
+			return turnErrorResponse(turn, classified.status, classified.type, classified.message, error);
 		} finally {
 			// Every non-streaming outcome — answered, upstream error, thrown,
 			// client gone — is done with the provider state here.
@@ -565,7 +570,8 @@ async function handleFormatEndpoint(
 		}
 		parsed.options.serviceTier = tier;
 	}
-	if (model.api !== "openai-completions" && structuredResponseFormat(parsed.options.responseFormat) !== undefined) {
+	const responseFormat = structuredResponseFormat(parsed.options.responseFormat);
+	if (responseFormat !== undefined && !withResponseFormat(model.api, {}, responseFormat)) {
 		return route.module.formatError(400, "invalid_request_error", responseFormatUnsupported(model));
 	}
 
@@ -659,6 +665,7 @@ async function handleFormatEndpoint(
 		client: bootOpts.client?.name,
 	});
 	streamOpts.providerSessionState = lease.states;
+	let siblingRetryAtMs: number | undefined;
 	streamOpts.apiKey = buildGatewayApiKeyResolver(
 		bootOpts,
 		model,
@@ -668,6 +675,9 @@ async function handleFormatEndpoint(
 		route.label,
 		peer,
 		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
+		retryAtMs => {
+			siblingRetryAtMs = retryAtMs;
+		},
 	);
 
 	return runGatewayTurn({
@@ -679,6 +689,7 @@ async function handleFormatEndpoint(
 		stream: parsed.stream,
 		modelId: parsed.modelId,
 		apiKey,
+		siblingRetryAtMs: () => siblingRetryAtMs,
 		lease,
 		controller,
 		requestId,
@@ -789,6 +800,7 @@ async function handlePiNative(
 	};
 	normalizeGatewayThinking(model, streamOpts);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
+	let siblingRetryAtMs: number | undefined;
 	streamOpts.apiKey = buildGatewayApiKeyResolver(
 		bootOpts,
 		model,
@@ -798,6 +810,9 @@ async function handlePiNative(
 		"pi-native",
 		peer,
 		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
+		retryAtMs => {
+			siblingRetryAtMs = retryAtMs;
+		},
 	);
 	if (model.compat && "supportsSamplingParams" in model.compat && model.compat.supportsSamplingParams === false) {
 		delete streamOpts.temperature;
@@ -821,6 +836,7 @@ async function handlePiNative(
 		stream: parsed.stream,
 		modelId: parsed.modelId,
 		apiKey,
+		siblingRetryAtMs: () => siblingRetryAtMs,
 		lease,
 		controller,
 		requestId,
@@ -911,7 +927,8 @@ function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 			owned_by: model.provider,
 			api: model.api,
 			display_name: model.name,
-			input_modalities: model.input,
+			// The gateway's chat parsers take no video.
+			input_modalities: model.input.filter(modality => modality !== "video"),
 		};
 		if (modelKind(model) !== "chat") row.kind = modelKind(model);
 		if (model.contextWindow != null) row.context_length = model.contextWindow;
@@ -1017,7 +1034,8 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
  * two routers in one process never share (or tear down) each other's.
  */
 export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
-	const sessionStates = new AuthGatewaySessionStateStore();
+	const { sessionMemoryMb } = hostOpts;
+	const sessionStates = new AuthGatewaySessionStateStore(sessionMemoryMb && sessionMemoryMb * 1024 * 1024);
 	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
 		const pathname = new URL(req.url).pathname;
 		const opts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
